@@ -1,7 +1,7 @@
 """
 Telegram-бот Family Assistant.
 
-Сознательно тонкий слой: принять сообщение → вызвать handle_message()
+Сознательно тонкий слой: принять сообщение → вызвать route_message()
 → отправить ответ. Вся содержательная логика живёт в handle.py и уже
 проверена из командной строки. Если бот замолчит, искать причину надо
 здесь; если ответит неправильно — в handle.py.
@@ -31,7 +31,8 @@ from db import (cancel_task, complete_task, delete_template,
                 drop_future_instances, expand_templates, get_task,
                 marked_habits, pause_template, reschedule_task,
                 resume_template, toggle_habit_mark)
-from handle import handle_message, try_command
+from handle import try_command
+from router import route_message
 from parser import TZ
 from scheduler import register_jobs
 from ui import (build_all, build_backlog, build_daily, build_evening,
@@ -110,13 +111,13 @@ async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     # дошло сообщение или нет, и пишет его повторно.
     await ctx.bot.send_chat_action(msg.chat_id, ChatAction.TYPING)
 
-    # handle_message синхронная: внутри сетевой вызов к Anthropic и
+    # route_message синхронная: внутри сетевой вызов к Anthropic и
     # запросы к Postgres. Прямой вызов заблокировал бы весь бот на это
     # время — второе сообщение не начало бы обрабатываться, пока не
     # закончится первое. to_thread уводит её в отдельный поток.
     try:
         reply = await asyncio.to_thread(
-            handle_message, text, msg.chat_id, msg.message_id
+            route_message, text, msg.chat_id, msg.message_id
         )
     except Exception:
         # Полный стектрейс в лог, короткая фраза человеку. Показывать
@@ -309,7 +310,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 # «пилатес в 9 — 21:00» превращалось в 09:00–21:00.
                 combined = f"{pending['original']}\nУточнение: {choice}"
                 reply = await asyncio.to_thread(
-                    handle_message, combined, query.message.chat_id)
+                    route_message, combined, query.message.chat_id)
 
             await _safe_edit(
                 query.edit_message_text(f"{query.message.text}\n\n→ {choice}"))
