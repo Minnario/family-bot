@@ -175,6 +175,47 @@ def period_buttons(tasks: List[Dict[str, Any]],
     return InlineKeyboardMarkup(rows) if rows else None
 
 
+def overdue_rows(tasks: List[Dict[str, Any]],
+                 today: date) -> List[List[InlineKeyboardButton]]:
+    """
+    Ряды «✅ + ⏰» для просроченных — те же кнопки, что у дел на сегодня.
+
+    Просроченные сами не закрываются: решение за человеком (см.
+    tasks_overdue). Но раньше закрыть их можно было только фразой, по
+    одной, и за три недели они копились до шести строк в каждой сводке.
+    ⏰ открывает то же меню, где есть «Завтра», «Через неделю» и
+    «Отменить задачу», так что один ряд покрывает все три решения.
+
+    День в ярлыке обязателен: просроченные бывают из разных дней.
+
+    Не больше восьми — самые старые. Это не та частичная клавиатура,
+    от которой отказались в build_all: закрыл одно — сводка
+    перерисуется, и снизу подтянется следующее.
+
+    Возвращает ряды, а не клавиатуру: их приклеивают к кнопкам сводки.
+    """
+    rows = []
+    for t in tasks[:8]:
+        label = (f"{day_label(t.get('date'), today)} "
+                 f"{name_prefix(t, ' · ')}{t['title']}")
+        if len(label) > 30:
+            label = label[:29] + "…"
+        rows.append([
+            InlineKeyboardButton(f"✅ {label}", callback_data=f"done:{t['id']}"),
+            InlineKeyboardButton("⏰", callback_data=f"post:{t['id']}"),
+        ])
+    return rows
+
+
+def _with_rows(kb: Optional[InlineKeyboardMarkup],
+               extra: List[List[InlineKeyboardButton]]
+               ) -> Optional[InlineKeyboardMarkup]:
+    """Добавляет ряды к клавиатуре сводки. Пусто и там и там — None."""
+    rows = [list(r) for r in kb.inline_keyboard] if kb else []
+    rows += extra
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
 def daily_buttons(tasks: List[Dict[str, Any]],
                   marked: frozenset = frozenset()
                   ) -> Optional[InlineKeyboardMarkup]:
@@ -303,7 +344,8 @@ def build_morning(today: date) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
         lines += ["", "☑️ <b>Ежедневно:</b>"]
         lines += [daily_line(t) for t in daily]
 
-    return "\n".join(lines), task_buttons(today_tasks)
+    return "\n".join(lines), _with_rows(task_buttons(today_tasks),
+                                         overdue_rows(overdue, today))
 
 
 def build_evening(today: date) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
@@ -448,10 +490,13 @@ def build_all(today: date) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
     дела и привычки в неё не попадают по определению, и человеку
     приходится спрашивать три раза.
 
-    Кнопок нет намеренно. Задач тут обычно больше восьми, а частичная
-    клавиатура (кнопки к первым восьми из двадцати) хуже, чем никакой:
-    непонятно, почему у одних дел кнопка есть, а у других нет.
-    Закрывать и переносить — из дневной или недельной сводки.
+    Кнопок к делам по дням нет намеренно. Задач тут обычно больше
+    восьми, а частичная клавиатура (кнопки к первым восьми из двадцати)
+    хуже, чем никакой: непонятно, почему у одних дел кнопка есть, а у
+    других нет. Закрывать и переносить их — из дневной или недельной.
+
+    Кнопки есть только у просроченных: это отдельный блок, и закрыть
+    их больше негде. См. overdue_rows.
     """
     last = today + timedelta(days=29)
     scheduled = tasks_for_range(today, last)
@@ -507,7 +552,7 @@ def build_all(today: date) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
         lines += ["", "🔁 <b>Ежедневные:</b>"]
         lines += [daily_line(t) for t in daily]
 
-    return "\n".join(lines), None
+    return "\n".join(lines), _with_rows(None, overdue_rows(overdue, today))
 
 
 def plural_tasks(n: int) -> str:
