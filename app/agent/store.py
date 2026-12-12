@@ -1,0 +1,328 @@
+"""
+SQL агента. Единственное место, где агент ходит в базу.
+
+Каждый запрос получает family_id и фильтрует по нему. Это и есть
+защита «агент видит только свою семью»: она стоит в базе, а не в
+промпте, и модель обойти её не может, как бы её ни просили.
+
+Соединение — то же, что у старого бота (db.connect): строки приходят
+словарями, транзакция закрывается на выходе из with.
+"""
+
+import json
+from datetime import date
+from typing import Any, Dict, List, Optional
+
+from db import connect
+
+Row = Dict[str, Any]
+
+
+# ------------------------------------------------------------------
+# Семья
+# ------------------------------------------------------------------
+
+def family(fid: int) -> Optional[Row]:
+    with connect() as c:
+        return c.execute("SELECT * FROM families WHERE id = %s", (fid,)).fetchone()
+
+
+def members(fid: int) -> List[Row]:
+    with connect() as c:
+        return c.execute("""
+            SELECT * FROM members WHERE family_id = %s ORDER BY sort_order, id
+        """, (fid,)).fetchall()
+
+
+def member_by_telegram(tg_user_id: int) -> Optional[Row]:
+    with connect() as c:
+        return c.execute("SELECT * FROM members WHERE telegram_user_id = %s",
+                         (tg_user_id,)).fetchone()
+
+
+def update_member(fid: int, mid: int, fields: Dict[str, Any]) -> Optional[Row]:
+    allowed = {"age", "aliases"}
+    sets = {k: v for k, v in fields.items() if k in allowed}
+    if not sets:
+        return None
+    cols = ", ".join(f"{k} = %({k})s" for k in sets)
+    with connect() as c:
+        return c.execute(f"""
+            UPDATE members SET {cols}
+             WHERE id = %(mid)s AND family_id = %(fid)s
+            RETURNING *
+        """, {**sets, "mid": mid, "fid": fid}).fetchone()
+
+
+def rules(fid: int) -> List[Row]:
+    with connect() as c:
+        return c.execute("""
+            SELECT * FROM family_rules
+             WHERE family_id = %s AND active ORDER BY id
+        """, (fid,)).fetchall()
+
+
+def insert_rule(fid: int, r: Dict[str, Any]) -> Row:
+    with connect() as c:
+        return c.execute("""
+            INSERT INTO family_rules
+                (family_id, member_id, kind, time_start, time_end, weekdays, source_text)
+            VALUES (%(fid)s, %(member_id)s, %(kind)s, %(time_start)s,
+                    %(time_end)s, %(weekdays)s::SMALLINT[], %(source_text)s)
+            RETURNING *
+        """, {"fid": fid, **r}).fetchone()
+
+
+def goals(fid: int) -> List[Row]:
+    with connect() as c:
+        return c.execute("""
+            SELECT * FROM goals WHERE family_id = %s AND active ORDER BY id
+        """, (fid,)).fetchall()
+
+
+def insert_goal(fid: int, g: Dict[str, Any]) -> Row:
+    with connect() as c:
+        return c.execute("""
+            INSERT INTO goals
+                (family_id, title, member_id, lead_member_id, per_week,
+                 duration_min, max_per_day, window_start, window_end, flexible)
+            VALUES (%(fid)s, %(title)s, %(member_id)s, %(lead_member_id)s,
+                    %(per_week)s, %(duration_min)s, %(max_per_day)s,
+                    %(window_start)s, %(window_end)s, %(flexible)s)
+            RETURNING *
+        """, {"fid": fid, **g}).fetchone()
+
+
+# ------------------------------------------------------------------
+# Блоки
+# ------------------------------------------------------------------
+
+def blocks(fid: int, member_ids: Optional[List[int]] = None) -> List[Row]:
+    """Все блоки семьи или только нужных людей. Их немного — фильтр по
+    датам делает timecalc, с учётом перехода через полночь."""
+    with connect() as c:
+        if member_ids is None:
+            return c.execute("SELECT * FROM blocks WHERE family_id = %s ORDER BY id",
+                             (fid,)).fetchall()
+        return c.execute("""
+            SELECT * FROM blocks WHERE family_id = %s AND member_id = ANY(%s) ORDER BY id
+        """, (fid, member_ids)).fetchall()
+
+
+def insert_block(fid: int, b: Dict[str, Any]) -> Row:
+    with connect() as c:
+        return c.execute("""
+            INSERT INTO blocks
+                (family_id, member_id, kind, title, weekdays, date, time_start, time_end)
+            VALUES (%(fid)s, %(member_id)s, %(kind)s, %(title)s,
+                    %(weekdays)s::SMALLINT[], %(date)s, %(time_start)s, %(time_end)s)
+            RETURNING *
+        """, {"fid": fid, **b}).fetchone()
+
+
+def delete_block(fid: int, bid: int) -> Optional[Row]:
+    with connect() as c:
+        return c.execute("""
+            DELETE FROM blocks WHERE id = %s AND family_id = %s RETURNING *
+        """, (bid, fid)).fetchone()
+
+
+# ------------------------------------------------------------------
+# Дела
+# ------------------------------------------------------------------
+
+_TASK_COLS = """
+    t.id, t.title, t.list, t.date, t.deadline, t.time_mode, t.time_start,
+    t.time_end, t.daypart, t.status, t.template_id, t.goal_id,
+    t.member_id, t.partner_member_id, m.name AS member, p.name AS partner
+"""
+_TASK_FROM = """
+    FROM tasks t
+    LEFT JOIN members m ON m.id = t.member_id
+    LEFT JOIN members p ON p.id = t.partner_member_id
+"""
+
+
+def tasks_between(fid: int, d1: date, d2: date,
+                  member_id: Optional[int] = None) -> List[Row]:
+    with connect() as c:
+        return c.execute(f"""
+            SELECT {_TASK_COLS} {_TASK_FROM}
+             WHERE t.family_id = %(fid)s AND t.status = 'pending'
+               AND t.date BETWEEN %(d1)s AND %(d2)s
+               AND (%(mid)s::int IS NULL
+                    OR t.member_id = %(mid)s OR t.partner_member_id = %(mid)s)
+             ORDER BY t.date, t.time_start NULLS LAST, t.id
+        """, {"fid": fid, "d1": d1, "d2": d2, "mid": member_id}).fetchall()
+
+
+def undated_tasks(fid: int, member_id: Optional[int] = None) -> List[Row]:
+    """Дела без даты (вкладка Tasks) и ежедневные."""
+    with connect() as c:
+        return c.execute(f"""
+            SELECT {_TASK_COLS} {_TASK_FROM}
+             WHERE t.family_id = %(fid)s AND t.status = 'pending' AND t.date IS NULL
+               AND (%(mid)s::int IS NULL OR t.member_id = %(mid)s)
+             ORDER BY t.list, t.deadline NULLS LAST, t.id
+        """, {"fid": fid, "mid": member_id}).fetchall()
+
+
+def find_tasks(fid: int, query: str, today: date, limit: int = 10) -> List[Row]:
+    """
+    Открытые дела по словам из названия.
+
+    Сгоревшие занятия правил недели (carry_over = FALSE, дата в прошлом)
+    не возвращаются: 23 ноября из-за них переспрос «какую тренировку
+    отменить?» предлагал даты из прошлого.
+    """
+    with connect() as c:
+        return c.execute(f"""
+            SELECT {_TASK_COLS} {_TASK_FROM}
+             WHERE t.family_id = %(fid)s AND t.status = 'pending'
+               AND t.title ILIKE %(q)s
+               AND (t.carry_over OR t.list = 'daily' OR t.date IS NULL
+                    OR t.date >= %(today)s)
+             ORDER BY t.date NULLS LAST, t.time_start NULLS LAST, t.id
+             LIMIT %(limit)s
+        """, {"fid": fid, "q": f"%{query}%", "today": today, "limit": limit}).fetchall()
+
+
+def get_task(fid: int, tid: int) -> Optional[Row]:
+    with connect() as c:
+        return c.execute(f"""
+            SELECT {_TASK_COLS} {_TASK_FROM} WHERE t.id = %s AND t.family_id = %s
+        """, (tid, fid)).fetchone()
+
+
+def insert_task(fid: int, t: Dict[str, Any]) -> int:
+    row = {"member_id": None, "partner_member_id": None, "date": None,
+           "deadline": None, "time_start": None, "time_end": None,
+           "daypart": None, "goal_id": None, **t}
+    row["carry_over"] = row["list"] != "daily"
+    with connect() as c:
+        return c.execute("""
+            INSERT INTO tasks
+                (family_id, member_id, partner_member_id, title, list, date,
+                 deadline, time_mode, time_start, time_end, daypart, goal_id, carry_over)
+            VALUES (%(fid)s, %(member_id)s, %(partner_member_id)s, %(title)s,
+                    %(list)s, %(date)s, %(deadline)s, %(time_mode)s,
+                    %(time_start)s, %(time_end)s, %(daypart)s, %(goal_id)s,
+                    %(carry_over)s)
+            RETURNING id
+        """, {"fid": fid, **row}).fetchone()["id"]
+
+
+_UPDATABLE = {"title", "member_id", "partner_member_id", "list", "date",
+              "deadline", "time_mode", "time_start", "time_end", "daypart"}
+
+
+def update_task(fid: int, tid: int, fields: Dict[str, Any],
+                postponed: bool = False) -> Optional[int]:
+    sets = {k: v for k, v in fields.items() if k in _UPDATABLE}
+    parts = [f"{k} = %({k})s" for k in sets]
+    if postponed:
+        parts.append("postponed_count = postponed_count + 1")
+    if not parts:
+        return tid
+    with connect() as c:
+        row = c.execute(f"""
+            UPDATE tasks SET {", ".join(parts)}
+             WHERE id = %(tid)s AND family_id = %(fid)s AND status = 'pending'
+            RETURNING id
+        """, {**sets, "tid": tid, "fid": fid}).fetchone()
+        return row["id"] if row else None
+
+
+def set_status(fid: int, tids: List[int], status: str) -> List[int]:
+    with connect() as c:
+        rows = c.execute("""
+            UPDATE tasks SET status = %s, completed_at = NOW()
+             WHERE id = ANY(%s) AND family_id = %s AND status = 'pending'
+            RETURNING id
+        """, (status, tids, fid)).fetchall()
+        return [r["id"] for r in rows]
+
+
+# ------------------------------------------------------------------
+# Серии (правила недели)
+# ------------------------------------------------------------------
+
+def get_template(fid: int, tpl_id: int) -> Optional[Row]:
+    with connect() as c:
+        return c.execute("""
+            SELECT tt.*, m.name AS member FROM task_templates tt
+              LEFT JOIN members m ON m.id = tt.member_id
+             WHERE tt.id = %s AND tt.family_id = %s
+        """, (tpl_id, fid)).fetchone()
+
+
+def insert_template(fid: int, t: Dict[str, Any]) -> int:
+    with connect() as c:
+        return c.execute("""
+            INSERT INTO task_templates
+                (family_id, member_id, title, weekdays, time_mode,
+                 time_start, time_end, daypart)
+            VALUES (%(fid)s, %(member_id)s, %(title)s, %(weekdays)s::SMALLINT[],
+                    %(time_mode)s, %(time_start)s, %(time_end)s, %(daypart)s)
+            RETURNING id
+        """, {"fid": fid, "time_end": None, "daypart": None, **t}).fetchone()["id"]
+
+
+def future_instances(fid: int, tpl_id: int, since: date) -> int:
+    with connect() as c:
+        return c.execute("""
+            SELECT count(*) AS n FROM tasks
+             WHERE family_id = %s AND template_id = %s
+               AND date >= %s AND status = 'pending'
+        """, (fid, tpl_id, since)).fetchone()["n"]
+
+
+def drop_series(fid: int, tpl_id: int, since: date) -> int:
+    """
+    Удаляет правило и его будущие незакрытые экземпляры.
+
+    Сначала экземпляры, потом правило: обратный порядок не сработает —
+    ON DELETE SET NULL отвяжет задачи, и найти их по template_id будет
+    уже нельзя. Прошедшие и закрытые остаются: это история, а не план.
+    """
+    with connect() as c:
+        n = c.execute("""
+            DELETE FROM tasks
+             WHERE family_id = %s AND template_id = %s
+               AND date >= %s AND status = 'pending'
+        """, (fid, tpl_id, since)).rowcount
+        c.execute("DELETE FROM task_templates WHERE id = %s AND family_id = %s",
+                  (tpl_id, fid))
+        return n
+
+
+# ------------------------------------------------------------------
+# Подтверждения
+# ------------------------------------------------------------------
+
+def insert_pending(fid: int, mid: Optional[int], kind: str,
+                   payload: Dict[str, Any], summary: str) -> int:
+    with connect() as c:
+        return c.execute("""
+            INSERT INTO pending_actions (family_id, member_id, kind, payload, summary)
+            VALUES (%s, %s, %s, %s::jsonb, %s) RETURNING id
+        """, (fid, mid, kind, json.dumps(payload, default=str), summary)).fetchone()["id"]
+
+
+def take_pending(fid: int, action_id: int, resolution: str) -> Optional[Row]:
+    """
+    Закрывает ожидающее действие и возвращает его — один раз.
+
+    Двойное нажатие на «Да» не выполнит удаление дважды: второй вызов
+    не найдёт открытой строки. Просроченное закрывается как expired
+    и не выполняется.
+    """
+    with connect() as c:
+        row = c.execute("""
+            UPDATE pending_actions
+               SET resolved_at = NOW(),
+                   resolution = CASE WHEN expires_at < NOW() THEN 'expired' ELSE %s END
+             WHERE id = %s AND family_id = %s AND resolved_at IS NULL
+            RETURNING *
+        """, (resolution, action_id, fid)).fetchone()
+        return row

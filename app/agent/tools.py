@@ -1,0 +1,827 @@
+"""
+Инструменты агента.
+
+Агент решает, ЧТО сделать; инструменты гарантируют, что сделано
+ПРАВИЛЬНО (docs/agent-spec.md, раздел «Агент»). Всё механическое —
+толкование времени, ближайший день недели, тихие часы, права,
+подтверждение опасных действий — здесь, в коде. Модель передаёт то,
+что услышала: час как есть, день недели номером, имя участника.
+
+Каждый инструмент возвращает словарь, который уходит модели:
+
+    {"ok": True, ...}                          — сделано
+    {"ok": False, "error": "..."}              — не сделано, причина
+    {"ok": False, "ask": "...", "options": []} — нужно уточнить у человека
+    {"ok": True, "needs_confirmation": True, "action_id": N, "summary": "..."}
+                                               — ждёт кнопки «Да»
+
+Подтверждение выполняет confirm_action() по нажатию кнопки. Модели
+этот вызов недоступен: «нажать Да» за человека она не может.
+"""
+
+import logging
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+from agent import store
+from agent.timecalc import (DAY, DEFAULT_QUIET, block_minutes_on, fmt,
+                            free_runs, intersect, parse_hhmm, resolve_clock,
+                            resolve_day, slot_starts, to_min, to_time)
+
+log = logging.getLogger("agent.tools")
+
+# Сколько занимает дело с одним временем начала. В базе у него нет
+# конца, а планировщику нужно знать, когда человек снова свободен.
+DEFAULT_TASK_MIN = 60
+
+# Дальше этого агент не смотрит за один вызов: календарь на полгода
+# в ответе модели — это тысячи токенов, которые никто не прочтёт.
+MAX_RANGE_DAYS = 31
+
+WEEKDAYS_EN = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+
+class ToolError(Exception):
+    """Понятная причина отказа. Уходит модели как {"ok": False, "error": ...}."""
+
+
+# ------------------------------------------------------------------
+# Контекст вызова
+# ------------------------------------------------------------------
+
+@dataclass
+class Ctx:
+    family_id: int
+    author: Dict[str, Any]                 # участник, который пишет
+    today: date
+    now_min: int                           # минуты от полуночи по часам семьи
+    _members: Optional[List[Dict]] = field(default=None, repr=False)
+
+    @classmethod
+    def build(cls, family_id: int, author_id: int,
+              now: Optional[datetime] = None) -> "Ctx":
+        fam = store.family(family_id)
+        if fam is None:
+            raise ToolError("семья не найдена")
+        now = now or datetime.now(ZoneInfo(fam["timezone"]))
+        members = store.members(family_id)
+        author = next((m for m in members if m["id"] == author_id), None)
+        if author is None:
+            raise ToolError("автор не из этой семьи")
+        return cls(family_id, author, now.date(), now.hour * 60 + now.minute, members)
+
+    @property
+    def members(self) -> List[Dict]:
+        if self._members is None:
+            self._members = store.members(self.family_id)
+        return self._members
+
+    def can_edit(self) -> bool:
+        return self.author["is_owner"] or self.author["can_edit_tasks"]
+
+
+def _need_edit(ctx: Ctx) -> None:
+    if not ctx.can_edit():
+        raise ToolError(f"{ctx.author['name']} cannot change tasks: "
+                        f"the family owner has not allowed it")
+
+
+def _member(ctx: Ctx, name: Optional[str]) -> Optional[Dict]:
+    """
+    Участник по имени или другому написанию, без учёта регистра.
+
+    Падежи («Севе», «с Севой») сюда не доходят: агент передаёт имя так,
+    как оно записано в get_family. Не нашли — ошибка со списком имён,
+    чтобы модель исправилась сама, а не гадала.
+    """
+    if name is None or str(name).strip() == "":
+        return None
+    key = str(name).strip().casefold()
+    for m in ctx.members:
+        if key == m["name"].casefold() or key in (a.casefold() for a in m["aliases"]):
+            return m
+    names = ", ".join(m["name"] for m in ctx.members)
+    raise ToolError(f"no family member '{name}'. Members: {names}")
+
+
+def _quiet(ctx: Ctx) -> List[Tuple[int, int]]:
+    """Тихие часы семьи; если семья не задавала — как у старого бота."""
+    q = [(to_min(r["time_start"]), to_min(r["time_end"]))
+         for r in store.rules(ctx.family_id)
+         if r["kind"] == "quiet_hours" and r["member_id"] is None]
+    return q or [DEFAULT_QUIET]
+
+
+def _day(ctx: Ctx, a: Dict[str, Any]) -> Optional[date]:
+    try:
+        return resolve_day(ctx.today, iso=a.get("date"), weekday=a.get("weekday"),
+                           relative=a.get("day"))
+    except ValueError as e:
+        raise ToolError(str(e))
+
+
+def _clock(ctx: Ctx, hour: int, minute: int, part: Optional[str]) -> Dict[str, Any]:
+    r = resolve_clock(int(hour), int(minute or 0), part, _quiet(ctx))
+    if r.status == "invalid":
+        raise ToolError(r.reason)
+    if r.status == "ask":
+        return {"ask": True, "options": [fmt(m) for m in r.options]}
+    return {"ask": False, "min": r.minutes, "in_quiet": r.in_quiet}
+
+
+def _task_out(t: Dict[str, Any]) -> Dict[str, Any]:
+    out = {"id": t["id"], "title": t["title"], "member": t.get("member") or "Family",
+           "list": t["list"]}
+    if t.get("partner"):
+        out["with"] = t["partner"]
+    if t.get("date"):
+        out["date"] = t["date"].isoformat()
+        out["weekday"] = WEEKDAYS_EN[t["date"].weekday()]
+    if t.get("time_start"):
+        out["time"] = t["time_start"].strftime("%H:%M")
+        if t.get("time_end"):
+            out["time"] += "–" + t["time_end"].strftime("%H:%M")
+    if t.get("deadline"):
+        out["deadline"] = t["deadline"].isoformat()
+    if t.get("template_id"):
+        out["series_id"] = t["template_id"]
+    if t.get("goal_id"):
+        out["goal_id"] = t["goal_id"]
+    return out
+
+
+# ------------------------------------------------------------------
+# Занятость
+# ------------------------------------------------------------------
+
+def _busy(ctx: Ctx, member_id: int, day: date,
+          blocks: List[Dict], tasks: List[Dict]) -> List[Tuple[int, int, str]]:
+    """Занятые интервалы человека в этот день: (начало, конец, что)."""
+    out: List[Tuple[int, int, str]] = []
+    has_sleep = False
+    for b in blocks:
+        if b["member_id"] != member_id:
+            continue
+        has_sleep |= b["kind"] == "sleep"
+        for s, e in block_minutes_on(day, b["date"], b["weekdays"],
+                                     to_min(b["time_start"]), to_min(b["time_end"])):
+            out.append((s, e, b["kind"]))
+    if not has_sleep:
+        # Нет своего сна — тихие часы семьи считаются сном.
+        for qs, qe in _quiet(ctx):
+            for s, e in block_minutes_on(day, None, range(7), qs, qe):
+                out.append((s, e, "sleep"))
+    for t in tasks:
+        if t["date"] != day or not t["time_start"]:
+            continue
+        if member_id not in (t["member_id"], t["partner_member_id"]):
+            continue
+        s = to_min(t["time_start"])
+        e = to_min(t["time_end"]) if t["time_end"] else s + DEFAULT_TASK_MIN
+        out.append((s, min(e, DAY), "goal" if t["goal_id"] else "task"))
+    return out
+
+
+def _conflicts(ctx: Ctx, member_id: int, day: date, s: int, e: int,
+               ignore_task: Optional[int] = None) -> List[str]:
+    blocks = store.blocks(ctx.family_id, [member_id])
+    tasks = [t for t in store.tasks_between(ctx.family_id, day, day, member_id)
+             if t["id"] != ignore_task]
+    hits = []
+    for bs, be, what in _busy(ctx, member_id, day, blocks, tasks):
+        if bs < e and s < be:
+            hits.append(f"{what} {fmt(bs)}–{fmt(be)}")
+    return hits
+
+
+# ------------------------------------------------------------------
+# Инструменты: чтение
+# ------------------------------------------------------------------
+
+def get_family(ctx: Ctx) -> Dict[str, Any]:
+    fam = store.family(ctx.family_id)
+    rules = store.rules(ctx.family_id)
+    goals = store.goals(ctx.family_id)
+    names = {m["id"]: m["name"] for m in ctx.members}
+    return {
+        "ok": True,
+        "family": fam["name"],
+        "today": ctx.today.isoformat(),
+        "weekday": WEEKDAYS_EN[ctx.today.weekday()],
+        "now": fmt(ctx.now_min),
+        "you": ctx.author["name"],
+        "members": [{"name": m["name"], "aliases": m["aliases"], "role": m["role"],
+                     "age": m["age"], "owner": m["is_owner"]} for m in ctx.members],
+        "rules": [{"id": r["id"], "kind": r["kind"],
+                   "member": names.get(r["member_id"], "Family"),
+                   "from": r["time_start"].strftime("%H:%M") if r["time_start"] else None,
+                   "to": r["time_end"].strftime("%H:%M") if r["time_end"] else None,
+                   "weekdays": r["weekdays"], "said": r["source_text"]} for r in rules],
+        "goals": [{"id": g["id"], "title": g["title"],
+                   "with": names.get(g["member_id"]), "lead": names.get(g["lead_member_id"]),
+                   "per_week": g["per_week"], "minutes": g["duration_min"],
+                   "flexible": g["flexible"]} for g in goals],
+        "summaries": {"morning": fam["morning_digest"].strftime("%H:%M") if fam["morning_digest"] else None,
+                      "evening": fam["evening_digest"].strftime("%H:%M") if fam["evening_digest"] else None},
+    }
+
+
+def list_calendar(ctx: Ctx, date_from: Optional[str] = None,
+                  date_to: Optional[str] = None, member: Optional[str] = None,
+                  include_undated: bool = False) -> Dict[str, Any]:
+    d1 = date.fromisoformat(date_from) if date_from else ctx.today
+    d2 = date.fromisoformat(date_to) if date_to else d1
+    if d2 < d1:
+        raise ToolError("date_to is before date_from")
+    if (d2 - d1).days >= MAX_RANGE_DAYS:
+        raise ToolError(f"at most {MAX_RANGE_DAYS} days per call")
+    m = _member(ctx, member)
+    tasks = store.tasks_between(ctx.family_id, d1, d2, m["id"] if m else None)
+    blocks = store.blocks(ctx.family_id, [m["id"]] if m else None)
+    names = {x["id"]: x["name"] for x in ctx.members}
+    days = []
+    d = d1
+    while d <= d2:
+        bl = []
+        for b in blocks:
+            for s, e in block_minutes_on(d, b["date"], b["weekdays"],
+                                         to_min(b["time_start"]), to_min(b["time_end"])):
+                if b["kind"] == "sleep":
+                    continue          # сон каждый день — в календаре он только шум
+                bl.append({"id": b["id"], "member": names[b["member_id"]],
+                           "kind": b["kind"], "time": f"{fmt(s)}–{fmt(e)}"})
+        days.append({"date": d.isoformat(), "weekday": WEEKDAYS_EN[d.weekday()],
+                     "tasks": [_task_out(t) for t in tasks if t["date"] == d],
+                     "blocks": bl})
+        d += timedelta(days=1)
+    out: Dict[str, Any] = {"ok": True, "days": days}
+    if include_undated:
+        out["undated"] = [_task_out(t) for t in
+                          store.undated_tasks(ctx.family_id, m["id"] if m else None)]
+    return out
+
+
+def find_tasks(ctx: Ctx, query: str) -> Dict[str, Any]:
+    rows = store.find_tasks(ctx.family_id, query.strip(), ctx.today)
+    return {"ok": True, "tasks": [_task_out(t) for t in rows]}
+
+
+def find_free_slots(ctx: Ctx, members: List[str], duration_min: int,
+                    date_from: Optional[str] = None, date_to: Optional[str] = None,
+                    window_start: Optional[str] = None,
+                    window_end: Optional[str] = None) -> Dict[str, Any]:
+    """Время, когда свободны ВСЕ названные люди сразу."""
+    if not members:
+        raise ToolError("name at least one member")
+    if not 5 <= int(duration_min) <= 480:
+        raise ToolError("duration_min must be 5–480")
+    ms = [_member(ctx, n) for n in members]
+    d1 = date.fromisoformat(date_from) if date_from else ctx.today
+    d2 = date.fromisoformat(date_to) if date_to else d1 + timedelta(days=6)
+    if (d2 - d1).days >= MAX_RANGE_DAYS:
+        raise ToolError(f"at most {MAX_RANGE_DAYS} days per call")
+    lo, hi = 0, DAY
+    if window_start or window_end:
+        try:
+            lo, hi = parse_hhmm(window_start or "00:00"), parse_hhmm(window_end or "24:00")
+        except ValueError as e:
+            raise ToolError(str(e))
+    no_days = {wd for r in store.rules(ctx.family_id) if r["kind"] == "no_day"
+               for wd in (r["weekdays"] or [])}
+    ids = [m["id"] for m in ms]
+    blocks = store.blocks(ctx.family_id, ids)
+    tasks = store.tasks_between(ctx.family_id, d1, d2)
+    slots = []
+    d = d1
+    while d <= d2:
+        if d.weekday() not in no_days:
+            start = max(lo, ctx.now_min + 15) if d == ctx.today else lo
+            common = [(start, hi)] if start < hi else []
+            for mid in ids:
+                busy = [(s, e) for s, e, _ in _busy(ctx, mid, d, blocks, tasks)]
+                common = intersect(common, free_runs(busy, start, hi))
+            for s, e in common:
+                if e - s >= int(duration_min):
+                    slots.append({"date": d.isoformat(), "weekday": WEEKDAYS_EN[d.weekday()],
+                                  "from": fmt(s), "to": fmt(e)})
+        d += timedelta(days=1)
+    return {"ok": True, "members": [m["name"] for m in ms], "free": slots[:20]}
+
+
+def free_time(ctx: Ctx, member: str, week_of: Optional[str] = None) -> Dict[str, Any]:
+    """Сколько часов за неделю уходит на сон, работу, дела — и сколько остаётся."""
+    m = _member(ctx, member)
+    ref = date.fromisoformat(week_of) if week_of else ctx.today
+    mon = ref - timedelta(days=ref.weekday())
+    sun = mon + timedelta(days=6)
+    blocks = store.blocks(ctx.family_id, [m["id"]])
+    tasks = store.tasks_between(ctx.family_id, mon, sun, m["id"])
+    # Приоритет на случай пересечений: минута считается один раз,
+    # за самым «твёрдым» занятием.
+    order = ["sleep", "work", "school", "other", "goal", "task"]
+    total = {k: 0 for k in order}
+    per_day = []
+    for i in range(7):
+        d = mon + timedelta(days=i)
+        label = [None] * DAY
+        for s, e, what in sorted(_busy(ctx, m["id"], d, blocks, tasks),
+                                 key=lambda x: order.index(x[2])):
+            for x in range(s, e):
+                if label[x] is None:
+                    label[x] = what
+        for k in order:
+            total[k] += label.count(k)
+        per_day.append({"date": d.isoformat(), "weekday": WEEKDAYS_EN[d.weekday()],
+                        "free_h": round(label.count(None) / 60, 1)})
+    hours = {k: round(v / 60, 1) for k, v in total.items() if v}
+    busy = sum(total.values())
+    return {"ok": True, "member": m["name"], "week": f"{mon.isoformat()}..{sun.isoformat()}",
+            "hours": hours, "free_h": round((7 * DAY - busy) / 60, 1), "days": per_day}
+
+
+# ------------------------------------------------------------------
+# Инструменты: изменения
+# ------------------------------------------------------------------
+
+def _time_fields(ctx: Ctx, a: Dict[str, Any], day: Optional[date],
+                 day_named: bool) -> Tuple[Dict[str, Any], Optional[Dict], Optional[date]]:
+    """
+    Время дела из hour/minute/part_of_day (+ end_hour).
+
+    Возвращает (поля для базы, переспрос или None, день). День может
+    поменяться: время без дня — сегодня.
+    """
+    if a.get("hour") is None:
+        return ({"time_mode": "allday" if day else "undated"}, None, day)
+    c = _clock(ctx, a["hour"], a.get("minute") or 0, a.get("part_of_day"))
+    if c["ask"]:
+        return ({}, {"ok": False, "ask": "Which time?", "options": c["options"]}, day)
+    start = c["min"]
+    if day is None:
+        day = ctx.today
+        if start < ctx.now_min:
+            # «в 9» в 15:37: сегодняшние 09:00 уже прошли. Записать в прошлое —
+            # мёртвая задача без напоминаний; молча на завтра — догадка.
+            # Спрашиваем.
+            return ({}, {"ok": False, "ask": f"{fmt(start)} has already passed today. "
+                         "Today or tomorrow?", "options": ["today", "tomorrow"]}, day)
+    fields: Dict[str, Any] = {"time_mode": "exact", "time_start": to_time(start)}
+    if a.get("end_hour") is not None:
+        end = int(a["end_hour"]) * 60 + int(a.get("end_minute") or 0)
+        if end <= start and end + 720 > start:
+            end += 720                       # «с 4 до 6» → 16:00–18:00
+        if not start < end <= DAY:
+            raise ToolError("end time must be after start time")
+        fields.update(time_mode="range", time_end=to_time(end))
+    if c["in_quiet"]:
+        fields["_warning"] = f"{fmt(start)} is in the family's quiet hours"
+    return fields, None, day
+
+
+def create_task(ctx: Ctx, title: str, member: Optional[str] = None,
+                with_member: Optional[str] = None, **a: Any) -> Dict[str, Any]:
+    _need_edit(ctx)
+    title = (title or "").strip()
+    if not title:
+        raise ToolError("title is empty")
+    m = _member(ctx, member)
+    partner = _member(ctx, with_member)
+    if partner and m and partner["id"] == m["id"]:
+        partner = None
+    daily = bool(a.get("daily"))
+    day = None if daily else _day(ctx, a)
+    if day is not None and day < ctx.today:
+        raise ToolError(f"{day.isoformat()} is in the past")
+    fields, ask, day = _time_fields(ctx, a, day, day is not None)
+    if ask:
+        return ask
+    warning = fields.pop("_warning", None)
+    if daily:
+        lst, day = "daily", None
+        if fields.get("time_mode") == "allday":
+            fields["time_mode"] = "undated"
+    else:
+        lst = "scheduled" if day else "backlog"
+    deadline = a.get("deadline")
+    row = {"title": title, "member_id": m["id"] if m else None,
+           "partner_member_id": partner["id"] if partner else None,
+           "list": lst, "date": day,
+           "deadline": date.fromisoformat(deadline) if deadline else None, **fields}
+    tid = store.insert_task(ctx.family_id, row)
+    out: Dict[str, Any] = {"ok": True, "task": _task_out(store.get_task(ctx.family_id, tid))}
+    warnings = [warning] if warning else []
+    if day and fields.get("time_start"):
+        s = to_min(fields["time_start"])
+        e = to_min(fields["time_end"]) if fields.get("time_end") else s + DEFAULT_TASK_MIN
+        for who in [x for x in (m, partner) if x]:
+            hits = _conflicts(ctx, who["id"], day, s, e, ignore_task=tid)
+            if hits:
+                warnings.append(f"{who['name']} is busy then: {', '.join(hits)}")
+    if warnings:
+        out["warnings"] = warnings
+    return out
+
+
+def create_series(ctx: Ctx, title: str, weekdays: List[int],
+                  member: Optional[str] = None, **a: Any) -> Dict[str, Any]:
+    """Дело по дням недели. Экземпляры появятся на две недели вперёд."""
+    _need_edit(ctx)
+    wds = sorted({int(w) for w in weekdays or []})
+    if not wds or not all(0 <= w <= 6 for w in wds):
+        raise ToolError("weekdays: list of 0..6 (0 = Monday)")
+    m = _member(ctx, member)
+    fields: Dict[str, Any] = {"time_mode": "allday"}
+    if a.get("hour") is not None:
+        c = _clock(ctx, a["hour"], a.get("minute") or 0, a.get("part_of_day"))
+        if c["ask"]:
+            return {"ok": False, "ask": "Which time?", "options": c["options"]}
+        fields = {"time_mode": "exact", "time_start": to_time(c["min"])}
+    tpl = store.insert_template(ctx.family_id, {"title": title.strip(),
+                                                "member_id": m["id"] if m else None,
+                                                "weekdays": wds, **fields})
+    import db                                   # развёртка — общая со старым ботом
+    db.expand_templates(ctx.today)
+    return {"ok": True, "series_id": tpl, "title": title.strip(),
+            "member": m["name"] if m else "Family",
+            "weekdays": [WEEKDAYS_EN[w] for w in wds],
+            "time": fields["time_start"].strftime("%H:%M") if "time_start" in fields else None}
+
+
+def update_task(ctx: Ctx, task_id: int, title: Optional[str] = None,
+                member: Optional[str] = None, **a: Any) -> Dict[str, Any]:
+    """Перенос, новое время, новое название или исполнитель."""
+    _need_edit(ctx)
+    t = store.get_task(ctx.family_id, int(task_id))
+    if t is None or t["status"] != "pending":
+        raise ToolError(f"no open task {task_id}")
+    fields: Dict[str, Any] = {}
+    if title:
+        fields["title"] = title.strip()
+    if member is not None:
+        m = _member(ctx, member)
+        fields["member_id"] = m["id"] if m else None
+    new_day = _day(ctx, a)
+    if a.get("remove_date"):
+        fields.update(date=None, list="backlog", time_mode="undated",
+                      time_start=None, time_end=None, daypart=None)
+    elif new_day is not None or a.get("hour") is not None:
+        if new_day is not None and new_day < ctx.today:
+            raise ToolError(f"{new_day.isoformat()} is in the past")
+        day = new_day or t["date"]
+        if a.get("hour") is not None:
+            tf, ask, day = _time_fields(ctx, a, day, day is not None)
+            if ask:
+                return ask
+            tf.pop("_warning", None)
+            fields.update(tf)
+        if day is not None and t["list"] != "daily":
+            fields.update(date=day, list="scheduled")
+            if fields.get("time_mode") is None and t["time_mode"] == "undated":
+                fields["time_mode"] = "allday"
+    # Перенос вперёд считается переносом: четвёртый подряд — сигнал,
+    # что дело не будет сделано (как в старом боте).
+    postponed = (fields.get("date") is not None and t["date"] is not None
+                 and fields["date"] > t["date"])
+    if store.update_task(ctx.family_id, t["id"], fields, postponed=postponed) is None:
+        raise ToolError(f"no open task {task_id}")
+    return {"ok": True, "task": _task_out(store.get_task(ctx.family_id, t["id"]))}
+
+
+def complete_task(ctx: Ctx, task_id: int) -> Dict[str, Any]:
+    _need_edit(ctx)
+    done = store.set_status(ctx.family_id, [int(task_id)], "done")
+    if not done:
+        raise ToolError(f"no open task {task_id}")
+    return {"ok": True, "done": done}
+
+
+def cancel_tasks(ctx: Ctx, task_ids: List[int]) -> Dict[str, Any]:
+    """Одно дело — сразу. Несколько — только после кнопки «Да»."""
+    _need_edit(ctx)
+    ids = sorted({int(x) for x in task_ids or []})
+    if not ids:
+        raise ToolError("no task ids")
+    tasks = [store.get_task(ctx.family_id, i) for i in ids]
+    missing = [i for i, t in zip(ids, tasks) if t is None or t["status"] != "pending"]
+    if missing:
+        raise ToolError(f"no open tasks: {missing}")
+    if len(ids) == 1:
+        store.set_status(ctx.family_id, ids, "cancelled")
+        return {"ok": True, "cancelled": [_task_out(tasks[0])]}
+    lines = [f"{t['title']} ({t['member'] or 'Family'}"
+             f"{', ' + t['date'].isoformat() if t['date'] else ''})" for t in tasks]
+    summary = f"Cancel {len(ids)} tasks: " + "; ".join(lines)
+    aid = store.insert_pending(ctx.family_id, ctx.author["id"], "cancel_tasks",
+                               {"task_ids": ids}, summary)
+    return {"ok": True, "needs_confirmation": True, "action_id": aid, "summary": summary}
+
+
+def cancel_series(ctx: Ctx, series_id: Optional[int] = None,
+                  task_id: Optional[int] = None) -> Dict[str, Any]:
+    """Удалить повторяющееся дело целиком — только после кнопки «Да»."""
+    _need_edit(ctx)
+    if series_id is None and task_id is not None:
+        t = store.get_task(ctx.family_id, int(task_id))
+        series_id = t["template_id"] if t else None
+        if series_id is None:
+            raise ToolError(f"task {task_id} is not part of a series")
+    if series_id is None:
+        raise ToolError("give series_id or task_id")
+    tpl = store.get_template(ctx.family_id, int(series_id))
+    if tpl is None:
+        raise ToolError(f"no series {series_id}")
+    n = store.future_instances(ctx.family_id, tpl["id"], ctx.today)
+    days = " ".join(WEEKDAYS_EN[w] for w in tpl["weekdays"])
+    summary = (f"Remove for good: {tpl['member'] or 'Family'} — {tpl['title']} "
+               f"({days}), {n} upcoming")
+    aid = store.insert_pending(ctx.family_id, ctx.author["id"], "cancel_series",
+                               {"series_id": tpl["id"]}, summary)
+    return {"ok": True, "needs_confirmation": True, "action_id": aid, "summary": summary}
+
+
+def set_block(ctx: Ctx, member: str, kind: str, start: str, end: str,
+              weekdays: Optional[List[int]] = None, **a: Any) -> Dict[str, Any]:
+    """Сон, смена, школа. Смена — на дату, сон и школа — по дням недели."""
+    _need_edit(ctx)
+    m = _member(ctx, member)
+    if m is None:
+        raise ToolError("a block needs a member")
+    if kind not in ("sleep", "work", "school", "other"):
+        raise ToolError("kind: sleep, work, school or other")
+    day = _day(ctx, a)
+    if (day is None) == (not weekdays):
+        raise ToolError("give either a day (date/weekday/day) or a weekdays list")
+    try:
+        s, e = parse_hhmm(start), parse_hhmm(end)
+    except ValueError as err:
+        raise ToolError(str(err))
+    if s == e:
+        raise ToolError("start and end are the same")
+    row = store.insert_block(ctx.family_id, {
+        "member_id": m["id"], "kind": kind, "title": a.get("title"),
+        "weekdays": sorted({int(w) for w in weekdays}) if weekdays else None,
+        "date": day, "time_start": to_time(s), "time_end": to_time(e % DAY)})
+    out: Dict[str, Any] = {"ok": True, "block": {"id": row["id"], "member": m["name"],
+                                                 "kind": kind, "time": f"{fmt(s)}–{fmt(e)}"}}
+    if day:
+        out["block"]["date"] = day.isoformat()
+        # Смена задела занятия? Агент сам ничего не переставляет — только
+        # называет их, и человек решает (docs/agent-spec.md, «Цели недели»).
+        hit = [_task_out(t) for t in store.tasks_between(ctx.family_id, day, day, m["id"])
+               if t["time_start"] and _overlap(t, s, e)]
+        if hit:
+            out["clashes"] = hit
+    return out
+
+
+def _overlap(t: Dict, s: int, e: int) -> bool:
+    ts = to_min(t["time_start"])
+    te = to_min(t["time_end"]) if t["time_end"] else ts + DEFAULT_TASK_MIN
+    if s < e:
+        return ts < e and s < te
+    return te > s or ts < e
+
+
+def delete_block(ctx: Ctx, block_id: int) -> Dict[str, Any]:
+    _need_edit(ctx)
+    row = store.delete_block(ctx.family_id, int(block_id))
+    if row is None:
+        raise ToolError(f"no block {block_id}")
+    return {"ok": True, "deleted": block_id}
+
+
+def set_rule(ctx: Ctx, kind: str, said: str, start: Optional[str] = None,
+             end: Optional[str] = None, weekdays: Optional[List[int]] = None,
+             member: Optional[str] = None) -> Dict[str, Any]:
+    """Правило семьи — после подтверждения: оно меняет толкование всего."""
+    _need_edit(ctx)
+    if kind not in ("quiet_hours", "activity_window", "no_day"):
+        raise ToolError("kind: quiet_hours, activity_window or no_day")
+    m = _member(ctx, member)
+    payload: Dict[str, Any] = {"kind": kind, "member_id": m["id"] if m else None,
+                               "time_start": None, "time_end": None,
+                               "weekdays": None, "source_text": said}
+    if kind == "no_day":
+        wds = sorted({int(w) for w in weekdays or []})
+        if not wds:
+            raise ToolError("no_day needs weekdays")
+        payload["weekdays"] = wds
+        desc = "no activities on " + " ".join(WEEKDAYS_EN[w] for w in wds)
+    else:
+        try:
+            s, e = parse_hhmm(start or ""), parse_hhmm(end or "")
+        except ValueError as err:
+            raise ToolError(str(err))
+        payload.update(time_start=fmt(s), time_end=fmt(e))
+        desc = f"{kind.replace('_', ' ')} {fmt(s)}–{fmt(e)}"
+    summary = f"New rule for {m['name'] if m else 'the family'}: {desc}"
+    aid = store.insert_pending(ctx.family_id, ctx.author["id"], "set_rule", payload, summary)
+    return {"ok": True, "needs_confirmation": True, "action_id": aid, "summary": summary}
+
+
+def set_goal(ctx: Ctx, title: str, per_week: int, duration_min: int,
+             member: Optional[str] = None, lead: Optional[str] = None,
+             window_start: Optional[str] = None, window_end: Optional[str] = None,
+             flexible: bool = False, max_per_day: int = 1) -> Dict[str, Any]:
+    _need_edit(ctx)
+    m, ld = _member(ctx, member), _member(ctx, lead)
+    if not 1 <= int(per_week) <= 14:
+        raise ToolError("per_week must be 1–14")
+    if not 5 <= int(duration_min) <= 480:
+        raise ToolError("duration_min must be 5–480")
+    ws = we = None
+    if window_start or window_end:
+        try:
+            ws, we = parse_hhmm(window_start or ""), parse_hhmm(window_end or "")
+        except ValueError as err:
+            raise ToolError(str(err))
+        if we <= ws:
+            raise ToolError("window end must be after start")
+    g = store.insert_goal(ctx.family_id, {
+        "title": title.strip(), "member_id": m["id"] if m else None,
+        "lead_member_id": ld["id"] if ld else None, "per_week": int(per_week),
+        "duration_min": int(duration_min), "max_per_day": int(max_per_day),
+        "window_start": to_time(ws) if ws is not None else None,
+        "window_end": to_time(we) if we is not None else None,
+        "flexible": bool(flexible)})
+    return {"ok": True, "goal_id": g["id"], "title": g["title"]}
+
+
+def update_member(ctx: Ctx, member: str, age: Optional[int] = None,
+                  aliases: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Возраст и другие написания имени. Только владелец."""
+    if not ctx.author["is_owner"]:
+        raise ToolError("only the family owner can change member details")
+    m = _member(ctx, member)
+    fields: Dict[str, Any] = {}
+    if age is not None:
+        if not 0 <= int(age) <= 120:
+            raise ToolError("age must be 0–120")
+        fields["age"] = int(age)
+    if aliases is not None:
+        fields["aliases"] = [str(x).strip() for x in aliases if str(x).strip()]
+    row = store.update_member(ctx.family_id, m["id"], fields)
+    if row is None:
+        raise ToolError("nothing to change")
+    ctx._members = None
+    return {"ok": True, "member": row["name"], "age": row["age"], "aliases": row["aliases"]}
+
+
+# ------------------------------------------------------------------
+# Подтверждения — только из кода кнопок, не из модели
+# ------------------------------------------------------------------
+
+def confirm_action(ctx: Ctx, action_id: int) -> Dict[str, Any]:
+    _need_edit(ctx)
+    act = store.take_pending(ctx.family_id, int(action_id), "confirmed")
+    if act is None:
+        return {"ok": False, "error": "already answered or not found"}
+    if act["resolution"] == "expired":
+        return {"ok": False, "error": "this request has expired — ask again"}
+    p = act["payload"]
+    if act["kind"] == "cancel_series":
+        n = store.drop_series(ctx.family_id, p["series_id"], ctx.today)
+        return {"ok": True, "done": act["summary"], "removed_upcoming": n}
+    if act["kind"] == "cancel_tasks":
+        done = store.set_status(ctx.family_id, p["task_ids"], "cancelled")
+        return {"ok": True, "done": act["summary"], "cancelled": done}
+    if act["kind"] == "set_rule":
+        store.insert_rule(ctx.family_id, p)
+        return {"ok": True, "done": act["summary"]}
+    return {"ok": False, "error": f"unknown action {act['kind']}"}
+
+
+def decline_action(ctx: Ctx, action_id: int) -> Dict[str, Any]:
+    act = store.take_pending(ctx.family_id, int(action_id), "declined")
+    return {"ok": act is not None}
+
+
+# ------------------------------------------------------------------
+# Описание для модели
+# ------------------------------------------------------------------
+# Схемы — по формату tool use Anthropic. Описания по-английски: модель
+# читает их лучше, а человеку они не показываются.
+
+_DAY_PROPS = {
+    "date": {"type": "string", "description": "Exact date YYYY-MM-DD, only if the person named a date"},
+    "weekday": {"type": "integer", "minimum": 0, "maximum": 6,
+                "description": "Weekday the person named, 0=Monday. The code picks the nearest one"},
+    "day": {"type": "string", "enum": ["today", "tomorrow", "day_after_tomorrow"]},
+}
+_TIME_PROPS = {
+    "hour": {"type": "integer", "minimum": 0, "maximum": 23,
+             "description": "Hour exactly as said: 'at 7' → 7, '1.30' → 1. Never convert to 24h yourself"},
+    "minute": {"type": "integer", "minimum": 0, "maximum": 59},
+    "part_of_day": {"type": "string", "enum": ["morning", "afternoon", "evening", "night"],
+                    "description": "Only if the person said it ('in the morning', 'вечером', '5 утра')"},
+}
+
+SPECS: List[Dict[str, Any]] = [
+    {"name": "get_family", "description": "Family members, rules, goals, today's date and time. Call first if unsure who is who.",
+     "input_schema": {"type": "object", "properties": {}}},
+    {"name": "list_calendar", "description": "Tasks and busy blocks by day. Up to 31 days.",
+     "input_schema": {"type": "object", "properties": {
+         "date_from": {"type": "string"}, "date_to": {"type": "string"},
+         "member": {"type": "string"}, "include_undated": {"type": "boolean"}}}},
+    {"name": "find_tasks", "description": "Find open tasks by words in the title. Use to get task ids before changing them.",
+     "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+    {"name": "create_task", "description": "Create one task. No day and no hour → a task without a date (Tasks tab). Hour without day → today.",
+     "input_schema": {"type": "object", "properties": {
+         "title": {"type": "string"},
+         "member": {"type": "string", "description": "Who does it; omit for a family task"},
+         "with_member": {"type": "string", "description": "Second person taking part, e.g. the parent in 'maths with Seva'"},
+         **_DAY_PROPS, **_TIME_PROPS,
+         "end_hour": {"type": "integer"}, "end_minute": {"type": "integer"},
+         "deadline": {"type": "string", "description": "YYYY-MM-DD for a task without a date"},
+         "daily": {"type": "boolean", "description": "Every-day habit"}},
+         "required": ["title"]}},
+    {"name": "create_series", "description": "A task that repeats on weekdays ('every Tuesday', three or more named days).",
+     "input_schema": {"type": "object", "properties": {
+         "title": {"type": "string"}, "member": {"type": "string"},
+         "weekdays": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 6}},
+         **_TIME_PROPS}, "required": ["title", "weekdays"]}},
+    {"name": "update_task", "description": "Move a task to another day or time, rename it, change who does it, or remove its date.",
+     "input_schema": {"type": "object", "properties": {
+         "task_id": {"type": "integer"}, "title": {"type": "string"}, "member": {"type": "string"},
+         **_DAY_PROPS, **_TIME_PROPS, "end_hour": {"type": "integer"}, "end_minute": {"type": "integer"},
+         "remove_date": {"type": "boolean"}}, "required": ["task_id"]}},
+    {"name": "complete_task", "description": "Mark a task done.",
+     "input_schema": {"type": "object", "properties": {"task_id": {"type": "integer"}}, "required": ["task_id"]}},
+    {"name": "cancel_tasks", "description": "Cancel tasks. Several at once need the person's confirmation button.",
+     "input_schema": {"type": "object", "properties": {
+         "task_ids": {"type": "array", "items": {"type": "integer"}}}, "required": ["task_ids"]}},
+    {"name": "cancel_series", "description": "Remove a repeating task for good ('cancel all', 'no more'). Needs the confirmation button.",
+     "input_schema": {"type": "object", "properties": {
+         "series_id": {"type": "integer"}, "task_id": {"type": "integer"}}}},
+    {"name": "set_block", "description": "Busy time: sleep, work shift, school. A shift has a day; sleep and school have weekdays. Times HH:MM, 24h.",
+     "input_schema": {"type": "object", "properties": {
+         "member": {"type": "string"}, "kind": {"type": "string", "enum": ["sleep", "work", "school", "other"]},
+         "start": {"type": "string"}, "end": {"type": "string"},
+         "weekdays": {"type": "array", "items": {"type": "integer"}}, **_DAY_PROPS,
+         "title": {"type": "string"}}, "required": ["member", "kind", "start", "end"]}},
+    {"name": "delete_block", "description": "Delete a busy block by id.",
+     "input_schema": {"type": "object", "properties": {"block_id": {"type": "integer"}}, "required": ["block_id"]}},
+    {"name": "set_rule", "description": "Family rule: quiet_hours (when the family sleeps), activity_window (when to do activities with kids), no_day. Needs confirmation.",
+     "input_schema": {"type": "object", "properties": {
+         "kind": {"type": "string", "enum": ["quiet_hours", "activity_window", "no_day"]},
+         "said": {"type": "string", "description": "The person's own words"},
+         "start": {"type": "string"}, "end": {"type": "string"},
+         "weekdays": {"type": "array", "items": {"type": "integer"}}, "member": {"type": "string"}},
+         "required": ["kind", "said"]}},
+    {"name": "set_goal", "description": "Weekly goal: something to do N times a week without a fixed time.",
+     "input_schema": {"type": "object", "properties": {
+         "title": {"type": "string"}, "per_week": {"type": "integer"}, "duration_min": {"type": "integer"},
+         "member": {"type": "string", "description": "With or for whom"},
+         "lead": {"type": "string", "description": "Who leads; omit = any free parent"},
+         "window_start": {"type": "string"}, "window_end": {"type": "string"},
+         "flexible": {"type": "boolean"}, "max_per_day": {"type": "integer"}},
+         "required": ["title", "per_week", "duration_min"]}},
+    {"name": "find_free_slots", "description": "When ALL the named people are free at once.",
+     "input_schema": {"type": "object", "properties": {
+         "members": {"type": "array", "items": {"type": "string"}}, "duration_min": {"type": "integer"},
+         "date_from": {"type": "string"}, "date_to": {"type": "string"},
+         "window_start": {"type": "string"}, "window_end": {"type": "string"}},
+         "required": ["members", "duration_min"]}},
+    {"name": "free_time", "description": "Hours a person spends on sleep, work, tasks in a week, and how much is free.",
+     "input_schema": {"type": "object", "properties": {
+         "member": {"type": "string"}, "week_of": {"type": "string"}}, "required": ["member"]}},
+    {"name": "update_member", "description": "Set a member's age or other spellings of the name. Owner only.",
+     "input_schema": {"type": "object", "properties": {
+         "member": {"type": "string"}, "age": {"type": "integer"},
+         "aliases": {"type": "array", "items": {"type": "string"}}}, "required": ["member"]}},
+]
+
+FUNCS: Dict[str, Callable[..., Dict[str, Any]]] = {
+    "get_family": get_family, "list_calendar": list_calendar, "find_tasks": find_tasks,
+    "create_task": create_task, "create_series": create_series, "update_task": update_task,
+    "complete_task": complete_task, "cancel_tasks": cancel_tasks, "cancel_series": cancel_series,
+    "set_block": set_block, "delete_block": delete_block, "set_rule": set_rule,
+    "set_goal": set_goal, "find_free_slots": find_free_slots, "free_time": free_time,
+    "update_member": update_member,
+}
+assert set(FUNCS) == {s["name"] for s in SPECS}, "SPECS и FUNCS разошлись"
+
+
+def run_tool(ctx: Ctx, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Вызов инструмента по просьбе модели.
+
+    Любая ошибка превращается в {"ok": False, "error": ...}: модель
+    увидит причину и сможет исправиться или честно сказать человеку,
+    что не вышло. Неожиданные ошибки — в лог целиком, модели — коротко.
+    """
+    fn = FUNCS.get(name)
+    if fn is None:
+        return {"ok": False, "error": f"unknown tool {name}"}
+    try:
+        return fn(ctx, **(args or {}))
+    except ToolError as e:
+        return {"ok": False, "error": str(e)}
+    except (TypeError, ValueError) as e:
+        return {"ok": False, "error": f"bad arguments: {e}"}
+    except Exception:
+        log.exception("инструмент %s упал", name)
+        return {"ok": False, "error": "internal error; check with list_calendar "
+                "before telling the person what happened"}

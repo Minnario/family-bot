@@ -682,16 +682,22 @@ def expand_templates(start: date, days: int = EXPAND_DAYS) -> int:
 
     carry_over = FALSE у экземпляров: не сделал в свой день — сгорело,
     переносить нечего, на следующей неделе будет свой экземпляр.
+
+    Семья и участник копируются из правила явно. Без этого их дописал
+    бы триггер sync_owner() по assignee, а у общего дела другой семьи
+    assignee пуст — и дело ушло бы семье №1.
     """
     until = start + timedelta(days=days - 1)
     with connect() as conn:
         with conn.cursor() as cur:
             cur.execute("""
                 INSERT INTO tasks
-                    (title, assignee, list, template_id, date,
+                    (title, assignee, family_id, member_id, list,
+                     template_id, date,
                      time_mode, time_start, time_end, daypart,
                      reminder_lead, carry_over)
-                SELECT tt.title, tt.assignee, 'scheduled', tt.id, d::date,
+                SELECT tt.title, tt.assignee, tt.family_id, tt.member_id,
+                       'scheduled', tt.id, d::date,
                        tt.time_mode, tt.time_start, tt.time_end, tt.daypart,
                        tt.reminder_lead, FALSE
                   FROM task_templates tt

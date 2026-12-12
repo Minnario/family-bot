@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""
+Инструменты агента на настоящей базе — без модели и без сети.
+
+Нужна отдельная тестовая база. Тест её ОЧИЩАЕТ, поэтому работает только
+с базой, чьё имя кончается на _test, — рабочую базу семьи он не тронет,
+даже если перепутать адрес:
+
+    createdb familybot_test
+    TEST_DATABASE_URL=postgresql://.../familybot_test python3 tests/test_agent_tools.py
+
+Сегодня в тесте — понедельник 14 декабря 2026, 15:37.
+"""
+
+import os
+import re
+import sys
+from datetime import date, datetime
+from pathlib import Path
+
+ROOT = Path(__file__).parent.parent
+URL = os.environ.get("TEST_DATABASE_URL", "")
+dbname = re.sub(r"\?.*$", "", URL).rsplit("/", 1)[-1]
+if not dbname.endswith("_test"):
+    sys.exit("TEST_DATABASE_URL должен указывать на базу с именем *_test — тест её очищает.")
+os.environ["DATABASE_URL"] = URL
+sys.path.insert(0, str(ROOT / "app"))
+
+import psycopg  # noqa: E402
+
+with psycopg.connect(URL, autocommit=True) as c:
+    c.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+    c.execute((ROOT / "db" / "schema.sql").read_text(encoding="utf-8"))
+    c.execute("""
+        INSERT INTO families (name) VALUES ('Test Family'), ('Other Family');
+        INSERT INTO members (family_id, name, aliases, role, sort_order, is_owner,
+                             can_use_app, can_get_reminders, can_message_agent, can_edit_tasks)
+        VALUES (1, 'Вова', '{Vova}', 'father', 1, TRUE, TRUE, TRUE, TRUE, TRUE),
+               (1, 'Саша', '{Sasha}', 'mother', 2, FALSE, TRUE, TRUE, TRUE, TRUE),
+               (1, 'Сева', '{Seva}', 'son', 3, FALSE, FALSE, FALSE, TRUE, FALSE),
+               (1, 'Глеб', '{Gleb}', 'son', 4, FALSE, FALSE, FALSE, FALSE, FALSE),
+               (2, 'Anna', '{}', 'mother', 1, TRUE, TRUE, TRUE, TRUE, TRUE);
+    """)
+
+from agent import tools as T  # noqa: E402
+
+NOW = datetime(2026, 12, 14, 15, 37)        # понедельник
+MON, TUE, WED = date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 16)
+vova = T.Ctx.build(1, 1, NOW)
+seva = T.Ctx.build(1, 3, NOW)
+anna = T.Ctx.build(2, 5, NOW)
+
+failures = []
+
+
+def check(name, cond, detail=""):
+    print(f"  {'✓' if cond else '✗'} {name}" + ("" if cond else f"\n      {detail}"))
+    if not cond:
+        failures.append(name)
+
+
+def run(ctx, tool, **args):
+    return T.run_tool(ctx, tool, args)
+
+
+print("\nВремя и день")
+r = run(vova, "create_task", title="собеседование", member="Вова", day="tomorrow", hour=1, minute=30)
+check("боевая 15.10: «1.30 собеседование завтра» → 13:30 завтра",
+      r.get("task", {}).get("time") == "13:30" and r["task"]["date"] == "2026-12-15", r)
+r = run(vova, "create_task", title="тренировка", member="Seva", weekday=3, hour=7)
+check("«в четверг в 7» → ближайший четверг 19:00, имя по алиасу",
+      r.get("task", {}).get("date") == "2026-12-17" and r["task"]["time"] == "19:00"
+      and r["task"]["member"] == "Сева", r)
+r = run(vova, "create_task", title="зарядка", day="tomorrow", hour=9)
+check("«в 9» без части суток — переспрос", r.get("ask") and r["options"] == ["09:00", "21:00"], r)
+r = run(vova, "create_task", title="зарядка", day="tomorrow", hour=9, part_of_day="morning")
+check("«в 9 утра» — без переспроса", r.get("task", {}).get("time") == "09:00", r)
+r = run(vova, "create_task", title="позвонить", hour=9, part_of_day="morning")
+check("9 утра без дня, сейчас 15:37 — спрашиваем сегодня или завтра",
+      r.get("ask") and r["options"] == ["today", "tomorrow"], r)
+r = run(vova, "create_task", title="позвонить", day="today", hour=9, part_of_day="morning")
+check("«сегодня в 9 утра» сказано явно — записываем", r.get("ok") and r["task"]["date"] == "2026-12-14", r)
+r = run(vova, "create_task", title="купить цемент")
+check("без дня и времени — дело без даты", r.get("task", {}).get("list") == "backlog"
+      and "date" not in r["task"] and r["task"]["member"] == "Family", r)
+r = run(vova, "create_task", title="старое", date="2026-12-01")
+check("дата в прошлом — отказ", r.get("ok") is False and "past" in r["error"], r)
+r = run(vova, "create_task", title="теннис", member="Сева", day="tomorrow", hour=4, end_hour=6)
+check("«с 4 до 6» → 16:00–18:00", r.get("task", {}).get("time") == "16:00–18:00", r)
+r = run(vova, "create_task", title="рыбалка", member="Петя")
+check("неизвестный участник — ошибка со списком имён",
+      r.get("ok") is False and "Вова" in r["error"], r)
+
+print("\nБлоки, конфликты, свободное время")
+r = run(vova, "set_block", member="Вова", kind="work", day="tomorrow", start="12:00", end="20:00")
+check("смена на завтра задевает собеседование 13:30 — названо",
+      r.get("ok") and any(t["title"] == "собеседование" for t in r.get("clashes", [])), r)
+r = run(vova, "create_task", title="врач", member="Вова", day="tomorrow", hour=17)
+check("дело поверх смены — предупреждение", r.get("ok") and r.get("warnings"), r)
+run(vova, "set_block", member="Сева", kind="school", weekdays=[0, 1, 2, 3, 4], start="09:00", end="15:00")
+run(vova, "set_block", member="Сева", kind="sleep", weekdays=[0, 1, 2, 3, 4, 5, 6], start="20:00", end="07:00")
+r = run(vova, "find_free_slots", members=["Сева", "Саша"], duration_min=30, date_from="2026-12-15", date_to="2026-12-15")
+free = [(x["from"], x["to"]) for x in r.get("free", [])]
+check("Сева и Саша во вторник: утро до школы, после школы кроме тенниса, до сна Севы",
+      free == [("08:00", "09:00"), ("15:00", "16:00"), ("18:00", "20:00")], r)
+r = run(vova, "find_free_slots", members=["Вова", "Сева"], duration_min=30, date_from="2026-12-15", date_to="2026-12-15")
+check("Вова на смене 12–20: с Севой только утро до школы",
+      [(x["from"], x["to"]) for x in r.get("free", [])] == [("08:00", "09:00")], r)
+r = run(vova, "create_task", title="математика", member="Сева", with_member="Саша", day="tomorrow", hour=18)
+r2 = run(vova, "find_free_slots", members=["Саша"], duration_min=30, date_from="2026-12-15", date_to="2026-12-15")
+check("совместное дело занимает время и второго участника",
+      not any(x["from"] <= "18:00" < x["to"] for x in r2.get("free", [])), r2)
+r = run(vova, "free_time", member="Сева", week_of="2026-12-14")
+h = r.get("hours", {})
+check("свободное время Севы за неделю: сон 77 ч, школа 30 ч",
+      h.get("sleep") == 77.0 and h.get("school") == 30.0, r)
+
+print("\nОтмена и подтверждения")
+r = run(vova, "find_tasks", query="тренировка")
+tid = r["tasks"][0]["id"]
+r = run(vova, "cancel_tasks", task_ids=[tid])
+check("одно дело отменяется сразу", r.get("cancelled") and not r.get("needs_confirmation"), r)
+ids = [t["id"] for t in run(vova, "list_calendar", date_from="2026-12-15")["days"][0]["tasks"]][:2]
+r = run(vova, "cancel_tasks", task_ids=ids)
+check("несколько дел — ждут кнопки", r.get("needs_confirmation") and r.get("action_id"), r)
+check("до кнопки ничего не отменено",
+      len(run(vova, "list_calendar", date_from="2026-12-15")["days"][0]["tasks"]) >= 2)
+c1 = T.confirm_action(vova, r["action_id"])
+c2 = T.confirm_action(vova, r["action_id"])
+check("кнопка «Да» отменяет", c1.get("ok") and len(c1["cancelled"]) == 2, c1)
+check("второе нажатие ничего не делает", c2.get("ok") is False, c2)
+
+r = run(vova, "create_series", title="тренировка гейлик", member="Глеб", weekdays=[2], hour=6, minute=30)
+check("серия по средам, «в 6.30» → 18:30", r.get("ok") and r["time"] == "18:30", r)
+series = r["series_id"]
+before = len(run(vova, "find_tasks", query="гейлик")["tasks"])
+r = run(vova, "cancel_series", series_id=series)
+check("удаление серии ждёт кнопки", r.get("needs_confirmation") and "Глеб" in r["summary"], r)
+d = T.decline_action(vova, r["action_id"])
+check("«Нет» — серия жива", d["ok"] and len(run(vova, "find_tasks", query="гейлик")["tasks"]) == before)
+r = run(vova, "cancel_series", series_id=series)
+c = T.confirm_action(vova, r["action_id"])
+check(f"«Да» — удалены все {before} будущих и правило",
+      c.get("removed_upcoming") == before and run(vova, "find_tasks", query="гейлик")["tasks"] == [], c)
+
+print("\nПравила семьи")
+r = run(vova, "create_task", title="футбол", day="tomorrow", hour=8)
+check("«в 8» до правила — переспрос", r.get("ask"), r)
+r = run(vova, "set_rule", kind="quiet_hours", said="мы спим с 23 до 9", start="23:00", end="09:00")
+check("правило ждёт подтверждения", r.get("needs_confirmation"), r)
+T.confirm_action(vova, r["action_id"])
+r = run(vova, "create_task", title="футбол", day="tomorrow", hour=8)
+check("«в 8» после правила «спим до 9» → 20:00", r.get("task", {}).get("time") == "20:00", r)
+
+print("\nПрава и границы семьи")
+r = run(seva, "create_task", title="играть", member="Сева")
+check("Сева без права менять дела — отказ", r.get("ok") is False and "owner" in r["error"], r)
+r = run(seva, "list_calendar", date_from="2026-12-15")
+check("читать Сева может", r.get("ok"), r)
+r = run(anna, "complete_task", task_id=tid)
+check("чужая семья не закроет наше дело", r.get("ok") is False, r)
+r = run(anna, "find_tasks", query="собеседование")
+check("чужая семья не видит наших дел", r.get("tasks") == [], r)
+r = run(vova, "update_member", member="Сева", age=8)
+check("владелец ставит возраст", r.get("age") == 8, r)
+r = run(T.Ctx.build(1, 2, NOW), "update_member", member="Сева", age=9)
+check("не владелец — отказ", r.get("ok") is False, r)
+
+print("\nПеренос")
+r = run(vova, "find_tasks", query="врач")
+t = r["tasks"][0]
+r = run(vova, "update_task", task_id=t["id"], weekday=4)
+check("перенос на пятницу — время сохраняется", r.get("task", {}).get("date") == "2026-12-18"
+      and r["task"]["time"] == "17:00", r)
+r = run(vova, "update_task", task_id=t["id"], remove_date=True)
+check("убрать дату — дело уходит в Tasks", r.get("task", {}).get("list") == "backlog", r)
+r = run(vova, "nonexistent_tool")
+check("неизвестный инструмент — ошибка, а не падение", r.get("ok") is False)
+r = run(vova, "create_task", title="x", hour="abc")
+check("мусор в аргументах — ошибка, а не падение", r.get("ok") is False, r)
+
+print()
+if failures:
+    print(f"ПРОВАЛЕНО: {len(failures)}")
+    sys.exit(1)
+print("Все проверки прошли.")
