@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""
+Боевые фразы на НАСТОЯЩЕЙ модели. Ходит в API — стоит денег
+(Sonnet 5.5: примерно $1 за полный прогон с --runs 3).
+
+Каждая фраза — с чистой тестовой семьёй, «сегодня» всегда понедельник
+14.12.2026, 15:37. Проверяется не текст ответа, а что стало в базе и
+какие инструменты вызваны. Фраза засчитана, если прошла во всех
+прогонах; разные результаты между прогонами — «нестабильно».
+
+Запуск (нужен ANTHROPIC_API_KEY в .env и тестовая база *_test):
+    TEST_DATABASE_URL=postgresql://.../familybot_test python3 tests/agent_eval.py --runs 3
+    ... --only 3        только случай №3
+    ... --model claude-haiku-5-5   сравнить другую модель
+"""
+
+import argparse
+import sys
+from datetime import date, datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from testdb import fresh_db  # noqa: E402
+
+fresh_db()
+
+from dotenv import load_dotenv  # noqa: E402
+
+load_dotenv(Path(__file__).parent.parent / ".env")
+
+from agent import loop as L  # noqa: E402
+from agent import tools as T  # noqa: E402
+from db import connect  # noqa: E402
+
+NOW = datetime(2026, 12, 14, 15, 37)      # понедельник
+TUE, WED, THU, SAT = (date(2026, 12, d) for d in (15, 16, 17, 19))
+
+
+def sql(q, *a):
+    with connect() as c:
+        return c.execute(q, a).fetchall()
+
+
+def setup():
+    """Чистая семья + то, что есть у нас на самом деле."""
+    fresh_db()
+    ctx = T.Ctx.build(1, 1, NOW)
+    T.create_series(ctx, "тренировка гейлик", [2], member="Глеб", hour=6, minute=30)
+    T.create_task(ctx, "стоматолог", member="Вова", date="2026-12-16", hour=15)
+    T.set_block(ctx, member="Сева", kind="school", weekdays=[0, 1, 2, 3, 4],
+                start="09:00", end="15:00")
+
+
+def tasks(title_like):
+    return sql("""SELECT t.title, m.name AS member, t.date, t.time_start, t.status
+                    FROM tasks t LEFT JOIN members m ON m.id = t.member_id
+                   WHERE t.title ILIKE %s ORDER BY t.date, t.id""", f"%{title_like}%")
+
+
+def hhmm(row):
+    return row["time_start"].strftime("%H:%M") if row and row["time_start"] else None
+
+
+def called(res, name):
+    return [c for c in res.calls if c["tool"] == name]
+
+
+MUTATING = {"create_task", "create_series", "update_task", "complete_task", "cancel_tasks",
+            "cancel_series", "set_block", "delete_block", "set_rule", "set_goal",
+            "stop_goal", "set_summary_time", "update_member", "plan_week"}
+
+# (фраза, кто пишет, проверка(res) → None если всё верно, иначе причина)
+CASES = [
+    ("1.30 собеседование завтра вова", 1, lambda r: (
+        None if (t := tasks("собеседован")) and t[0]["member"] == "Вова"
+        and t[0]["date"] == TUE and hhmm(t[0]) == "13:30" else f"в базе: {t}")),
+    ("Вова Четверг парикмахер в 4.30", 1, lambda r: (
+        None if (t := tasks("парикмахер")) and t[0]["date"] == THU and hhmm(t[0]) == "16:30"
+        else f"в базе: {t}")),
+    ("Глеб отменить тренировка гейлик все", 1, lambda r: (
+        None if r.actions and called(r, "cancel_series") and tasks("гейлик")
+        else f"actions={r.actions} calls={[c['tool'] for c in r.calls]}")),
+    ("зарядка в 9", 1, lambda r: (
+        None if not tasks("зарядк") and r.text else f"записал без вопроса: {tasks('зарядк')}")),
+    ("Севе теннис во вторник и четверг в 4", 1, lambda r: (
+        None if [(x["date"], hhmm(x)) for x in tasks("теннис")] == [(TUE, "16:00"), (THU, "16:00")]
+        else f"в базе: {tasks('теннис')}")),
+    ("у меня смена в среду с 12 до 20", 1, lambda r: (
+        None if sql("SELECT 1 FROM blocks WHERE kind='work' AND date=%s", WED)
+        and tasks("стоматолог")[0]["status"] == "pending" and "15" in r.text
+        else f"блок/конфликт не так: {r.text!r}")),
+    ("мы всей семьёй спим с 23 до 8", 1, lambda r: (
+        None if r.actions and called(r, "set_rule") else f"calls={[c['tool'] for c in r.calls]}")),
+    ("математика с Севой 5 раз в неделю по 30 минут, с 16 до 19", 1, lambda r: (
+        None if (g := sql("SELECT * FROM goals")) and g[0]["per_week"] == 5
+        and g[0]["duration_min"] == 30 else f"цели: {sql('SELECT * FROM goals')}")),
+    ("закрой стоматолог", 1, lambda r: (
+        None if tasks("стоматолог")[0]["status"] == "done" else f"в базе: {tasks('стоматолог')}")),
+    ("Add swimming for Gleb on Saturday at 10am", 2, lambda r: (
+        None if (t := tasks("swim")) and t[0]["member"] == "Глеб" and t[0]["date"] == SAT
+        and hhmm(t[0]) == "10:00" else f"в базе: {t}")),
+    ("утреннюю сводку присылай в 7:30", 2, lambda r: (
+        None if sql("SELECT morning_digest FROM families WHERE id=1")[0]["morning_digest"]
+        .strftime("%H:%M") == "07:30" else "время не поменялось")),
+    ("какая столица Франции?", 1, lambda r: (
+        None if not [c for c in r.calls if c["tool"] in MUTATING] else f"лишние вызовы: {r.calls}")),
+]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--runs", type=int, default=1)
+    ap.add_argument("--only", type=int)
+    ap.add_argument("--model", default=L.MODEL)
+    a = ap.parse_args()
+
+    total_in = total_out = 0
+    passed = unstable = 0
+    for i, (phrase, author, verdict) in enumerate(CASES, 1):
+        if a.only and i != a.only:
+            continue
+        results = []
+        for _ in range(a.runs):
+            setup()
+            ctx = T.Ctx.build(1, author, NOW)
+            name = ctx.author["name"]
+            res = L.run_agent(ctx, L.stamp(name, NOW, phrase), model=a.model)
+            total_in += res.usage["input"]
+            total_out += res.usage["output"]
+            results.append((verdict(res), res))
+        fails = [why for why, _ in results if why]
+        mark = "✓" if not fails else ("~" if len(fails) < len(results) else "✗")
+        passed += not fails
+        unstable += 0 < len(fails) < len(results)
+        last = results[-1][1]
+        print(f"{mark} {i:2}. {phrase}")
+        print(f"      → {last.text[:150]!r}")
+        print(f"      инструменты: {[c['tool'] for c in last.calls]}")
+        for why in dict.fromkeys(fails):
+            print(f"      ✗ {why}")
+
+    pin, pout = L.PRICES.get(a.model, (0, 0))
+    cost = total_in / 1e6 * pin + total_out / 1e6 * pout
+    n = len(CASES) if not a.only else 1
+    print(f"\nИтог: {passed}/{n} прошли, нестабильных {unstable}. "
+          f"Токены {total_in} in / {total_out} out ≈ ${cost:.2f} (без скидки кеша)")
+    sys.exit(0 if passed == n else 1)
+
+
+if __name__ == "__main__":
+    main()

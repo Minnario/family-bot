@@ -19,7 +19,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
-from telegram import Update
+from html import escape
+
+from telegram import InlineKeyboardMarkup, Update
 from telegram.error import BadRequest
 from telegram.constants import ChatAction
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
@@ -31,6 +33,7 @@ from db import (cancel_task, complete_task, delete_template,
                 drop_future_instances, expand_templates, get_task,
                 marked_habits, pause_template, reschedule_task,
                 resume_template, toggle_habit_mark)
+from agent.config import AGENT, current_mode
 from handle import try_command
 from router import route_message
 from parser import TZ
@@ -117,7 +120,8 @@ async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     # закончится первое. to_thread уводит её в отдельный поток.
     try:
         reply = await asyncio.to_thread(
-            route_message, text, msg.chat_id, msg.message_id
+            route_message, text, msg.chat_id, msg.message_id,
+            msg.from_user.id if msg.from_user else None
         )
     except Exception:
         # Полный стектрейс в лог, короткая фраза человеку. Показывать
@@ -236,10 +240,16 @@ async def _rerender(query, chat_id: int) -> None:
     today = datetime.now(TZ).date()
     head = (query.message.text or "")[:2]
 
+    # В режиме агента сводка — только дела семьи этого чата.
+    family_id = None
+    if current_mode() == AGENT:
+        from agent import store
+        family_id = await asyncio.to_thread(store.family_by_chat, chat_id)
+
     if head.startswith("🌙"):
-        text, kb = build_evening(today)
+        text, kb = build_evening(today, family_id)
     elif head.startswith("☀"):
-        text, kb = build_morning(today)
+        text, kb = build_morning(today, family_id)
     elif head.startswith("📅"):
         text, kb = build_week(today)
     elif head.startswith("🗓"):
@@ -302,6 +312,13 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             # предложит тот же переспрос.
             reply = await asyncio.to_thread(try_command, choice)
 
+            if reply is None and current_mode() == AGENT:
+                # Агент помнит разговор: ему достаточно самого ответа
+                # («21:00»), склеивать с исходной фразой не нужно.
+                reply = await asyncio.to_thread(
+                    route_message, choice, query.message.chat_id, None,
+                    query.from_user.id)
+
             if reply is None:
                 # Обычный случай: вариант уточняет исходную фразу
                 # («09:00» к «пилатес в 9»). Склеиваем и разбираем.
@@ -314,10 +331,46 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
             await _safe_edit(
                 query.edit_message_text(f"{query.message.text}\n\n→ {choice}"))
-            await ctx.bot.send_message(
+            # Агент может переспросить ещё раз («сегодня или завтра?») —
+            # тогда снова кнопки. Старый разбор так не делает, у него
+            # поведение прежнее.
+            again = reply.options if current_mode() == AGENT else None
+            sent = await ctx.bot.send_message(
                 query.message.chat_id, reply.text,
-                reply_markup=reply.markup,
+                reply_markup=reply.markup or (clarify_buttons(again) if again else None),
                 parse_mode="HTML" if reply.html else None)
+            if again:
+                ctx.bot_data.setdefault("clarify", {})[sent.message_id] = {
+                    "original": choice, "options": again}
+            return
+
+        if action == "act":
+            # ✅ / ✖ под ответом агента. Выполняет код, а не модель.
+            from agent.loop import on_confirm
+            aid, _, yn = rest.partition(":")
+            note, ok = await asyncio.to_thread(
+                on_confirm, query.message.chat_id, query.from_user.id,
+                int(aid), yn == "y", query.message.text or "")
+            await _answer(query, note[:180])
+            # Убираем только ряд этого подтверждения: под одним ответом
+            # их бывает несколько.
+            kb = query.message.reply_markup
+            rows = [row for row in (kb.inline_keyboard if kb else [])
+                    if not any((b.callback_data or "").startswith(f"act:{aid}:")
+                               for b in row)]
+            await _safe_edit(query.edit_message_text(
+                f"{query.message.text_html}\n\n{escape(note)}", parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(rows) if rows else None))
+            return
+
+        if action == "iam":
+            # «Кто ты?» — человек выбрал себя из списка семьи.
+            from agent.loop import is_ru, on_pick_member
+            note = await asyncio.to_thread(
+                on_pick_member, query.message.chat_id, query.from_user.id,
+                int(rest), is_ru(query.message.text or ""))
+            await _answer(query, note[:180])
+            await _safe_edit(query.edit_message_text(note))
             return
 
         if action == "done":
@@ -427,6 +480,13 @@ def main() -> None:
     # никто боту не пишет, и взять chat_id из входящего сообщения неоткуда.
     chat_var = "TELEGRAM_CHAT_ID_PROD" if prod else "TELEGRAM_CHAT_ID_DEV"
     chat_id = os.environ.get(chat_var)
+    if chat_id and current_mode() == AGENT:
+        # Группа из .env — основной чат семьи (AGENT_FAMILY_ID, по
+        # умолчанию 1): туда идут её сводки, и в ней «Кто ты?»
+        # показывает участников этой семьи. Уже привязанный не трогается.
+        from agent import store
+        store.link_chat(int(chat_id), int(os.environ.get("AGENT_FAMILY_ID", "1")),
+                        is_main=True)
     if chat_id:
         register_jobs(app, int(chat_id))
     else:

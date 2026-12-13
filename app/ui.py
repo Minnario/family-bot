@@ -312,12 +312,15 @@ def daily_line(task: Dict[str, Any]) -> str:
             f"{name_prefix(task)}{escape(task['title'])}")
 
 
-def build_morning(today: date) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
-    """Утренняя сводка. Возвращает готовый текст и кнопки."""
-    today_tasks = tasks_for_date(today)
-    overdue = tasks_overdue(today)
-    deadlines = deadlines_soon(today, days=1)
-    daily = tasks_daily()
+def build_morning(today: date, family_id: Optional[int] = None
+                  ) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
+    """Утренняя сводка. Возвращает готовый текст и кнопки.
+
+    family_id — только дела этой семьи (режим агента). Без него — все."""
+    today_tasks = tasks_for_date(today, family_id)
+    overdue = tasks_overdue(today, family_id)
+    deadlines = deadlines_soon(today, days=1, family_id=family_id)
+    daily = tasks_daily(family_id)
 
     lines = [f"☀️ <b>{WEEKDAYS_SHORT[today.weekday()]}, "
              f"{today.day} {MONTHS_RU[today.month - 1]}</b>", ""]
@@ -348,11 +351,12 @@ def build_morning(today: date) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
                                          overdue_rows(overdue, today))
 
 
-def build_evening(today: date) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
-    """Вечерняя сверка: что осталось незакрытым."""
-    left = tasks_for_date(today)
-    backlog = tasks_backlog(today)
-    daily = tasks_daily()
+def build_evening(today: date, family_id: Optional[int] = None
+                  ) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
+    """Вечерняя сверка: что осталось незакрытым. family_id — как в build_morning."""
+    left = tasks_for_date(today, family_id)
+    backlog = tasks_backlog(today, family_id)
+    daily = tasks_daily(family_id)
 
     lines = [f"🌙 <b>Итоги дня, {today.day} {MONTHS_RU[today.month - 1]}</b>", ""]
 

@@ -203,7 +203,7 @@ def get_task(task_id: int) -> Optional[Dict[str, Any]]:
             return cur.fetchone()
 
 
-def tasks_for_date(day: date) -> List[Dict[str, Any]]:
+def tasks_for_date(day: date, family_id: Optional[int] = None) -> List[Dict[str, Any]]:
     """
     Задачи на конкретный день. Основа утренней сводки и вечерней сверки.
 
@@ -225,6 +225,7 @@ def tasks_for_date(day: date) -> List[Dict[str, Any]]:
                        time_start, time_end, daypart
                   FROM tasks
                  WHERE date = %s AND status = 'pending'
+                   AND (%s::int IS NULL OR family_id = %s)
                  ORDER BY COALESCE(
                               time_start,
                               CASE daypart
@@ -234,7 +235,7 @@ def tasks_for_date(day: date) -> List[Dict[str, Any]]:
                               END
                           ) ASC NULLS LAST,
                           id
-            """, (day,))
+            """, (day, family_id, family_id))
             return cur.fetchall()
 
 
@@ -318,6 +319,11 @@ _NOT_PAUSED = """
 """
 
 
+# Сводки семьи в режиме агента. Без family_id (старый бот) — все дела,
+# как раньше: в базе пока одна семья.
+_FAMILY = "(%(fid)s::int IS NULL OR t.family_id = %(fid)s)"
+
+
 def tasks_timed_today(now: datetime) -> List[Dict[str, Any]]:
     """
     Все незакрытые задачи на сегодня с точным временем начала.
@@ -385,7 +391,7 @@ def tasks_daypart_now(now: datetime, daypart_name: str) -> List[Dict[str, Any]]:
             return cur.fetchall()
 
 
-def tasks_overdue(today: date) -> List[Dict[str, Any]]:
+def tasks_overdue(today: date, family_id: Optional[int] = None) -> List[Dict[str, Any]]:
     """
     Незакрытые задачи прошедших дней.
 
@@ -405,12 +411,13 @@ def tasks_overdue(today: date) -> List[Dict[str, Any]]:
                    AND t.date IS NOT NULL
                    AND t.date < %(today)s
                    AND {_NOT_PAUSED}
+                   AND {_FAMILY}
                  ORDER BY t.date, t.id
-            """, {"today": today})
+            """, {"today": today, "fid": family_id})
             return cur.fetchall()
 
 
-def tasks_backlog(today: date) -> List[Dict[str, Any]]:
+def tasks_backlog(today: date, family_id: Optional[int] = None) -> List[Dict[str, Any]]:
     """Отдельные дела. Дедлайны ближе к сроку идут первыми."""
     with connect() as conn:
         with conn.cursor() as cur:
@@ -420,12 +427,13 @@ def tasks_backlog(today: date) -> List[Dict[str, Any]]:
                  WHERE t.status = 'pending'
                    AND t.list = 'backlog'
                    AND {_NOT_PAUSED}
+                   AND {_FAMILY}
                  ORDER BY t.deadline ASC NULLS LAST, t.id
-            """)
+            """, {"fid": family_id})
             return cur.fetchall()
 
 
-def tasks_daily() -> List[Dict[str, Any]]:
+def tasks_daily(family_id: Optional[int] = None) -> List[Dict[str, Any]]:
     """
     Ежедневные дела — для сводок и списка привычек.
 
@@ -447,12 +455,14 @@ def tasks_daily() -> List[Dict[str, Any]]:
                  WHERE t.list = 'daily'
                    AND t.status = 'pending'
                    AND {_NOT_PAUSED}
+                   AND {_FAMILY}
                  ORDER BY t.time_start NULLS LAST, t.daypart NULLS LAST, t.id
-            """)
+            """, {"fid": family_id})
             return cur.fetchall()
 
 
-def deadlines_soon(today: date, days: int = 1) -> List[Dict[str, Any]]:
+def deadlines_soon(today: date, days: int = 1,
+                   family_id: Optional[int] = None) -> List[Dict[str, Any]]:
     """Задачи с дедлайном сегодня или в ближайшие N дней."""
     with connect() as conn:
         with conn.cursor() as cur:
@@ -463,8 +473,10 @@ def deadlines_soon(today: date, days: int = 1) -> List[Dict[str, Any]]:
                    AND t.deadline IS NOT NULL
                    AND t.deadline BETWEEN %(today)s AND %(limit)s
                    AND {_NOT_PAUSED}
+                   AND {_FAMILY}
                  ORDER BY t.deadline, t.id
-            """, {"today": today, "limit": today + timedelta(days=days)})
+            """, {"today": today, "limit": today + timedelta(days=days),
+                  "fid": family_id})
             return cur.fetchall()
 
 

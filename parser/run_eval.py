@@ -234,7 +234,9 @@ def run_model(client, model_key, dataset, prompt_tpl, verbose, runs=1):
                     max_tokens=2000,
                     # 0 вместо дефолтной 1.0: задача — извлечение по правилам,
                     # творчество здесь вредно. Главный рычаг против разброса.
-                    temperature=0,
+                    # extra_body — по той же причине, что в app/parser.py:
+                    # в SDK 2.x аргумента temperature у create() нет.
+                    extra_body={"temperature": 0},
                     system=system,
                     tools=[TOOL],
                     tool_choice={"type": "tool", "name": "parse_message"},

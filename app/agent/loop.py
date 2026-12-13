@@ -1,17 +1,454 @@
 """
 Цикл агента: модель + инструменты.
 
-Пока заглушка (шаг 1 плана). Настоящий цикл — шаг 4.
+Как проходит одно сообщение:
+  1. Кто пишет: Telegram-пользователь → участник семьи. Незнакомому
+     показываем «Кто ты?» с именами, модель не зовём.
+  2. Модели уходят: правила (system_prompt.md), описание инструментов,
+     сведения о семье на сегодня и последние реплики чата.
+  3. Модель вызывает инструменты (до MAX_TOOL_ROUNDS раз), код их
+     выполняет и возвращает результат. Всё проверяется в инструментах.
+  4. Ответ модели → человеку. Если инструмент попросил подтверждения,
+     под ответом появляются кнопки ✅ / ✖ — их обрабатывает код.
+
+Модель и её настройки — в .env: AGENT_MODEL, AGENT_EFFORT.
+Проверка из командной строки (нужны база и ключ):
+    python3 app/agent/loop.py "Севе теннис в четверг в 4"
 """
 
-from typing import Optional
+import json
+import logging
+import os
+import re
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime
+from html import escape
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+import anthropic
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+import db
+from agent import store, tools
 from handle import Reply
 
-NOT_READY = "Agent mode is not ready yet. Switch MODE back to legacy in .env."
+log = logging.getLogger("agent.loop")
+
+# Модель класса Sonnet: агенту нужно рассуждать по шагам, Haiku 4.5
+# здесь слабее. ID сверен с документацией Anthropic 13.12.2026.
+MODEL = os.environ.get("AGENT_MODEL", "claude-sonnet-5-5")
+
+# Глубина размышлений модели 5.x: low / medium / high. medium — баланс
+# цены и точности; поднимать, если агент начнёт ошибаться в планах.
+EFFORT = os.environ.get("AGENT_EFFORT", "medium")
+
+# Сколько раз модель может вызвать инструменты на одно сообщение.
+# «Найти → отменить → проверить календарь» — три; восемь с запасом,
+# и зациклившаяся модель не съест бюджет.
+MAX_TOOL_ROUNDS = 8
+
+# Реплик истории в запросе. Больше — дороже каждое сообщение,
+# меньше — агент теряет нить («а перенеси её на завтра»).
+HISTORY_MESSAGES = 10
+
+# Включает размышления модели 5.x, которые тоже считаются в лимит.
+MAX_TOKENS = 4000
+
+TELEGRAM_LIMIT = 4000
+
+PROMPT = (Path(__file__).parent / "system_prompt.md").read_text(encoding="utf-8")
+
+# Цены за миллион токенов, $: вход / выход. Для отчёта о расходах.
+PRICES = {
+    "claude-sonnet-5-5": (2.0, 10.0),
+    "claude-haiku-5-5": (0.10, 0.50),
+    "claude-opus-5-5": (4.0, 20.0),
+    "claude-haiku-4-5-20251001": (1.0, 5.0),
+}
 
 
-def handle_agent_message(text: str, chat_id: int,
-                         message_id: Optional[int] = None) -> Reply:
-    """Ответ агента на сообщение. Сигнатура та же, что у handle_message."""
-    return Reply(NOT_READY, None, None, False)
+# ------------------------------------------------------------------
+# Тексты, которые пишет код, а не модель
+# ------------------------------------------------------------------
+
+def is_ru(text: str) -> bool:
+    """Кириллица — отвечаем по-русски. Иначе по-английски (язык приложения)."""
+    return bool(re.search(r"[а-яёіїєґ]", text or "", re.IGNORECASE))
+
+
+TEXTS = {
+    "unavailable": ("Ассистент временно недоступен. Кнопки, сводки и напоминания работают.",
+                    "Assistant is temporarily unavailable. Buttons, summaries and reminders still work."),
+    "no_family": ("Этот чат не привязан к семье.",
+                  "This chat is not linked to a family."),
+    "who": ("Кто ты? Выбери себя из списка:",
+            "Who are you? Pick yourself from the list:"),
+    "nobody_left": ("Свободных участников нет — попроси владельца семьи добавить тебя.",
+                    "No free members left — ask the family owner to add you."),
+    "not_allowed": ("Владелец семьи не разрешил тебе писать ассистенту.",
+                    "The family owner has not allowed you to message the assistant."),
+    "unfinished": ("Не успел закончить. Вот что сделано:",
+                   "I couldn't finish. Here is what was done:"),
+    "nothing_done": ("Ничего не изменено. Попробуй сформулировать иначе.",
+                     "Nothing was changed. Please try rephrasing."),
+    "yes": ("✅ Да", "✅ Yes"),
+    "no": ("✖ Нет", "✖ No"),
+}
+
+
+def t(key: str, ru: bool) -> str:
+    return TEXTS[key][0 if ru else 1]
+
+
+OPTION_RU = {"today": "сегодня", "tomorrow": "завтра"}
+
+
+# ------------------------------------------------------------------
+# Разметка ответа
+# ------------------------------------------------------------------
+
+def to_html(text: str) -> str:
+    """
+    Ответ модели → безопасный HTML для Telegram.
+
+    Экранируем всё, потом возвращаем только <b> и <i>. Любой другой «<»
+    от модели или из названия задачи иначе сломал бы отправку целиком.
+    **жирный** из Markdown, если модель всё же его написала, — в <b>.
+    """
+    s = escape(text.strip(), quote=False)
+    for tag in ("b", "i"):
+        s = s.replace(f"&lt;{tag}&gt;", f"<{tag}>").replace(f"&lt;/{tag}&gt;", f"</{tag}>")
+    s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
+    if len(s) > TELEGRAM_LIMIT:
+        s = s[:TELEGRAM_LIMIT] + "…"
+    # Незакрытый тег после обрезки ломает разметку — тогда без тегов.
+    for tag in ("b", "i"):
+        if s.count(f"<{tag}>") != s.count(f"</{tag}>"):
+            s = s.replace(f"<{tag}>", "").replace(f"</{tag}>", "")
+    return s
+
+
+def confirm_markup(actions: List[Tuple[int, str]], ru: bool) -> Optional[InlineKeyboardMarkup]:
+    if not actions:
+        return None
+    rows = [[InlineKeyboardButton(t("yes", ru), callback_data=f"act:{aid}:y"),
+             InlineKeyboardButton(t("no", ru), callback_data=f"act:{aid}:n")]
+            for aid, _ in actions]
+    return InlineKeyboardMarkup(rows)
+
+
+# ------------------------------------------------------------------
+# Запрос к модели
+# ------------------------------------------------------------------
+
+def _model_params(model: str) -> Dict[str, Any]:
+    """
+    Настройки, которые понимает только линейка 5.x.
+
+    У Sonnet 5.5 размышления включены по умолчанию; between_tools —
+    самый лёгкий режим: без долгого раздумья перед ответом, короткие
+    заметки между вызовами инструментов. temperature не передаём:
+    модели 5.x отвечают на неё ошибкой 400. Старым моделям (Haiku 4.5)
+    эти поля не нужны — для них пусто.
+
+    Через extra_body, а не именованными аргументами: на сервере может
+    стоять SDK старше этих полей, а в теле запроса они дойдут всегда.
+    """
+    major = re.match(r"claude-[a-z]+-(\d+)", model)
+    if major and int(major.group(1)) >= 5:
+        return {"extra_body": {"thinking": {"type": "between_tools"},
+                               "output_config": {"effort": EFFORT}}}
+    return {}
+
+
+def _family_brief(ctx: tools.Ctx) -> str:
+    """Сведения о семье на сегодня: экономит модели вызов get_family."""
+    info = tools.get_family(ctx)
+    info.pop("ok", None)
+    return "Family right now (from the database):\n" + json.dumps(
+        info, ensure_ascii=False, default=str)
+
+
+def _system(ctx: tools.Ctx) -> List[Dict[str, Any]]:
+    # Неизменная часть помечена для кеша: правила и инструменты (~3 тыс.
+    # токенов) читаются из кеша в 10 раз дешевле. Семья и дата меняются,
+    # поэтому идут после метки.
+    return [{"type": "text", "text": PROMPT, "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": _family_brief(ctx)}]
+
+
+def _mark_last(messages: List[Dict[str, Any]]) -> None:
+    """
+    Метка кеша на последнем блоке переписки.
+
+    Внутри одного сообщения модель зовётся до восьми раз, и каждый раз
+    с той же историей плюс новые результаты. С меткой повтор читается
+    из кеша. Старые метки снимаем: их не больше четырёх на запрос.
+    """
+    for m in messages:
+        if isinstance(m["content"], list):
+            for b in m["content"]:
+                if isinstance(b, dict):
+                    b.pop("cache_control", None)
+    last = messages[-1]
+    if isinstance(last["content"], str):
+        last["content"] = [{"type": "text", "text": last["content"]}]
+    block = last["content"][-1]
+    if isinstance(block, dict):
+        block["cache_control"] = {"type": "ephemeral"}
+
+
+def _history(chat_id: int) -> List[Dict[str, Any]]:
+    """Последние реплики, строго через одну и начиная с человека."""
+    out: List[Dict[str, Any]] = []
+    for row in store.history(chat_id, HISTORY_MESSAGES):
+        text = row["content"]
+        if out and out[-1]["role"] == row["role"]:
+            out[-1]["content"] += "\n\n" + text
+        else:
+            out.append({"role": row["role"], "content": text})
+    while out and out[0]["role"] != "user":
+        out.pop(0)
+    if out and out[-1]["role"] == "user":
+        out.pop()          # ответ на неё не сохранился — без пары она путает модель
+    return out
+
+
+def stamp(name: str, when: datetime, text: str) -> str:
+    return f"[{name}, {when.strftime('%a %d.%m %H:%M')}] {text}"
+
+
+@dataclass
+class AgentResult:
+    text: str
+    actions: List[Tuple[int, str]] = field(default_factory=list)
+    options: List[str] = field(default_factory=list)
+    calls: List[Dict[str, Any]] = field(default_factory=list)
+    usage: Dict[str, int] = field(default_factory=lambda: {
+        "input": 0, "output": 0, "cache_read": 0, "cache_write": 0})
+    rounds: int = 0
+    stop: str = ""
+
+
+def run_agent(ctx: tools.Ctx, user_text: str,
+              history: Optional[List[Dict[str, Any]]] = None,
+              client: Optional[Any] = None, model: str = MODEL) -> AgentResult:
+    """
+    Один проход: сообщение → вызовы инструментов → ответ.
+
+    client — подменяется в тестах поддельной моделью. Ошибки API
+    (нет сети, кончился баланс) не ловятся здесь: решает вызывающий.
+    """
+    client = client or anthropic.Anthropic()
+    messages = list(history or []) + [{"role": "user", "content": user_text}]
+    res = AgentResult(text="")
+    system = _system(ctx)
+
+    for _ in range(MAX_TOOL_ROUNDS + 1):
+        _mark_last(messages)
+        resp = client.messages.create(
+            model=model, max_tokens=MAX_TOKENS, system=system,
+            tools=tools.SPECS, messages=messages, **_model_params(model))
+        res.rounds += 1
+        u = resp.usage
+        res.usage["input"] += u.input_tokens or 0
+        res.usage["output"] += u.output_tokens or 0
+        res.usage["cache_read"] += getattr(u, "cache_read_input_tokens", 0) or 0
+        res.usage["cache_write"] += getattr(u, "cache_creation_input_tokens", 0) or 0
+        res.stop = resp.stop_reason or ""
+
+        text = "\n".join(b.text for b in resp.content if b.type == "text").strip()
+        uses = [b for b in resp.content if b.type == "tool_use"]
+
+        if resp.stop_reason != "tool_use" or not uses:
+            res.text = text
+            break
+        if res.rounds > MAX_TOOL_ROUNDS:
+            break
+
+        # Ответ модели — целиком, вместе с блоками размышлений: модели 5.x
+        # требуют вернуть их без изменений, иначе ошибка 400.
+        messages.append({"role": "assistant", "content": resp.content})
+        results = []
+        for b in uses:
+            out = tools.run_tool(ctx, b.name, dict(b.input or {}))
+            res.calls.append({"tool": b.name, "input": b.input, "ok": bool(out.get("ok")),
+                              "error": out.get("error")})
+            if out.get("needs_confirmation"):
+                res.actions.append((out["action_id"], out["summary"]))
+            if out.get("ask") and out.get("options"):
+                res.options = list(out["options"])
+            results.append({"type": "tool_result", "tool_use_id": b.id,
+                            "content": json.dumps(out, ensure_ascii=False, default=str),
+                            "is_error": "error" in out})
+        messages.append({"role": "user", "content": results})
+
+    return res
+
+
+# ------------------------------------------------------------------
+# Вход из бота
+# ------------------------------------------------------------------
+
+def who_markup(fid: int) -> Optional[InlineKeyboardMarkup]:
+    free = store.unlinked_members(fid)
+    if not free:
+        return None
+    return InlineKeyboardMarkup([[InlineKeyboardButton(m["name"], callback_data=f"iam:{m['id']}")]
+                                 for m in free])
+
+
+def _identify(chat_id: int, user_id: Optional[int], ru: bool
+              ) -> Tuple[Optional[Dict[str, Any]], Optional[Reply]]:
+    """Участник, который пишет, или готовый ответ, если его нет."""
+    if user_id is not None:
+        member = store.member_by_telegram(user_id)
+        if member:
+            return member, None
+        fid = store.family_by_chat(chat_id)
+        if fid is None:
+            return None, Reply(t("no_family", ru))
+        kb = who_markup(fid)
+        if kb is None:
+            return None, Reply(t("nobody_left", ru))
+        return None, Reply(t("who", ru), None, kb)
+
+    # Командная строка: пишем от имени владельца семьи этого чата.
+    fid = store.family_by_chat(chat_id) or 1
+    owner = next((m for m in store.members(fid) if m["is_owner"]), None)
+    return (owner, None) if owner else (None, Reply(t("no_family", ru)))
+
+
+def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = None,
+                         user_id: Optional[int] = None,
+                         client: Optional[Any] = None) -> Reply:
+    """Ответ агента на сообщение. Возвращает тот же Reply, что и старый разбор."""
+    ru = is_ru(text)
+    member, early = _identify(chat_id, user_id, ru)
+    if early:
+        return early
+    if not member["can_message_agent"]:
+        return Reply(t("not_allowed", ru))
+
+    ctx = tools.Ctx.build(member["family_id"], member["id"])
+    tz = ZoneInfo(store.family(ctx.family_id)["timezone"])
+    now = datetime.now(tz)
+    user_text = stamp(member["name"], now, text)
+
+    try:
+        res = run_agent(ctx, user_text, _history(chat_id), client=client)
+    except anthropic.APIError as exc:
+        # Нет сети, кончился баланс, перегрузка — человеку коротко,
+        # в лог подробно. Кнопки и сводки работают без модели.
+        log.error("модель недоступна: %s", exc)
+        db.log_message(chat_id, text, {"agent": True, "error": str(exc)[:500]},
+                       parse_ok=False, model=MODEL, message_id=message_id)
+        return Reply(t("unavailable", ru))
+
+    reply = res.text
+    if not reply:
+        done = [c for c in res.calls if c["ok"]]
+        reply = (t("unfinished", ru) + "\n" + "\n".join(f"• {c['tool']}" for c in done)
+                 if done else t("nothing_done", ru))
+        log.warning("пустой ответ модели: stop=%s rounds=%s", res.stop, res.rounds)
+
+    options = [OPTION_RU.get(o, o) if ru else o for o in res.options]
+    store.save_turn(ctx.family_id, chat_id, member["id"], user_text, reply)
+    db.log_message(
+        chat_id, text,
+        {"agent": True, "member": member["name"], "calls": res.calls,
+         "rounds": res.rounds, "stop": res.stop,
+         "cache_read": res.usage["cache_read"], "cache_write": res.usage["cache_write"]},
+        parse_ok=not any(c["error"] for c in res.calls),
+        model=MODEL, input_tokens=res.usage["input"], output_tokens=res.usage["output"],
+        message_id=message_id)
+    log.info("агент: %s раунд(ов), вызовы %s, токены %s",
+             res.rounds, [c["tool"] for c in res.calls], res.usage)
+
+    markup = confirm_markup(res.actions, ru)
+    return Reply(to_html(reply), None if markup else (options or None), markup, True)
+
+
+# ------------------------------------------------------------------
+# Нажатия на кнопки агента
+# ------------------------------------------------------------------
+
+TEXTS.update({
+    "done": ("✅ Готово", "✅ Done"),
+    "declined": ("✖ Отменено, ничего не изменил", "✖ Cancelled, nothing changed"),
+    "expired": ("⌛ Подтверждение устарело — попроси ещё раз", "⌛ This has expired — please ask again"),
+    "gone": ("Уже отвечено", "Already answered"),
+    "pick_first": ("Сначала напиши что-нибудь боту и выбери себя", "Message the bot first and pick yourself"),
+    "added": ("добавлено занятий: {n}", "sessions added: {n}"),
+    "skipped": ("заняты, пропущены: {x}", "busy, skipped: {x}"),
+    "hello": ("Привет, {name}! Теперь я знаю, кто пишет.", "Hi {name}! Now I know who is writing."),
+    "taken": ("Это имя уже занято или ты уже выбран", "This name is taken, or you have already picked yourself"),
+})
+
+
+def on_confirm(chat_id: int, user_id: int, action_id: int, yes: bool,
+               message_text: str) -> Tuple[str, bool]:
+    """
+    Нажатие ✅ / ✖ под ответом агента. Возвращает (строку итога, удалось ли).
+
+    Права проверяются у того, кто нажал, а не у того, кто просил:
+    ребёнок без права менять дела не подтвердит удаление за родителя.
+    """
+    ru = is_ru(message_text)
+    member = store.member_by_telegram(user_id)
+    if member is None:
+        return t("pick_first", ru), False
+    ctx = tools.Ctx.build(member["family_id"], member["id"])
+    try:
+        out = (tools.confirm_action(ctx, action_id) if yes
+               else tools.decline_action(ctx, action_id))
+    except tools.ToolError as exc:
+        return f"⚠️ {exc}", False
+
+    if not yes:
+        note = t("declined", ru) if out.get("ok") else t("gone", ru)
+    elif out.get("ok"):
+        parts = [t("done", ru)]
+        if "added" in out:
+            parts.append(t("added", ru).format(n=out["added"]))
+        if out.get("skipped_busy"):
+            parts.append(t("skipped", ru).format(x=", ".join(out["skipped_busy"])))
+        note = "; ".join(parts)
+    elif "expired" in (out.get("error") or ""):
+        note = t("expired", ru)
+    else:
+        note = t("gone", ru)
+
+    # Агенту в историю: иначе на «а что с планом?» он не узнает, что его приняли.
+    tz = ZoneInfo(store.family(ctx.family_id)["timezone"])
+    store.save_turn(ctx.family_id, chat_id, member["id"],
+                    stamp(member["name"], datetime.now(tz),
+                          f"(pressed {'Yes' if yes else 'No'} on the confirmation)"),
+                    note)
+    return note, bool(out.get("ok"))
+
+
+def on_pick_member(chat_id: int, user_id: int, member_id: int, ru: bool) -> str:
+    """«Кто ты?» — человек выбрал себя из списка участников семьи этого чата."""
+    fid = store.family_by_chat(chat_id)
+    row = store.claim_member(fid, member_id, user_id) if fid else None
+    if row is None:
+        return t("taken", ru)
+    return t("hello", ru).format(name=row["name"])
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    if len(sys.argv) < 2:
+        sys.exit('Использование: python3 app/agent/loop.py "фраза"')
+    r = handle_agent_message(" ".join(sys.argv[1:]), chat_id=0)
+    print(r.text)
+    if r.options:
+        print("Варианты:", r.options)
+    if r.markup:
+        print("Кнопки:", [[b.text for b in row] for row in r.markup.inline_keyboard])

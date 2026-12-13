@@ -12,7 +12,12 @@ from handle import Reply, handle_message, try_command
 
 
 def route_message(text: str, chat_id: int,
-                  message_id: Optional[int] = None) -> Reply:
+                  message_id: Optional[int] = None,
+                  user_id: Optional[int] = None) -> Reply:
+    """
+    user_id — Telegram-пользователь, который написал. Старому разбору
+    он не нужен; агенту по нему видно, кто из семьи говорит.
+    """
     if current_mode() != AGENT:
         return handle_message(text, chat_id, message_id)
 
@@ -24,4 +29,4 @@ def route_message(text: str, chat_id: int,
         return command
 
     from agent.loop import handle_agent_message
-    return handle_agent_message(text, chat_id, message_id)
+    return handle_agent_message(text, chat_id, message_id, user_id)

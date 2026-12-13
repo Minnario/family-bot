@@ -607,7 +607,7 @@ CREATE TABLE pending_actions (
     resolution   TEXT,
 
     CONSTRAINT action_kind_known CHECK (
-        kind IN ('cancel_series', 'cancel_tasks', 'set_rule')
+        kind IN ('cancel_series', 'cancel_tasks', 'set_rule', 'apply_plan')
     ),
     CONSTRAINT action_resolution_known CHECK (
         resolution IS NULL OR resolution IN ('confirmed', 'declined', 'expired')
@@ -622,3 +622,47 @@ ALTER TABLE tasks
 
 CREATE INDEX idx_tasks_partner ON tasks (partner_member_id, date)
     WHERE status = 'pending' AND partner_member_id IS NOT NULL;
+
+
+-- ============================================================
+-- АГЕНТ В ЧАТЕ: ЧАТЫ СЕМЕЙ, ИСТОРИЯ, СВОДКИ (миграция 006)
+-- ============================================================
+-- Подробные пояснения — в db/migrations/006_agent_chat.sql.
+
+CREATE TABLE family_chats (
+    chat_id     BIGINT      PRIMARY KEY,
+    family_id   INTEGER     NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+    -- Сюда ли слать сводки и напоминания. У семьи одна общая группа;
+    -- личные чаты с ботом тоже привязаны, но рассылка в них не идёт.
+    is_main     BOOLEAN     NOT NULL DEFAULT FALSE,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Одна основная группа на семью.
+CREATE UNIQUE INDEX uq_family_main_chat ON family_chats (family_id) WHERE is_main;
+
+
+CREATE TABLE agent_messages (
+    id          BIGSERIAL   PRIMARY KEY,
+    family_id   INTEGER     NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+    chat_id     BIGINT      NOT NULL,
+    member_id   INTEGER              REFERENCES members(id) ON DELETE SET NULL,
+    role        TEXT        NOT NULL,
+    content     TEXT        NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT agent_role_known CHECK (role IN ('user', 'assistant'))
+);
+
+CREATE INDEX idx_agent_messages_chat ON agent_messages (chat_id, id DESC);
+
+
+CREATE TABLE digest_log (
+    family_id   INTEGER     NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+    kind        TEXT        NOT NULL,
+    sent_date   DATE        NOT NULL,
+    sent_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    PRIMARY KEY (family_id, kind, sent_date),
+    CONSTRAINT digest_kind_known CHECK (kind IN ('morning', 'evening'))
+);

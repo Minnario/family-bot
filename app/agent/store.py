@@ -326,3 +326,150 @@ def take_pending(fid: int, action_id: int, resolution: str) -> Optional[Row]:
             RETURNING *
         """, (resolution, action_id, fid)).fetchone()
         return row
+
+
+def insert_tasks(fid: int, rows: List[Dict[str, Any]]) -> List[int]:
+    """Несколько дел одной транзакцией: план недели ставится целиком или никак."""
+    ids = []
+    with connect() as c:
+        for t in rows:
+            row = {"member_id": None, "partner_member_id": None, "date": None,
+                   "deadline": None, "time_start": None, "time_end": None,
+                   "daypart": None, "goal_id": None, **t}
+            row["carry_over"] = row["list"] != "daily"
+            ids.append(c.execute("""
+                INSERT INTO tasks
+                    (family_id, member_id, partner_member_id, title, list, date,
+                     deadline, time_mode, time_start, time_end, daypart, goal_id, carry_over)
+                VALUES (%(fid)s, %(member_id)s, %(partner_member_id)s, %(title)s,
+                        %(list)s, %(date)s, %(deadline)s, %(time_mode)s,
+                        %(time_start)s, %(time_end)s, %(daypart)s, %(goal_id)s,
+                        %(carry_over)s)
+                RETURNING id
+            """, {"fid": fid, **row}).fetchone()["id"])
+    return ids
+
+
+def goal_sessions(fid: int, d1: date, d2: date) -> List[Row]:
+    """Занятия целей за период: открытые и уже сделанные — обе считаются."""
+    with connect() as c:
+        return c.execute("""
+            SELECT id, goal_id, date, status, member_id, partner_member_id
+              FROM tasks
+             WHERE family_id = %s AND goal_id IS NOT NULL
+               AND date BETWEEN %s AND %s AND status IN ('pending', 'done')
+        """, (fid, d1, d2)).fetchall()
+
+
+def update_goal(fid: int, gid: int, active: bool) -> Optional[Row]:
+    with connect() as c:
+        return c.execute("""
+            UPDATE goals SET active = %s WHERE id = %s AND family_id = %s RETURNING *
+        """, (active, gid, fid)).fetchone()
+
+
+def set_digest(fid: int, kind: str, at: Optional[Any]) -> Row:
+    col = {"morning": "morning_digest", "evening": "evening_digest"}[kind]
+    with connect() as c:
+        return c.execute(f"UPDATE families SET {col} = %s WHERE id = %s RETURNING *",
+                         (at, fid)).fetchone()
+
+
+# ------------------------------------------------------------------
+# Чаты, участники в Telegram, история разговора
+# ------------------------------------------------------------------
+
+def family_by_chat(chat_id: int) -> Optional[int]:
+    with connect() as c:
+        row = c.execute("SELECT family_id FROM family_chats WHERE chat_id = %s",
+                        (chat_id,)).fetchone()
+        return row["family_id"] if row else None
+
+
+def link_chat(chat_id: int, fid: int, is_main: bool = False) -> None:
+    """Привязать чат к семье. Уже привязанный к другой семье не трогается."""
+    with connect() as c:
+        c.execute("""
+            INSERT INTO family_chats (chat_id, family_id, is_main)
+            SELECT %(chat)s, %(fid)s,
+                   %(main)s AND NOT EXISTS (
+                       SELECT 1 FROM family_chats WHERE family_id = %(fid)s AND is_main)
+            ON CONFLICT (chat_id) DO NOTHING
+        """, {"chat": chat_id, "fid": fid, "main": is_main})
+
+
+def main_chats() -> List[Row]:
+    """Основные группы семей — туда идут сводки."""
+    with connect() as c:
+        return c.execute("""
+            SELECT fc.chat_id, f.* FROM family_chats fc
+              JOIN families f ON f.id = fc.family_id
+             WHERE fc.is_main ORDER BY f.id
+        """).fetchall()
+
+
+def unlinked_members(fid: int) -> List[Row]:
+    """Кого ещё можно выбрать в «Кто ты?»: с правом писать и без привязки."""
+    with connect() as c:
+        return c.execute("""
+            SELECT * FROM members
+             WHERE family_id = %s AND telegram_user_id IS NULL AND can_message_agent
+             ORDER BY sort_order, id
+        """, (fid,)).fetchall()
+
+
+def claim_member(fid: int, mid: int, tg_user_id: int) -> Optional[Row]:
+    """
+    Привязать Telegram-пользователя к участнику — только свободного.
+
+    Условие в самом UPDATE: если двое одновременно нажмут одно имя,
+    выиграет первый, второй получит None. Человек, уже привязанный
+    к кому-то, второй раз не привяжется (уникальный индекс).
+    """
+    with connect() as c:
+        if c.execute("SELECT 1 FROM members WHERE telegram_user_id = %s",
+                     (tg_user_id,)).fetchone():
+            return None
+        return c.execute("""
+            UPDATE members SET telegram_user_id = %s
+             WHERE id = %s AND family_id = %s
+               AND telegram_user_id IS NULL AND can_message_agent
+            RETURNING *
+        """, (tg_user_id, mid, fid)).fetchone()
+
+
+def history(chat_id: int, limit: int) -> List[Row]:
+    """Последние реплики чата, от старых к новым."""
+    with connect() as c:
+        rows = c.execute("""
+            SELECT role, content, created_at FROM agent_messages
+             WHERE chat_id = %s ORDER BY id DESC LIMIT %s
+        """, (chat_id, limit)).fetchall()
+    return rows[::-1]
+
+
+def save_turn(fid: int, chat_id: int, mid: Optional[int],
+              user_text: str, reply_text: str) -> None:
+    with connect() as c:
+        c.execute("""
+            INSERT INTO agent_messages (family_id, chat_id, member_id, role, content)
+            VALUES (%s, %s, %s, 'user', %s), (%s, %s, NULL, 'assistant', %s)
+        """, (fid, chat_id, mid, user_text, fid, chat_id, reply_text))
+
+
+# ------------------------------------------------------------------
+# Сводки
+# ------------------------------------------------------------------
+
+def claim_digest(fid: int, kind: str, day: date) -> bool:
+    """
+    Отметить сводку отправленной. True — первыми, можно отправлять.
+
+    Отметка до отправки, а не после: если Telegram упадёт посреди
+    отправки, лучше пропустить одну сводку, чем слать её каждую минуту.
+    """
+    with connect() as c:
+        return c.execute("""
+            INSERT INTO digest_log (family_id, kind, sent_date) VALUES (%s, %s, %s)
+            ON CONFLICT DO NOTHING
+        """, (fid, kind, day)).rowcount == 1

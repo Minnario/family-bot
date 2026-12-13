@@ -2,45 +2,21 @@
 """
 Инструменты агента на настоящей базе — без модели и без сети.
 
-Нужна отдельная тестовая база. Тест её ОЧИЩАЕТ, поэтому работает только
-с базой, чьё имя кончается на _test, — рабочую базу семьи он не тронет,
-даже если перепутать адрес:
+Нужна отдельная тестовая база (см. tests/testdb.py):
 
-    createdb familybot_test
     TEST_DATABASE_URL=postgresql://.../familybot_test python3 tests/test_agent_tools.py
 
 Сегодня в тесте — понедельник 14 декабря 2026, 15:37.
 """
 
-import os
-import re
 import sys
 from datetime import date, datetime
 from pathlib import Path
 
-ROOT = Path(__file__).parent.parent
-URL = os.environ.get("TEST_DATABASE_URL", "")
-dbname = re.sub(r"\?.*$", "", URL).rsplit("/", 1)[-1]
-if not dbname.endswith("_test"):
-    sys.exit("TEST_DATABASE_URL должен указывать на базу с именем *_test — тест её очищает.")
-os.environ["DATABASE_URL"] = URL
-sys.path.insert(0, str(ROOT / "app"))
+sys.path.insert(0, str(Path(__file__).parent))
+from testdb import fresh_db  # noqa: E402
 
-import psycopg  # noqa: E402
-
-with psycopg.connect(URL, autocommit=True) as c:
-    c.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
-    c.execute((ROOT / "db" / "schema.sql").read_text(encoding="utf-8"))
-    c.execute("""
-        INSERT INTO families (name) VALUES ('Test Family'), ('Other Family');
-        INSERT INTO members (family_id, name, aliases, role, sort_order, is_owner,
-                             can_use_app, can_get_reminders, can_message_agent, can_edit_tasks)
-        VALUES (1, 'Вова', '{Vova}', 'father', 1, TRUE, TRUE, TRUE, TRUE, TRUE),
-               (1, 'Саша', '{Sasha}', 'mother', 2, FALSE, TRUE, TRUE, TRUE, TRUE),
-               (1, 'Сева', '{Seva}', 'son', 3, FALSE, FALSE, FALSE, TRUE, FALSE),
-               (1, 'Глеб', '{Gleb}', 'son', 4, FALSE, FALSE, FALSE, FALSE, FALSE),
-               (2, 'Anna', '{}', 'mother', 1, TRUE, TRUE, TRUE, TRUE, TRUE);
-    """)
+fresh_db()
 
 from agent import tools as T  # noqa: E402
 
@@ -178,6 +154,43 @@ r = run(vova, "nonexistent_tool")
 check("неизвестный инструмент — ошибка, а не падение", r.get("ok") is False)
 r = run(vova, "create_task", title="x", hour="abc")
 check("мусор в аргументах — ошибка, а не падение", r.get("ok") is False, r)
+
+print("\nЦели и план недели")
+r = run(vova, "set_goal", title="чтение", per_week=3, duration_min=30, member="Сева",
+        window_start="16:00", window_end="19:00")
+check("цель записана", r.get("ok"), r)
+gid = r["goal_id"]
+r = run(vova, "plan_week")
+check("план — только предложение с кнопкой", r.get("needs_confirmation")
+      and r["summary"].count("чтение") == 3, r)
+check("до кнопки в календаре ничего", run(vova, "find_tasks", query="чтение")["tasks"] == [])
+c = T.confirm_action(vova, r["action_id"])
+found = run(vova, "find_tasks", query="чтение")["tasks"]
+check("«Да» — 3 занятия в календаре, у каждого ведущий родитель",
+      c.get("added") == 3 and len(found) == 3 and all(t.get("with") in ("Вова", "Саша") for t in found), (c, found))
+check("занятия в окне 16–19", all("16:00" <= t["time"][:5] < "19:00" for t in found), found)
+r = run(vova, "plan_week")
+check("повторный план: цель уже покрыта", r.get("ok") and r.get("sessions") == [], r)
+r = run(seva, "plan_week")
+check("без права менять дела план не строится", r.get("ok") is False, r)
+r = run(vova, "stop_goal", goal_id=gid)
+check("цель остановлена, занятия остались", r.get("ok")
+      and len(run(vova, "find_tasks", query="чтение")["tasks"]) == 3, r)
+r = run(vova, "plan_week")
+check("без активных целей план не строится", r.get("ok") is False, r)
+
+print("\nСводки")
+r = run(vova, "set_summary_time", kind="morning", time="7:30")
+check("утренняя в 07:30", r.get("time") == "07:30", r)
+r = run(vova, "set_summary_time", kind="evening")
+check("вечерняя выключена", r.get("time") == "off", r)
+fam = T.store.family(1)
+check("в базе: 07:30 и выключено", fam["morning_digest"].strftime("%H:%M") == "07:30"
+      and fam["evening_digest"] is None, fam)
+r = run(vova, "set_summary_time", kind="lunch", time="12:00")
+check("неизвестная сводка — отказ", r.get("ok") is False, r)
+r = run(vova, "create_task", title="x", foo=1)
+check("лишнее поле в аргументах — ошибка, а не падение", r.get("ok") is False, r)
 
 print()
 if failures:

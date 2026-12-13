@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""
+Цикл агента с поддельной моделью: без сети и без затрат.
+
+Модель здесь — сценарий: «на первый запрос вызови такой-то инструмент,
+на второй ответь текстом». Проверяется механика вокруг неё: кто пишет,
+выполнение инструментов, кнопки подтверждения, история, кеш, учёт
+токенов, недоступность API, лимит шагов, сводки по времени семьи.
+
+Насколько хорошо НАСТОЯЩАЯ модель выбирает инструменты, проверяет
+tests/agent_eval.py — он ходит в API и стоит денег.
+
+    TEST_DATABASE_URL=postgresql://.../familybot_test python3 tests/test_agent_loop.py
+"""
+
+import asyncio
+import sys
+from datetime import date, datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+sys.path.insert(0, str(Path(__file__).parent))
+from testdb import fresh_db  # noqa: E402
+
+fresh_db()
+
+import anthropic  # noqa: E402
+try:                     # SDK 2.x ходит в сеть через httpx2, старые — через httpx
+    import httpx2 as httpx  # noqa: E402
+except ImportError:
+    import httpx  # noqa: E402
+
+from agent import loop as L  # noqa: E402
+from agent import store, tools as T  # noqa: E402
+from db import connect  # noqa: E402
+
+failures = []
+
+
+def check(name, cond, detail=""):
+    print(f"  {'✓' if cond else '✗'} {name}" + ("" if cond else f"\n      {detail}"))
+    if not cond:
+        failures.append(name)
+
+
+# ------------------------------------------------------------------
+# Поддельная модель
+# ------------------------------------------------------------------
+
+def usage():
+    return NS(input_tokens=100, output_tokens=20,
+              cache_read_input_tokens=80, cache_creation_input_tokens=0)
+
+
+def say(text):
+    return NS(content=[NS(type="text", text=text)], stop_reason="end_turn", usage=usage())
+
+
+def call(name, **args):
+    return NS(content=[NS(type="thinking", thinking="", signature="sig"),
+                       NS(type="tool_use", id=f"tu_{name}", name=name, input=args)],
+              stop_reason="tool_use", usage=usage())
+
+
+class FakeModel:
+    """Отвечает по списку. Запоминает, что ему отправили в каждый запрос."""
+
+    def __init__(self, *script):
+        self.script = list(script)
+        self.requests = []
+        self.messages = self
+
+    def create(self, **kw):
+        marks = [(i, j) for i, m in enumerate(kw["messages"]) if isinstance(m["content"], list)
+                 for j, b in enumerate(m["content"])
+                 if isinstance(b, dict) and "cache_control" in b]
+        self.requests.append({**kw, "messages": list(kw["messages"]), "marks": marks})
+        step = self.script.pop(0) if self.script else say("ok")
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+
+class Forever(FakeModel):
+    def create(self, **kw):
+        super().create(**kw)
+        return call("get_family")
+
+
+def sql(q, *a):
+    with connect() as c:
+        return c.execute(q, a).fetchall()
+
+
+CHAT = 777
+VOVA_TG, SASHA_TG = 555, 556
+store.link_chat(CHAT, 1, is_main=True)
+
+print("\nКто пишет")
+r = L.handle_agent_message("привет", 999, user_id=123)
+check("чат без семьи — так и говорим", r.text == L.t("no_family", True), r)
+r = L.handle_agent_message("привет", CHAT, user_id=VOVA_TG)
+names = [row[0].text for row in r.markup.inline_keyboard] if r.markup else []
+check("незнакомый — «Кто ты?» с именами тех, кому можно писать",
+      names == ["Вова", "Саша", "Сева"], names)
+check("на «Кто ты?» модель не звали (ни строки в журнале)",
+      sql("SELECT count(*) AS n FROM message_log")[0]["n"] == 0)
+check("выбрал Вову", "Вова" in L.on_pick_member(CHAT, VOVA_TG, 1, True))
+check("второй раз Вову не выбрать", L.on_pick_member(CHAT, 999, 1, True) == L.t("taken", True))
+check("уже выбранный не выберет второго", L.on_pick_member(CHAT, VOVA_TG, 2, True) == L.t("taken", True))
+L.on_pick_member(CHAT, SASHA_TG, 2, True)
+sql("UPDATE members SET telegram_user_id = 444 WHERE name = 'Глеб' RETURNING id")
+r = L.handle_agent_message("привет", CHAT, user_id=444)
+check("Глебу писать агенту нельзя", r.text == L.t("not_allowed", True), r)
+
+print("\nСоздание дела")
+m = FakeModel(call("create_task", title="врач <b>", member="Сева", date="2027-01-15", hour=15),
+              say("Записал <b>врач</b> для Севы <script>alert(1)</script>"))
+r = L.handle_agent_message("Севе врач 15 января в 3", CHAT, user_id=VOVA_TG, client=m)
+rows = sql("SELECT title, member_id, date, time_start FROM tasks WHERE title LIKE 'врач%%'")
+check("дело в базе: Сева, 15.01, 15:00", len(rows) == 1 and rows[0]["member_id"] == 3
+      and str(rows[0]["time_start"]) == "15:00:00", rows)
+check("ответ: <b> оставлен, <script> обезврежен",
+      "<b>врач</b>" in r.text and "&lt;script&gt;" in r.text and r.html, r.text)
+second = m.requests[1]["messages"]
+check("блок размышлений возвращён модели без изменений",
+      any(getattr(b, "type", "") == "thinking" for b in second[-2]["content"]), second[-2])
+res = second[-1]["content"][0]
+check("результат инструмента: tool_result без ошибки",
+      res["type"] == "tool_result" and res["is_error"] is False and '"ok": true' in res["content"], res)
+check("правила и инструменты помечены для кеша",
+      "cache_control" in m.requests[0]["system"][0] and "cache_control" not in m.requests[0]["system"][1])
+check("метка кеша только на последнем блоке",
+      all(len(q["marks"]) == 1 and q["marks"][0][0] == len(q["messages"]) - 1 for q in m.requests),
+      [q["marks"] for q in m.requests])
+check("лишних полей в схемах нет: additionalProperties false у всех",
+      all(s["input_schema"]["additionalProperties"] is False for s in m.requests[0]["tools"]))
+log = sql("SELECT model, input_tokens, output_tokens, parse_ok, parsed FROM message_log ORDER BY id DESC LIMIT 1")[0]
+check("журнал: модель, токены за оба запроса, вызовы",
+      log["model"] == L.MODEL and log["input_tokens"] == 200 and log["output_tokens"] == 40
+      and log["parse_ok"] and log["parsed"]["calls"][0]["tool"] == "create_task", log)
+
+print("\nИстория")
+m = FakeModel(say("Да, у Севы врач 15.01 в 15:00."))
+L.handle_agent_message("а что у Севы?", CHAT, user_id=SASHA_TG, client=m)
+msgs = m.requests[0]["messages"]
+check("в запросе прошлая пара реплик и новое сообщение",
+      [x["role"] for x in msgs] == ["user", "assistant", "user"], [x["role"] for x in msgs])
+first = msgs[0]["content"] if isinstance(msgs[0]["content"], str) else msgs[0]["content"][0]["text"]
+last = msgs[-1]["content"][0]["text"]
+check("кто и когда писал — в начале реплики", first.startswith("[Вова,") and last.startswith("[Саша,"),
+      (first, last))
+check("о семье модель знает сразу (сегодняшняя дата в system)",
+      date.today().isoformat()[:4] in m.requests[0]["system"][1]["text"]
+      and "Сева" in m.requests[0]["system"][1]["text"])
+
+print("\nПереспрос")
+m = FakeModel(call("create_task", title="зарядка", day="tomorrow", hour=9),
+              say("Во сколько: 09:00 или 21:00?"))
+r = L.handle_agent_message("зарядка завтра в 9", CHAT, user_id=VOVA_TG, client=m)
+check("варианты из инструмента — кнопками", r.options == ["09:00", "21:00"] and r.markup is None, r)
+
+print("\nПодтверждение")
+tpl = T.create_series(T.Ctx.build(1, 1), "тренировка гейлик", [2], member="Глеб", hour=18)["series_id"]
+before = sql("SELECT count(*) AS n FROM tasks WHERE template_id = %s", tpl)[0]["n"]
+m = FakeModel(call("cancel_series", series_id=tpl), say("Удалю все тренировки Глеба. Нажми ✅."))
+r = L.handle_agent_message("отмени все тренировки Глеба", CHAT, user_id=VOVA_TG, client=m)
+btn = r.markup.inline_keyboard[0] if r.markup else []
+check("кнопки ✅ Да / ✖ Нет под ответом", [b.text for b in btn] == ["✅ Да", "✖ Нет"], btn)
+aid = int(btn[0].callback_data.split(":")[1])
+check("до кнопки серия цела", sql("SELECT count(*) AS n FROM tasks WHERE template_id = %s", tpl)[0]["n"] == before > 0)
+note, ok = L.on_confirm(CHAT, 444, aid, True, r.text)
+check("Глеб (без права) подтвердить не может", not ok and "⚠️" in note, note)
+note, ok = L.on_confirm(CHAT, VOVA_TG, aid, True, r.text)
+check("Вова нажал ✅ — серия удалена", ok and note.startswith("✅")
+      and not sql("SELECT 1 FROM task_templates WHERE id = %s", tpl), note)
+note, ok = L.on_confirm(CHAT, VOVA_TG, aid, True, r.text)
+check("второе нажатие ничего не делает", not ok and note == L.t("gone", True), note)
+hist = sql("SELECT content FROM agent_messages ORDER BY id DESC LIMIT 2")
+check("нажатие попало в историю агента", "pressed Yes" in hist[1]["content"], hist)
+
+print("\nСбои")
+err = anthropic.APIConnectionError(request=httpx.Request("POST", "https://api.anthropic.com"))
+r = L.handle_agent_message("Глебу футбол", CHAT, user_id=VOVA_TG, client=FakeModel(err))
+check("API недоступен — понятный ответ", r.text == L.t("unavailable", True), r)
+check("сбой записан в журнал", sql("SELECT parse_ok FROM message_log ORDER BY id DESC LIMIT 1")[0]["parse_ok"] is False)
+r = L.handle_agent_message("Gleb football", CHAT, user_id=VOVA_TG, client=FakeModel(err))
+check("по-английски — по-английски", r.text == L.t("unavailable", False), r)
+fm = Forever()
+r = L.handle_agent_message("сделай что-нибудь", CHAT, user_id=VOVA_TG, client=fm)
+check(f"зациклившаяся модель остановлена ({L.MAX_TOOL_ROUNDS} вызовов)",
+      len(fm.requests) == L.MAX_TOOL_ROUNDS + 1 and r.text.startswith(L.t("unfinished", True)),
+      (len(fm.requests), r.text))
+
+print("\nНастройки модели и разметка")
+check("Sonnet 5.5: between_tools + effort, без temperature",
+      L._model_params("claude-sonnet-5-5")["extra_body"]["thinking"] == {"type": "between_tools"})
+check("Haiku 4.5: без новых полей", L._model_params("claude-haiku-4-5-20251001") == {})
+check("незакрытый тег снят", L.to_html("<b>жирный") == "жирный", L.to_html("<b>жирный"))
+check("**markdown** → <b>", L.to_html("**да**") == "<b>да</b>")
+check("длинный ответ обрезан под Telegram", len(L.to_html("а" * 5000)) <= L.TELEGRAM_LIMIT + 1)
+
+print("\nСводки по времени семьи")
+import scheduler  # noqa: E402
+
+
+class FakeBot:
+    def __init__(self):
+        self.sent = []
+
+    async def send_message(self, chat_id, text, **kw):
+        self.sent.append((chat_id, text))
+
+
+with connect() as c:
+    c.execute("""INSERT INTO tasks (family_id, title, list, date, time_mode)
+                 VALUES (2, 'секрет другой семьи', 'scheduled', '2026-12-14', 'allday'),
+                        (1, 'наше дело', 'scheduled', '2026-12-14', 'allday')""")
+bot = FakeBot()
+def at(h, mi, d=14):
+    return datetime(2026, 12, d, h, mi, tzinfo=timezone.utc)   # Дублин зимой = UTC
+
+n1 = asyncio.run(scheduler.family_digests(bot, at(8, 3)))
+n2 = asyncio.run(scheduler.family_digests(bot, at(8, 4)))
+check("08:03 — утренняя ушла, через минуту не повторилась", n1 == 1 and n2 == 0, (n1, n2))
+check("в сводке только своя семья", "наше дело" in bot.sent[0][1]
+      and "секрет" not in bot.sent[0][1] and bot.sent[0][0] == CHAT, bot.sent)
+check("опоздание больше 10 минут — не шлём", asyncio.run(scheduler.family_digests(bot, at(21, 15))) == 0)
+T.set_summary_time(T.Ctx.build(1, 1), "morning", "07:30")
+check("новое время 07:30 действует со следующего дня",
+      asyncio.run(scheduler.family_digests(bot, at(7, 31, 15))) == 1)
+T.set_summary_time(T.Ctx.build(1, 1), "evening")
+check("выключенная вечерняя не приходит", asyncio.run(scheduler.family_digests(bot, at(21, 1, 15))) == 0)
+
+print()
+if failures:
+    print(f"ПРОВАЛЕНО: {len(failures)}")
+    sys.exit(1)
+print("Все проверки прошли.")

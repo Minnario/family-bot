@@ -172,7 +172,12 @@ def parse(text: str,
         max_tokens=2000,
         # 0 вместо дефолтной 1.0. Задача — извлечение по правилам.
         # Именно это убрало разброс между прогонами в eval'е.
-        temperature=0,
+        # Через extra_body: в SDK 2.x аргумента temperature у create()
+        # больше нет (модели 5.x его не принимают), и прямой вызов
+        # падал бы с TypeError после любого обновления библиотеки.
+        # В теле запроса поле доходит до API при любой версии SDK,
+        # а Haiku 4.5 его по-прежнему понимает.
+        extra_body={"temperature": 0},
         system=_build_system(open_tasks, today),
         tools=[TOOL],
         tool_choice={"type": "tool", "name": "parse_message"},

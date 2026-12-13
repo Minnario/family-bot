@@ -126,6 +126,44 @@ async def evening_digest(bot, chat_id: int, now: Optional[datetime] = None) -> N
     log.info("вечерняя сверка отправлена")
 
 
+# Сколько минут после назначенного времени сводку ещё можно отправить.
+# Бот перезапускался в 08:03 — утренняя всё равно придёт. В 11:00 —
+# уже нет: сводка «на сегодня» к обеду только мешает.
+DIGEST_GRACE_MIN = 10
+
+
+async def family_digests(bot, now_utc: Optional[datetime] = None) -> int:
+    """
+    Сводки семей по их собственному времени (режим агента).
+
+    Время у каждой семьи своё и меняется фразой («утреннюю в 7:30»),
+    поэтому вместо двух фиксированных заданий — проверка раз в минуту.
+    От повтора защищает digest_log: отметка ставится до отправки.
+    """
+    from zoneinfo import ZoneInfo
+    from agent import store
+
+    sent = 0
+    for fam in store.main_chats():
+        tz = ZoneInfo(fam["timezone"])
+        now = (now_utc.astimezone(tz) if now_utc else datetime.now(tz))
+        minutes = now.hour * 60 + now.minute
+        for kind, at, build in (("morning", fam["morning_digest"], build_morning),
+                                ("evening", fam["evening_digest"], build_evening)):
+            if at is None:
+                continue                      # сводка выключена
+            start = at.hour * 60 + at.minute
+            if not start <= minutes < start + DIGEST_GRACE_MIN:
+                continue
+            if not store.claim_digest(fam["id"], kind, now.date()):
+                continue
+            text, kb = build(now.date(), fam["id"])
+            await bot.send_message(fam["chat_id"], text, parse_mode="HTML", reply_markup=kb)
+            log.info("сводка %s семье %s отправлена", kind, fam["id"])
+            sent += 1
+    return sent
+
+
 # ------------------------------------------------------------------
 # Точечные напоминания
 # ------------------------------------------------------------------
@@ -265,11 +303,19 @@ def register_jobs(app, chat_id: int) -> None:
                   "  Бот продолжит отвечать на сообщения, но сводок не будет.")
         return
 
-    jq.run_daily(lambda ctx: morning_digest(ctx.bot, chat_id),
-                 time=DIGEST_MORNING.replace(tzinfo=TZ), name="morning")
+    from agent.config import AGENT, current_mode
+    agent_mode = current_mode() == AGENT
 
-    jq.run_daily(lambda ctx: evening_digest(ctx.bot, chat_id),
-                 time=DIGEST_EVENING.replace(tzinfo=TZ), name="evening")
+    if agent_mode:
+        # Время сводок — из настроек семьи (families), не из констант.
+        jq.run_repeating(lambda ctx: family_digests(ctx.bot),
+                         interval=POLL_INTERVAL, first=20, name="digests")
+    else:
+        jq.run_daily(lambda ctx: morning_digest(ctx.bot, chat_id),
+                     time=DIGEST_MORNING.replace(tzinfo=TZ), name="morning")
+
+        jq.run_daily(lambda ctx: evening_digest(ctx.bot, chat_id),
+                     time=DIGEST_EVENING.replace(tzinfo=TZ), name="evening")
 
     jq.run_repeating(lambda ctx: timed_reminders(ctx.bot, chat_id),
                      interval=POLL_INTERVAL, first=30, name="timed")
@@ -287,9 +333,10 @@ def register_jobs(app, chat_id: int) -> None:
             lambda ctx, n=name: daypart_reminders(ctx.bot, chat_id, n),
             time=start.replace(tzinfo=TZ), name=f"daypart_{name}")
 
-    log.info("расписание: сводки %s и %s, проверка задач каждые %d сек, "
+    log.info("расписание: сводки %s, проверка задач каждые %d сек, "
              "ступени %s, развёртка правил в %s на %d дней",
-             DIGEST_MORNING.strftime("%H:%M"), DIGEST_EVENING.strftime("%H:%M"),
+             "по настройкам семьи" if agent_mode else
+             f"{DIGEST_MORNING.strftime('%H:%M')} и {DIGEST_EVENING.strftime('%H:%M')}",
              POLL_INTERVAL,
              ", ".join(str(o) for o, _ in REMINDER_LADDER),
              EXPAND_AT.strftime("%H:%M"), EXPAND_DAYS)
