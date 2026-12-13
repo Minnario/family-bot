@@ -140,6 +140,16 @@ def attachment_blocks(attachments: List[Tuple[str, bytes]]) -> List[Dict[str, An
     return blocks
 
 
+def attached_note(n: int) -> str:
+    """
+    Пометка о вложении в истории. Саму картинку в следующие запросы не
+    шлём (дорого), а с голой пометкой «[attached]» модель на «да»
+    решала, что смены из прошлого ответа взяла ниоткуда (agent_eval 13.12).
+    """
+    return (f"[{n} photo/file attached here. You read it in your reply below; "
+            "it is not shown again. Trust what you wrote about it.]")
+
+
 def check_attachments(attachments: List[Tuple[str, bytes]]) -> Optional[str]:
     """Ключ текста отказа или None, если всё можно отправить модели."""
     for media_type, data in attachments:
@@ -292,12 +302,13 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
     messages = list(history or []) + [{"role": "user", "content": user_text}]
     res = AgentResult(text="")
     system = _system(ctx)
-    # Текст из всех шагов, не только из последнего. Боевой случай 13.12
-    # (agent_eval №16–17): модель писала список смен с фото и тут же
-    # вызывала remember, а после вызова — только «Запомнил. Добавить?».
-    # Список терялся и из ответа, и из истории, и на «да» агенту было
-    # нечего добавлять.
-    said: List[str] = []
+    # Человеку — только финальный текст. Текст рядом с вызовом
+    # инструмента — заметки модели для себя («I'll create it with
+    # weekday=3…»); показывать их семье нельзя (agent_eval 13.12).
+    # Чтобы финальный ответ был полным, в промпте правило: сначала все
+    # вызовы, потом один ответ со всем, что найдено. Промежуточный текст
+    # нужен только как запас, если финальный пуст.
+    last_said = ""
 
     for _ in range(MAX_TOOL_ROUNDS + 1):
         _mark_last(messages)
@@ -315,11 +326,11 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
         text = "\n".join(b.text for b in resp.content if b.type == "text").strip()
         uses = [b for b in resp.content if b.type == "tool_use"]
 
-        if text and text not in said:
-            said.append(text)
         if resp.stop_reason != "tool_use" or not uses:
-            res.text = "\n\n".join(said)
+            res.text = text or last_said
             break
+        if text:
+            last_said = text
         if res.rounds > MAX_TOOL_ROUNDS:
             break
 
@@ -421,8 +432,7 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
                     if attachments else user_text)
     # В историю — только пометка: картинка в каждом следующем запросе
     # стоила бы ~1,5 тыс. токенов, а что на ней — уже в ответе агента.
-    saved_text = (f"{user_text} [attached: {len(attachments)} file(s)]"
-                  if attachments else user_text)
+    saved_text = f"{user_text} {attached_note(len(attachments))}" if attachments else user_text
 
     try:
         res = run_agent(ctx, content, _history(chat_id), client=client)

@@ -166,7 +166,7 @@ def main():
             if opts.get("then"):
                 # Второй шаг разговора — как в боте: в истории текст
                 # и пометка о вложении, самой картинки уже нет.
-                hist = [{"role": "user", "content": text + " [attached: 1 file(s)]"},
+                hist = [{"role": "user", "content": f"{text} {L.attached_note(1)}"},
                         {"role": "assistant", "content": res.text}]
                 res = L.run_agent(ctx, L.stamp(name, NOW, opts["then"]), history=hist,
                                   model=a.model)

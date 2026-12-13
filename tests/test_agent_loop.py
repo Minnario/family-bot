@@ -188,14 +188,16 @@ def say_and_call(text, name, **args):
               stop_reason="tool_use", usage=usage())
 
 
-m = FakeModel(say_and_call("Нашёл смены: Пт 18.12 12:00–20:00, Вт 22.12 16:00–23:00.",
+m = FakeModel(say_and_call("I'll remember the rota name with remember().",
                            "remember", fact="В графике Вова — Volodymyr S.", member="Вова"),
-              say("Запомнил, что ты Volodymyr S. Добавить эти смены?"))
+              say("Твои смены: Пт 18.12 12:00–20:00, Вт 22.12 16:00–23:00. Добавить?"))
 r = L.handle_agent_message("мой график, я Volodymyr S.", CHAT, user_id=VOVA_TG, client=m)
-check("список смен (текст до вызова) не потерян", "Пт 18.12 12:00–20:00" in r.text
-      and "Добавить эти смены?" in r.text, r.text)
-hist = sql("SELECT content FROM agent_messages WHERE role = 'assistant' ORDER BY id DESC LIMIT 1")[0]["content"]
-check("и в истории — тоже, чтобы «да» знало, что добавлять", "22.12 16:00–23:00" in hist, hist)
+check("служебная заметка модели перед вызовом не показана", "remember" not in r.text
+      and "Пт 18.12 12:00–20:00" in r.text, r.text)
+m = FakeModel(say_and_call("Записал NCT на пятницу 11:00.", "get_family"),
+              NS(content=[], stop_reason="end_turn", usage=usage()))
+r = L.handle_agent_message("NCT", CHAT, user_id=VOVA_TG, client=m)
+check("финальный ответ пуст — показан последний текст модели", r.text == "Записал NCT на пятницу 11:00.", r.text)
 
 print("\nФото и PDF")
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 100
@@ -207,7 +209,8 @@ check("картинка ушла модели перед текстом",
       last[0]["type"] == "image" and last[0]["source"]["media_type"] == "image/png"
       and last[1]["type"] == "text" and "мой график" in last[1]["text"], [b["type"] for b in last])
 saved = sql("SELECT content FROM agent_messages WHERE role = 'user' ORDER BY id DESC LIMIT 1")[0]["content"]
-check("в историю — пометка, а не сама картинка", "[attached: 1 file(s)]" in saved and "PNG" not in saved, saved)
+check("в историю — пометка «прочитано, доверяй ответу», а не сама картинка",
+      "Trust what you wrote" in saved and "PNG" not in saved, saved)
 m = FakeModel(say("ok"))
 L.handle_agent_message("", CHAT, user_id=VOVA_TG, client=m, attachments=[("application/pdf", b"%PDF-1.4")])
 blk = m.requests[0]["messages"][-1]["content"][0]
