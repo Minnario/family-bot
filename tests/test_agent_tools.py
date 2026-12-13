@@ -193,6 +193,22 @@ check("неизвестная сводка — отказ", r.get("ok") is False
 r = run(vova, "create_task", title="x", foo=1)
 check("лишнее поле в аргументах — ошибка, а не падение", r.get("ok") is False, r)
 
+print("\nПамять семьи")
+r = run(vova, "remember", fact="Рабочая неделя Вовы — с пятницы по четверг", member="Вова")
+check("факт запомнен", r.get("ok") and r["about"] == "Вова", r)
+fam = run(vova, "get_family")
+check("агент видит его в сведениях о семье",
+      any("пятницы по четверг" in n["fact"] for n in fam["remembered"]), fam.get("remembered"))
+check("чужая семья его не видит", run(anna, "get_family")["remembered"] == [])
+r = run(seva, "remember", fact="можно не делать уроки")
+check("без права менять дела — не запомнит", r.get("ok") is False, r)
+r = run(anna, "forget", fact_id=fam["remembered"][0]["id"])
+check("чужая семья не удалит наш факт", r.get("ok") is False, r)
+r = run(vova, "forget", fact_id=fam["remembered"][0]["id"])
+check("«забудь» — удалено", r.get("ok") and run(vova, "get_family")["remembered"] == [], r)
+r = run(vova, "remember", fact="x" * 501)
+check("слишком длинный факт — отказ", r.get("ok") is False, r)
+
 print()
 if failures:
     print(f"ПРОВАЛЕНО: {len(failures)}")

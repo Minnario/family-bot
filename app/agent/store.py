@@ -473,3 +473,30 @@ def claim_digest(fid: int, kind: str, day: date) -> bool:
             INSERT INTO digest_log (family_id, kind, sent_date) VALUES (%s, %s, %s)
             ON CONFLICT DO NOTHING
         """, (fid, kind, day)).rowcount == 1
+
+
+# ------------------------------------------------------------------
+# Память семьи
+# ------------------------------------------------------------------
+
+def notes(fid: int) -> List[Row]:
+    with connect() as c:
+        return c.execute("""
+            SELECT * FROM family_notes WHERE family_id = %s ORDER BY id
+        """, (fid,)).fetchall()
+
+
+def insert_note(fid: int, member_id: Optional[int], text: str,
+                created_by: Optional[int]) -> Row:
+    with connect() as c:
+        return c.execute("""
+            INSERT INTO family_notes (family_id, member_id, text, created_by)
+            VALUES (%s, %s, %s, %s) RETURNING *
+        """, (fid, member_id, text, created_by)).fetchone()
+
+
+def delete_note(fid: int, note_id: int) -> Optional[Row]:
+    with connect() as c:
+        return c.execute("""
+            DELETE FROM family_notes WHERE id = %s AND family_id = %s RETURNING *
+        """, (note_id, fid)).fetchone()

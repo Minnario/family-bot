@@ -204,6 +204,7 @@ def get_family(ctx: Ctx) -> Dict[str, Any]:
     fam = store.family(ctx.family_id)
     rules = store.rules(ctx.family_id)
     goals = store.goals(ctx.family_id)
+    notes = store.notes(ctx.family_id)
     names = {m["id"]: m["name"] for m in ctx.members}
     return {
         "ok": True,
@@ -223,6 +224,8 @@ def get_family(ctx: Ctx) -> Dict[str, Any]:
                    "with": names.get(g["member_id"]), "lead": names.get(g["lead_member_id"]),
                    "per_week": g["per_week"], "minutes": g["duration_min"],
                    "flexible": g["flexible"]} for g in goals],
+        "remembered": [{"id": n["id"], "about": names.get(n["member_id"], "Family"),
+                        "fact": n["text"]} for n in notes],
         "summaries": {"morning": fam["morning_digest"].strftime("%H:%M") if fam["morning_digest"] else None,
                       "evening": fam["evening_digest"].strftime("%H:%M") if fam["evening_digest"] else None},
     }
@@ -686,6 +689,34 @@ def update_member(ctx: Ctx, member: str, age: Optional[int] = None,
     return {"ok": True, "member": row["name"], "age": row["age"], "aliases": row["aliases"]}
 
 
+# Сколько фактов семья может хранить. Все уходят модели в каждом
+# сообщении: сотня коротких — около 3 тыс. токенов, дальше дорого.
+MAX_NOTES = 100
+
+
+def remember(ctx: Ctx, fact: str, member: Optional[str] = None) -> Dict[str, Any]:
+    """Запомнить факт о семье или человеке. Агент видит его всегда."""
+    _need_edit(ctx)
+    fact = (fact or "").strip()
+    if not fact:
+        raise ToolError("fact is empty")
+    if len(fact) > 500:
+        raise ToolError("keep it under 500 characters: one short fact")
+    if len(store.notes(ctx.family_id)) >= MAX_NOTES:
+        raise ToolError(f"memory is full ({MAX_NOTES} facts): ask what to forget first")
+    m = _member(ctx, member)
+    n = store.insert_note(ctx.family_id, m["id"] if m else None, fact, ctx.author["id"])
+    return {"ok": True, "id": n["id"], "about": m["name"] if m else "Family", "fact": fact}
+
+
+def forget(ctx: Ctx, fact_id: int) -> Dict[str, Any]:
+    _need_edit(ctx)
+    n = store.delete_note(ctx.family_id, int(fact_id))
+    if n is None:
+        raise ToolError(f"no remembered fact {fact_id}")
+    return {"ok": True, "forgot": n["text"]}
+
+
 def stop_goal(ctx: Ctx, goal_id: int) -> Dict[str, Any]:
     """Цель больше не нужна. Уже поставленные занятия остаются."""
     _need_edit(ctx)
@@ -938,6 +969,13 @@ SPECS: List[Dict[str, Any]] = [
     {"name": "plan_week", "description": "Propose times for the weekly goals (only free time of the child and a parent). Shows a plan with a confirmation button; nothing is added before 'Yes'.",
      "input_schema": {"type": "object", "properties": {
          "week_of": {"type": "string", "description": "Any date of the week to plan, YYYY-MM-DD; omit for this week"}}}},
+    {"name": "remember", "description": "Save a lasting fact about the family or a person that no other tool stores: work week Fri–Thu, preferences, habits, standing arrangements. Remembered facts are shown to you with every message.",
+     "input_schema": {"type": "object", "properties": {
+         "fact": {"type": "string", "description": "One short fact in the person's own language"},
+         "member": {"type": "string", "description": "Who it is about; omit for the whole family"}},
+         "required": ["fact"]}},
+    {"name": "forget", "description": "Delete a remembered fact by its id (see 'remembered').",
+     "input_schema": {"type": "object", "properties": {"fact_id": {"type": "integer"}}, "required": ["fact_id"]}},
     {"name": "stop_goal", "description": "Stop a weekly goal. Already scheduled sessions stay.",
      "input_schema": {"type": "object", "properties": {"goal_id": {"type": "integer"}}, "required": ["goal_id"]}},
     {"name": "set_summary_time", "description": "Change the time of the morning or evening summary; omit time to turn it off.",
@@ -957,6 +995,7 @@ FUNCS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "set_block": set_block, "delete_block": delete_block, "set_rule": set_rule,
     "set_goal": set_goal, "find_free_slots": find_free_slots, "free_time": free_time,
     "update_member": update_member, "plan_week": plan_week, "stop_goal": stop_goal,
+    "remember": remember, "forget": forget,
     "set_summary_time": set_summary_time,
 }
 

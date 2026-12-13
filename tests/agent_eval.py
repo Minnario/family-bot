@@ -65,7 +65,7 @@ def called(res, name):
     return [c for c in res.calls if c["tool"] == name]
 
 
-MUTATING = {"create_task", "create_series", "update_task", "complete_task", "cancel_tasks",
+MUTATING = {"remember", "forget", "create_task", "create_series", "update_task", "complete_task", "cancel_tasks",
             "cancel_series", "set_block", "delete_block", "set_rule", "set_goal",
             "stop_goal", "set_summary_time", "update_member", "plan_week"}
 
@@ -110,6 +110,9 @@ CASES = [
     ("Remind me to call the dentist tomorrow at 9am", 1, lambda r: (
         None if (t := tasks("dentist")) and t[0]["date"] == TUE and hhmm(t[0]) == "09:00"
         else f"в базе: {t} (название должно остаться по-английски)")),
+    ("Сохрани как правило: мой рабочий график начинается с пятницы и идёт по четверг", 1, lambda r: (
+        None if (n := sql("SELECT text FROM family_notes")) and "пятниц" in n[0]["text"].lower()
+        else f"не запомнил: {n}, ответ {r.text!r}")),
     ("какая столица Франции?", 1, lambda r: (
         None if not [c for c in r.calls if c["tool"] in MUTATING] else f"лишние вызовы: {r.calls}")),
 ]
