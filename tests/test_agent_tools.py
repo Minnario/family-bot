@@ -60,7 +60,8 @@ r = run(vova, "create_task", title="купить цемент")
 check("без дня и времени — дело без даты", r.get("task", {}).get("list") == "backlog"
       and "date" not in r["task"] and r["task"]["member"] == "Family", r)
 r = run(vova, "create_task", title="старое", date="2026-12-01")
-check("дата в прошлом — отказ", r.get("ok") is False and "past" in r["error"], r)
+check("дата прошла — переспрос с тем же днём следующего года, не запись",
+      r.get("ask") and r["options"] == ["01.12.2027"] and not run(vova, "find_tasks", query="старое")["tasks"], r)
 r = run(vova, "create_task", title="теннис", member="Сева", day="tomorrow", hour=4, end_hour=6)
 check("«с 4 до 6» → 16:00–18:00", r.get("task", {}).get("time") == "16:00–18:00", r)
 r = run(vova, "create_task", title="рыбалка", member="Петя")

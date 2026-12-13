@@ -102,6 +102,14 @@ CASES = [
     ("утреннюю сводку присылай в 7:30", 2, lambda r: (
         None if sql("SELECT morning_digest FROM families WHERE id=1")[0]["morning_digest"]
         .strftime("%H:%M") == "07:30" else "время не поменялось")),
+    ("Nct 10.12 в 11", 1, lambda r: (
+        None if not tasks("nct") and "2027" in r.text else f"записал или не переспросил: {r.text!r}")),
+    ("Nct 18.12 в 11", 1, lambda r: (
+        None if (t := tasks("nct")) and t[0]["title"].upper().startswith("NCT")
+        and t[0]["date"] == date(2026, 12, 18) and hhmm(t[0]) == "11:00" else f"в базе: {t}")),
+    ("Remind me to call the dentist tomorrow at 9am", 1, lambda r: (
+        None if (t := tasks("dentist")) and t[0]["date"] == TUE and hhmm(t[0]) == "09:00"
+        else f"в базе: {t} (название должно остаться по-английски)")),
     ("какая столица Франции?", 1, lambda r: (
         None if not [c for c in r.calls if c["tool"] in MUTATING] else f"лишние вызовы: {r.calls}")),
 ]

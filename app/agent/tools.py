@@ -380,6 +380,23 @@ def _time_fields(ctx: Ctx, a: Dict[str, Any], day: Optional[date],
     return fields, None, day
 
 
+def _past_day(day: date) -> Dict[str, Any]:
+    """
+    Названная дата уже прошла — переспрос, а не отказ.
+
+    Боевой случай 13.12: «Nct 10.12 в 11». Скорее всего, человек имел
+    в виду 10.12 следующего года или ошибся числом. Записать в прошлое
+    нельзя (дело без напоминаний), молча сдвинуть на год — догадка.
+    """
+    try:
+        nxt = day.replace(year=day.year + 1)
+    except ValueError:                       # 29 февраля
+        nxt = day.replace(year=day.year + 1, day=28)
+    return {"ok": False, "ask": f"{day.strftime('%d.%m.%Y')} has already passed. "
+            f"Did you mean {nxt.strftime('%d.%m.%Y')} or another date?",
+            "options": [nxt.strftime("%d.%m.%Y")]}
+
+
 def create_task(ctx: Ctx, title: str, member: Optional[str] = None,
                 with_member: Optional[str] = None, **a: Any) -> Dict[str, Any]:
     _need_edit(ctx)
@@ -393,7 +410,7 @@ def create_task(ctx: Ctx, title: str, member: Optional[str] = None,
     daily = bool(a.get("daily"))
     day = None if daily else _day(ctx, a)
     if day is not None and day < ctx.today:
-        raise ToolError(f"{day.isoformat()} is in the past")
+        return _past_day(day)
     fields, ask, day = _time_fields(ctx, a, day, day is not None)
     if ask:
         return ask
@@ -468,7 +485,7 @@ def update_task(ctx: Ctx, task_id: int, title: Optional[str] = None,
                       time_start=None, time_end=None, daypart=None)
     elif new_day is not None or a.get("hour") is not None:
         if new_day is not None and new_day < ctx.today:
-            raise ToolError(f"{new_day.isoformat()} is in the past")
+            return _past_day(new_day)
         day = new_day or t["date"]
         if a.get("hour") is not None:
             tf, ask, day = _time_fields(ctx, a, day, day is not None)
