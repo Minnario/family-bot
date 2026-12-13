@@ -292,6 +292,12 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
     messages = list(history or []) + [{"role": "user", "content": user_text}]
     res = AgentResult(text="")
     system = _system(ctx)
+    # Текст из всех шагов, не только из последнего. Боевой случай 13.12
+    # (agent_eval №16–17): модель писала список смен с фото и тут же
+    # вызывала remember, а после вызова — только «Запомнил. Добавить?».
+    # Список терялся и из ответа, и из истории, и на «да» агенту было
+    # нечего добавлять.
+    said: List[str] = []
 
     for _ in range(MAX_TOOL_ROUNDS + 1):
         _mark_last(messages)
@@ -309,8 +315,10 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
         text = "\n".join(b.text for b in resp.content if b.type == "text").strip()
         uses = [b for b in resp.content if b.type == "tool_use"]
 
+        if text and text not in said:
+            said.append(text)
         if resp.stop_reason != "tool_use" or not uses:
-            res.text = text
+            res.text = "\n\n".join(said)
             break
         if res.rounds > MAX_TOOL_ROUNDS:
             break

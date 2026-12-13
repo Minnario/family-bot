@@ -179,6 +179,24 @@ check("второе нажатие ничего не делает", not ok and n
 hist = sql("SELECT content FROM agent_messages ORDER BY id DESC LIMIT 2")
 check("нажатие попало в историю агента", "pressed Yes" in hist[1]["content"], hist)
 
+print("\nТекст до вызова инструмента")
+
+
+def say_and_call(text, name, **args):
+    return NS(content=[NS(type="text", text=text),
+                       NS(type="tool_use", id=f"tu_{name}", name=name, input=args)],
+              stop_reason="tool_use", usage=usage())
+
+
+m = FakeModel(say_and_call("Нашёл смены: Пт 18.12 12:00–20:00, Вт 22.12 16:00–23:00.",
+                           "remember", fact="В графике Вова — Volodymyr S.", member="Вова"),
+              say("Запомнил, что ты Volodymyr S. Добавить эти смены?"))
+r = L.handle_agent_message("мой график, я Volodymyr S.", CHAT, user_id=VOVA_TG, client=m)
+check("список смен (текст до вызова) не потерян", "Пт 18.12 12:00–20:00" in r.text
+      and "Добавить эти смены?" in r.text, r.text)
+hist = sql("SELECT content FROM agent_messages WHERE role = 'assistant' ORDER BY id DESC LIMIT 1")[0]["content"]
+check("и в истории — тоже, чтобы «да» знало, что добавлять", "22.12 16:00–23:00" in hist, hist)
+
 print("\nФото и PDF")
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 100
 m = FakeModel(say("Нашёл смены: Пт 18.12 12:00–20:00. Добавить?"))
