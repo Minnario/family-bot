@@ -101,6 +101,15 @@ marks = sum("cache_control" in b for m in second["messages"] if isinstance(m["co
 check("меток кеша в переписке ровно одна", marks == 1, marks)
 check("кешированные токены посчитаны", res.usage["cache_read"] == 6, res.usage)
 
+print("\nКартинка через SDK")
+c, sent = client_with(message([{"type": "text", "text": "Вижу график."}], "end_turn"))
+blocks = L.attachment_blocks([("image/jpeg", b"\xff\xd8\xff" + b"0" * 50)])
+res = L.run_agent(ctx, blocks + [{"type": "text", "text": "[Вова] график"}], client=c)
+img = sent[0]["messages"][-1]["content"][0]
+check("image base64 дошёл до API как есть",
+      img["type"] == "image" and img["source"]["type"] == "base64"
+      and img["source"]["media_type"] == "image/jpeg" and res.text == "Вижу график.", img.get("source", {}).get("type"))
+
 print("\nОшибка API")
 c = anthropic.Anthropic(api_key="test", max_retries=0, http_client=httpx.Client(
     transport=httpx.MockTransport(lambda r: httpx.Response(

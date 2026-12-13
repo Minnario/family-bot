@@ -179,6 +179,28 @@ check("второе нажатие ничего не делает", not ok and n
 hist = sql("SELECT content FROM agent_messages ORDER BY id DESC LIMIT 2")
 check("нажатие попало в историю агента", "pressed Yes" in hist[1]["content"], hist)
 
+print("\nФото и PDF")
+PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 100
+m = FakeModel(say("Нашёл смены: Пт 18.12 12:00–20:00. Добавить?"))
+r = L.handle_agent_message("мой график", CHAT, user_id=VOVA_TG, client=m,
+                           attachments=[("image/png", PNG)])
+last = m.requests[0]["messages"][-1]["content"]
+check("картинка ушла модели перед текстом",
+      last[0]["type"] == "image" and last[0]["source"]["media_type"] == "image/png"
+      and last[1]["type"] == "text" and "мой график" in last[1]["text"], [b["type"] for b in last])
+saved = sql("SELECT content FROM agent_messages WHERE role = 'user' ORDER BY id DESC LIMIT 1")[0]["content"]
+check("в историю — пометка, а не сама картинка", "[attached: 1 file(s)]" in saved and "PNG" not in saved, saved)
+m = FakeModel(say("ok"))
+L.handle_agent_message("", CHAT, user_id=VOVA_TG, client=m, attachments=[("application/pdf", b"%PDF-1.4")])
+blk = m.requests[0]["messages"][-1]["content"][0]
+check("PDF — блоком document", blk["type"] == "document", blk["type"])
+r = L.handle_agent_message("", CHAT, user_id=VOVA_TG, client=FakeModel(),
+                           attachments=[("image/png", b"0" * (L.MAX_ATTACHMENT_BYTES + 1))])
+check("слишком большой файл — отказ без модели, по-русски", r.text == L.t("too_big", True), r.text)
+r = L.handle_agent_message("", CHAT, user_id=VOVA_TG, client=FakeModel(),
+                           attachments=[("application/zip", b"PK")])
+check("непонятный тип — отказ", r.text == L.t("bad_type", True), r.text)
+
 print("\nСбои")
 err = anthropic.APIConnectionError(request=httpx.Request("POST", "https://api.anthropic.com"))
 r = L.handle_agent_message("Глебу футбол", CHAT, user_id=VOVA_TG, client=FakeModel(err))

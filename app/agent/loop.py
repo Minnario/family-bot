@@ -16,6 +16,7 @@
     python3 app/agent/loop.py "Севе теннис в четверг в 4"
 """
 
+import base64
 import json
 import logging
 import os
@@ -106,6 +107,47 @@ def t(key: str, ru: bool) -> str:
 
 
 OPTION_RU = {"today": "сегодня", "tomorrow": "завтра"}
+
+# Вложения, которые понимает модель: фото и скриншоты графика, PDF.
+IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+PDF_TYPE = "application/pdf"
+
+# Предел API для картинки — 5 МБ. Фото из Telegram (сжатые) всегда
+# меньше; больше бывает только файл-оригинал или большой PDF.
+MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
+
+TEXTS.update({
+    "too_big": ("Файл слишком большой. Пришли его как обычное фото (не файлом) или скриншот.",
+                "The file is too big. Send it as a regular photo (not as a file) or a screenshot."),
+    "bad_type": ("Этот файл не прочитаю: понимаю фото, скриншоты и PDF.",
+                 "I can't read this file: I understand photos, screenshots and PDFs."),
+})
+
+
+def attachment_blocks(attachments: List[Tuple[str, bytes]]) -> List[Dict[str, Any]]:
+    """
+    Вложения → блоки для модели. Картинка — image, PDF — document.
+
+    Боевой случай 13.12: «фото или файл мне, скорее всего, не прочитать,
+    так что лучше текстом» — график смен у Вовы приходит картинкой.
+    """
+    blocks = []
+    for media_type, data in attachments:
+        src = {"type": "base64", "media_type": media_type,
+               "data": base64.standard_b64encode(data).decode("ascii")}
+        kind = "document" if media_type == PDF_TYPE else "image"
+        blocks.append({"type": kind, "source": src})
+    return blocks
+
+
+def check_attachments(attachments: List[Tuple[str, bytes]]) -> Optional[str]:
+    """Ключ текста отказа или None, если всё можно отправить модели."""
+    for media_type, data in attachments:
+        if media_type not in IMAGE_TYPES and media_type != PDF_TYPE:
+            return "bad_type"
+        if len(data) > MAX_ATTACHMENT_BYTES:
+            return "too_big"
+    return None
 
 
 # ------------------------------------------------------------------
@@ -235,11 +277,13 @@ class AgentResult:
     stop: str = ""
 
 
-def run_agent(ctx: tools.Ctx, user_text: str,
+def run_agent(ctx: tools.Ctx, user_text: Any,
               history: Optional[List[Dict[str, Any]]] = None,
               client: Optional[Any] = None, model: str = MODEL) -> AgentResult:
     """
     Один проход: сообщение → вызовы инструментов → ответ.
+
+    user_text — строка или список блоков (картинка/PDF + текст).
 
     client — подменяется в тестах поддельной моделью. Ошибки API
     (нет сети, кончился баланс) не ловятся здесь: решает вызывающий.
@@ -324,24 +368,56 @@ def _identify(chat_id: int, user_id: Optional[int], ru: bool
     return (owner, None) if owner else (None, Reply(t("no_family", ru)))
 
 
+def _lang_ru(text: str, chat_id: int) -> bool:
+    """
+    Язык фраз, которые пишет код. Фото без подписи языка не имеет —
+    тогда по последней реплике человека в этом чате.
+    """
+    if text.strip():
+        return is_ru(text)
+    for row in reversed(store.history(chat_id, HISTORY_MESSAGES)):
+        said = row["content"].split("] ", 1)[-1]
+        if row["role"] == "user" and not said.startswith("(no text)") \
+                and not said.startswith("(pressed"):
+            return is_ru(said)
+    return True
+
+
 def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = None,
                          user_id: Optional[int] = None,
-                         client: Optional[Any] = None) -> Reply:
-    """Ответ агента на сообщение. Возвращает тот же Reply, что и старый разбор."""
-    ru = is_ru(text)
+                         client: Optional[Any] = None,
+                         attachments: Optional[List[Tuple[str, bytes]]] = None) -> Reply:
+    """
+    Ответ агента на сообщение. Возвращает тот же Reply, что и старый разбор.
+
+    attachments — [(тип, байты)]: фото, скриншоты, PDF из Telegram.
+    """
+    attachments = attachments or []
+    ru = _lang_ru(text, chat_id)
     member, early = _identify(chat_id, user_id, ru)
     if early:
         return early
     if not member["can_message_agent"]:
         return Reply(t("not_allowed", ru))
 
+    if attachments and (bad := check_attachments(attachments)):
+        return Reply(t(bad, ru))
+
     ctx = tools.Ctx.build(member["family_id"], member["id"])
     tz = ZoneInfo(store.family(ctx.family_id)["timezone"])
     now = datetime.now(tz)
-    user_text = stamp(member["name"], now, text)
+    said = text.strip() or "(no text)"
+    user_text = stamp(member["name"], now, said)
+    # Картинка — до текста: так модель лучше понимает, о чём подпись.
+    content: Any = (attachment_blocks(attachments) + [{"type": "text", "text": user_text}]
+                    if attachments else user_text)
+    # В историю — только пометка: картинка в каждом следующем запросе
+    # стоила бы ~1,5 тыс. токенов, а что на ней — уже в ответе агента.
+    saved_text = (f"{user_text} [attached: {len(attachments)} file(s)]"
+                  if attachments else user_text)
 
     try:
-        res = run_agent(ctx, user_text, _history(chat_id), client=client)
+        res = run_agent(ctx, content, _history(chat_id), client=client)
     except anthropic.APIError as exc:
         # Нет сети, кончился баланс, перегрузка — человеку коротко,
         # в лог подробно. Кнопки и сводки работают без модели.
@@ -358,10 +434,11 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
         log.warning("пустой ответ модели: stop=%s rounds=%s", res.stop, res.rounds)
 
     options = [OPTION_RU.get(o, o) if ru else o for o in res.options]
-    store.save_turn(ctx.family_id, chat_id, member["id"], user_text, reply)
+    store.save_turn(ctx.family_id, chat_id, member["id"], saved_text, reply)
     db.log_message(
         chat_id, text,
         {"agent": True, "member": member["name"], "calls": res.calls,
+         "attachments": [m for m, _ in attachments],
          "rounds": res.rounds, "stop": res.stop,
          "cache_read": res.usage["cache_read"], "cache_write": res.usage["cache_write"]},
         parse_ok=not any(c["error"] for c in res.calls),

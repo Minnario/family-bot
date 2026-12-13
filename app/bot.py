@@ -35,7 +35,7 @@ from db import (cancel_task, complete_task, delete_template,
                 resume_template, toggle_habit_mark)
 from agent.config import AGENT, current_mode
 from handle import try_command
-from router import route_message
+from router import route_media, route_message
 from parser import TZ
 from scheduler import register_jobs
 from ui import (build_all, build_backlog, build_daily, build_evening,
@@ -150,6 +150,57 @@ async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             "original": text,
             "options": reply.options,
         }
+
+
+async def on_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Фото, скриншот или PDF — только в режиме агента.
+
+    Боевой случай 13.12: график смен приходит картинкой, а агент
+    отвечал «фото мне не прочитать». Старый разбор вложения не понимает —
+    в старом режиме они, как и раньше, молча пропускаются.
+    """
+    msg = update.message
+    if not msg or current_mode() != AGENT:
+        return
+    from agent.loop import MAX_ATTACHMENT_BYTES, is_ru, t
+
+    if msg.photo:
+        item, media_type = msg.photo[-1], "image/jpeg"     # последнее — самое крупное
+    elif msg.document:
+        item, media_type = msg.document, (msg.document.mime_type or "")
+    else:
+        return
+    caption = (msg.caption or "").strip()
+    log.info("вход: chat=%s вложение %s %s байт, подпись %r",
+             msg.chat_id, media_type, item.file_size, caption)
+
+    # Большой файл не скачиваем: модель его всё равно не примет.
+    if item.file_size and item.file_size > MAX_ATTACHMENT_BYTES:
+        await msg.reply_text(t("too_big", is_ru(caption) if caption else True))
+        return
+
+    await ctx.bot.send_chat_action(msg.chat_id, ChatAction.TYPING)
+    try:
+        tg_file = await item.get_file()
+        data = bytes(await tg_file.download_as_bytearray())
+        reply = await asyncio.to_thread(
+            route_media, caption, msg.chat_id, msg.message_id,
+            msg.from_user.id if msg.from_user else None, [(media_type, data)])
+    except Exception:
+        log.exception("сбой обработки вложения")
+        await msg.reply_text("Что-то сломалось. Попробуй ещё раз.")
+        return
+    if reply is None:
+        return
+
+    log.info("ответ: %r", reply.text.replace("\n", " | "))
+    kb = reply.markup or (clarify_buttons(reply.options) if reply.options else None)
+    sent = await msg.reply_text(reply.text, reply_markup=kb,
+                                parse_mode="HTML" if reply.html else None)
+    if reply.options:
+        ctx.bot_data.setdefault("clarify", {})[sent.message_id] = {
+            "original": caption, "options": reply.options}
 
 
 async def on_edited(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -510,6 +561,11 @@ def main() -> None:
     app.add_handler(MessageHandler(
         filters.UpdateType.EDITED_MESSAGE & filters.TEXT & ~filters.COMMAND,
         on_edited))
+    # Фото и файлы (график смен картинкой или PDF) — агенту.
+    app.add_handler(MessageHandler(
+        filters.UpdateType.MESSAGE & (filters.PHOTO | filters.Document.IMAGE
+                                      | filters.Document.PDF),
+        on_media))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_error_handler(on_error)
 

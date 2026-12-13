@@ -185,6 +185,46 @@ async def main():
     check("команды чтения в режиме агента работают без модели",
           replies[0].text.startswith("☀") and len(Script.queue) == 1, replies)
 
+    print("\nФото в Telegram")
+
+    class TgFile:
+        async def download_as_bytearray(self):
+            return bytearray(b"\xff\xd8\xff" + b"0" * 20)
+
+    def photo_msg(caption, replies, size=1000):
+        m = FakeMessage(None, 555, replies)
+        m.caption = caption
+        m.document = None
+
+        async def get_file():
+            return TgFile()
+        m.photo = [NS(file_size=10, get_file=get_file), NS(file_size=size, get_file=get_file)]
+        return m
+
+    seen = {}
+
+    class Spy(Script):
+        def create(self, **kw):
+            seen["content"] = kw["messages"][-1]["content"]
+            return say("Вижу смены: Пт 18.12 12–20. Добавить?")
+
+    L.anthropic.Anthropic = Spy
+    replies = []
+    await bot.on_media(NS(message=photo_msg("график на неделю", replies)), ctx_obj(b))
+    check("фото скачано, ушло агенту картинкой, ответ пришёл",
+          seen.get("content", [{}])[0].get("type") == "image" and replies
+          and replies[0].text.startswith("Вижу смены"), (replies, seen))
+    replies = []
+    await bot.on_media(NS(message=photo_msg("", replies, size=6 * 1024 * 1024)), ctx_obj(b))
+    check("огромный файл — не скачиваем, просим фото", replies
+          and replies[0].text == L.t("too_big", True), replies)
+    os.environ["MODE"] = "legacy"
+    replies = []
+    await bot.on_media(NS(message=photo_msg("график", replies)), ctx_obj(b))
+    check("в старом режиме фото молча пропускается, как раньше", replies == [], replies)
+    os.environ["MODE"] = "agent"
+    L.anthropic.Anthropic = Script
+
 
 asyncio.run(main())
 

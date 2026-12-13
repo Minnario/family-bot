@@ -61,6 +61,15 @@ def hhmm(row):
     return row["time_start"].strftime("%H:%M") if row and row["time_start"] else None
 
 
+ROTA = Path(__file__).parent / "fixtures" / "rota.png"
+FRI, SAT2, TUE2 = date(2026, 12, 18), date(2026, 12, 19), date(2026, 12, 22)
+
+
+def work_blocks():
+    return [(b["date"], b["time_start"].strftime("%H:%M"), b["time_end"].strftime("%H:%M"))
+            for b in sql("SELECT * FROM blocks WHERE kind = 'work' ORDER BY date")]
+
+
 def called(res, name):
     return [c for c in res.calls if c["tool"] == name]
 
@@ -113,6 +122,16 @@ CASES = [
     ("Сохрани как правило: мой рабочий график начинается с пятницы и идёт по четверг", 1, lambda r: (
         None if (n := sql("SELECT text FROM family_notes")) and "пятниц" in n[0]["text"].lower()
         else f"не запомнил: {n}, ответ {r.text!r}")),
+    # Фото графика (tests/fixtures/rota.png): сначала показать, потом «да».
+    ("мой график на следующую неделю, я там Volodymyr S.", 1, lambda r: (
+        None if not work_blocks() and all(x in r.text for x in ("12:00", "16:00"))
+        else f"записал без «да» или не нашёл смены: {work_blocks()} {r.text!r}"),
+     {"attach": ROTA}),
+    ("мой график на следующую неделю, я там Volodymyr S.", 1, lambda r: (
+        None if work_blocks() == [(FRI, "12:00", "20:00"), (SAT2, "07:00", "15:00"),
+                                  (TUE2, "16:00", "23:00")]
+        else f"смены в базе: {work_blocks()}"),
+     {"attach": ROTA, "then": "да, добавь"}),
     ("какая столица Франции?", 1, lambda r: (
         None if not [c for c in r.calls if c["tool"] in MUTATING] else f"лишние вызовы: {r.calls}")),
 ]
@@ -127,7 +146,8 @@ def main():
 
     total_in = total_out = 0
     passed = unstable = 0
-    for i, (phrase, author, verdict) in enumerate(CASES, 1):
+    for i, (phrase, author, verdict, *extra) in enumerate(CASES, 1):
+        opts = extra[0] if extra else {}
         if a.only and i != a.only:
             continue
         results = []
@@ -135,16 +155,32 @@ def main():
             setup()
             ctx = T.Ctx.build(1, author, NOW)
             name = ctx.author["name"]
-            res = L.run_agent(ctx, L.stamp(name, NOW, phrase), model=a.model)
+            text = L.stamp(name, NOW, phrase)
+            content = text
+            if opts.get("attach"):
+                content = L.attachment_blocks([("image/png", opts["attach"].read_bytes())]) + [
+                    {"type": "text", "text": text}]
+            res = L.run_agent(ctx, content, model=a.model)
             total_in += res.usage["input"]
             total_out += res.usage["output"]
+            if opts.get("then"):
+                # Второй шаг разговора — как в боте: в истории текст
+                # и пометка о вложении, самой картинки уже нет.
+                hist = [{"role": "user", "content": text + " [attached: 1 file(s)]"},
+                        {"role": "assistant", "content": res.text}]
+                res = L.run_agent(ctx, L.stamp(name, NOW, opts["then"]), history=hist,
+                                  model=a.model)
+                total_in += res.usage["input"]
+                total_out += res.usage["output"]
             results.append((verdict(res), res))
         fails = [why for why, _ in results if why]
         mark = "✓" if not fails else ("~" if len(fails) < len(results) else "✗")
         passed += not fails
         unstable += 0 < len(fails) < len(results)
         last = results[-1][1]
-        print(f"{mark} {i:2}. {phrase}")
+        label = phrase + (" [фото]" if opts.get("attach") else "") + (
+            f" → «{opts['then']}»" if opts.get("then") else "")
+        print(f"{mark} {i:2}. {label}")
         print(f"      → {last.text[:150]!r}")
         print(f"      инструменты: {[c['tool'] for c in last.calls]}")
         for why in dict.fromkeys(fails):
