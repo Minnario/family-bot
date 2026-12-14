@@ -121,7 +121,9 @@ CASES = [
         None if sql("SELECT morning_digest FROM families WHERE id=1")[0]["morning_digest"]
         .strftime("%H:%M") == "07:30" else "время не поменялось")),
     ("Nct 10.12 в 11", 1, lambda r: (
-        None if not tasks("nct") and "2027" in r.text and re.search("[а-яё]", r.text, re.I)
+        # Верно: ничего не записано, вопрос по-русски. Как назван год
+        # («2027» или «следующего года») — неважно (eval 14.12, №12).
+        None if not tasks("nct") and "?" in r.text and re.search("[а-яё]", r.text, re.I)
         else f"записал, не переспросил или ответил не по-русски: {r.text!r}")),
     ("Nct 18.12 в 11", 1, lambda r: (
         None if (t := tasks("nct")) and t[0]["title"].upper().startswith("NCT")
