@@ -268,6 +268,31 @@ r = L.handle_agent_message("нет", CHAT, user_id=VOVA_TG, client=NoModel())
 check("«нет» сразу после вопроса — отказ кодом, смен нет", r.text.startswith("✖")
       and not sql("SELECT 1 FROM blocks WHERE date >= '2027-02-01'"), r.text)
 
+print("\nДвойной вызов и язык ответа")
+twice = NS(content=[NS(type="tool_use", id="a1", name="propose_shifts",
+                       input={"member": "Вова", "shifts": [{"date": "2027-03-01", "start": "08:00", "end": "16:00"},
+                                                          {"date": "2027-03-02", "start": "08:00", "end": "16:00"}]}),
+                    NS(type="tool_use", id="a2", name="propose_shifts",
+                       input={"member": "Вова", "shifts": [{"date": "2027-03-01", "start": "08:00", "end": "16:00"},
+                                                          {"date": "2027-03-02", "start": "08:00", "end": "16:00"}]})],
+           stop_reason="tool_use", usage=usage())
+m = FakeModel(twice, say("2 смены. Добавить?"))
+r = L.handle_agent_message("график март", CHAT, user_id=VOVA_TG, client=m, attachments=[("image/png", PNG)])
+check("одинаковый вызов дважды — один список и одна пара кнопок",
+      r.text.count("Пн 01.03") == 1 and len(r.markup.inline_keyboard) == 1, r.text)
+check("модель получила результат на оба вызова", len(m.requests[1]["messages"][-1]["content"]) == 2)
+L.handle_agent_message("нет", CHAT, user_id=VOVA_TG, client=NoModel())
+for phrase, lang in (("Nct 10.12 в 11", "Russian or Ukrainian"), ("Запиши стоматолог, мы придём в пятницу", "Russian"),
+                     ("Додай басейн у суботу і неділю", "Ukrainian"),
+                     ("Додай басейн у суботу", "Russian or Ukrainian"),
+                     ("Add swimming on Saturday", None)):
+    m = FakeModel(say("ok"))
+    L.handle_agent_message(phrase, CHAT, user_id=VOVA_TG, client=m)
+    brief = m.requests[0]["system"][1]["text"]
+    line = brief.split("Reply language: ")[-1] if "Reply language: " in brief else ""
+    ok = (line.startswith(lang) or (lang in line and "Russian or Ukrainian" in lang)) if lang else not line
+    check(f"язык ответа для «{phrase}»: {lang or 'как у человека'}", ok, brief[-160:])
+
 print("\nСбои")
 err = anthropic.APIConnectionError(request=httpx.Request("POST", "https://api.anthropic.com"))
 r = L.handle_agent_message("Глебу футбол", CHAT, user_id=VOVA_TG, client=FakeModel(err))

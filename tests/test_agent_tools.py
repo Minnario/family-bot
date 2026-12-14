@@ -200,6 +200,9 @@ fam = run(vova, "get_family")
 check("агент видит его в сведениях о семье",
       any("пятницы по четверг" in n["fact"] for n in fam["remembered"]), fam.get("remembered"))
 check("чужая семья его не видит", run(anna, "get_family")["remembered"] == [])
+r2 = run(vova, "remember", fact="рабочая неделя Вовы — с пятницы по четверг", member="Вова")
+check("тот же факт второй раз не дублируется", r2.get("note") == "already remembered"
+      and len(run(vova, "get_family")["remembered"]) == 1, r2)
 r = run(seva, "remember", fact="можно не делать уроки")
 check("без права менять дела — не запомнит", r.get("ok") is False, r)
 r = run(anna, "forget", fact_id=fam["remembered"][0]["id"])

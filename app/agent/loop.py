@@ -264,12 +264,41 @@ def _family_brief(ctx: tools.Ctx) -> str:
         info, ensure_ascii=False, default=str)
 
 
-def _system(ctx: tools.Ctx) -> List[Dict[str, Any]]:
+def reply_language(user_content: Any) -> Optional[str]:
+    """
+    Язык ответа — определяет код. Боевой случай 14.12 (agent_eval №12):
+    на «Nct 10.12 в 11» модель повторила по-английски вопрос инструмента
+    («10.12 has already passed»). Явная строка в system это исправляет.
+    """
+    if isinstance(user_content, list):
+        texts = [b.get("text", "") for b in user_content
+                 if isinstance(b, dict) and b.get("type") == "text"]
+        user_content = texts[-1] if texts else ""
+    said = str(user_content).split("] ", 1)[-1]
+    said = said.split(" [", 1)[0] if said.startswith("(no text)") else said
+    if said.startswith("(no text)") or not re.search(r"[^\W\d_]", said):
+        return None
+    if re.search(r"[іїєґ]", said, re.IGNORECASE):
+        return "Ukrainian"
+    if re.search(r"[ыэъё]", said, re.IGNORECASE):
+        return "Russian"
+    if is_ru(said):
+        # Ни одной буквы, которая есть только в одном из языков
+        # («Додай басейн у суботу»): не угадываем.
+        return "the same Cyrillic language as the person (Russian or Ukrainian)"
+    return None
+
+
+def _system(ctx: tools.Ctx, lang: Optional[str] = None) -> List[Dict[str, Any]]:
     # Неизменная часть помечена для кеша: правила и инструменты (~3 тыс.
-    # токенов) читаются из кеша в 10 раз дешевле. Семья и дата меняются,
-    # поэтому идут после метки.
+    # токенов) читаются из кеша в 10 раз дешевле. Семья, дата и язык
+    # меняются, поэтому идут после метки.
+    brief = _family_brief(ctx)
+    if lang:
+        brief += (f"\n\nReply language: {lang}. Write your whole reply in it, "
+                  "including anything a tool said in English.")
     return [{"type": "text", "text": PROMPT, "cache_control": {"type": "ephemeral"}},
-            {"type": "text", "text": _family_brief(ctx)}]
+            {"type": "text", "text": brief}]
 
 
 def _mark_last(messages: List[Dict[str, Any]]) -> None:
@@ -342,7 +371,11 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
     client = client or anthropic.Anthropic()
     messages = list(history or []) + [{"role": "user", "content": user_text}]
     res = AgentResult(text="")
-    system = _system(ctx)
+    system = _system(ctx, reply_language(user_text))
+    # Один и тот же вызов дважды за ответ (модель иногда так делает,
+    # agent_eval 14.12: два одинаковых списка смен с кнопками) не
+    # выполняется второй раз — модель получает прежний результат.
+    done_calls: Dict[str, Dict[str, Any]] = {}
     # Человеку — только финальный текст. Текст рядом с вызовом
     # инструмента — заметки модели для себя («I'll create it with
     # weekday=3…»); показывать их семье нельзя (agent_eval 13.12).
@@ -380,7 +413,15 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
         messages.append({"role": "assistant", "content": resp.content})
         results = []
         for b in uses:
+            key = b.name + json.dumps(b.input or {}, sort_keys=True, ensure_ascii=False)
+            if key in done_calls:
+                out = {**done_calls[key], "repeated": "same call already done in this reply"}
+                results.append({"type": "tool_result", "tool_use_id": b.id,
+                                "content": json.dumps(out, ensure_ascii=False, default=str),
+                                "is_error": "error" in out})
+                continue
             out = tools.run_tool(ctx, b.name, dict(b.input or {}))
+            done_calls[key] = out
             res.calls.append({"tool": b.name, "input": b.input, "ok": bool(out.get("ok")),
                               "error": out.get("error")})
             if out.get("needs_confirmation"):

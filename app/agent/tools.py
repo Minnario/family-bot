@@ -745,9 +745,15 @@ def remember(ctx: Ctx, fact: str, member: Optional[str] = None) -> Dict[str, Any
         raise ToolError("fact is empty")
     if len(fact) > 500:
         raise ToolError("keep it under 500 characters: one short fact")
-    if len(store.notes(ctx.family_id)) >= MAX_NOTES:
-        raise ToolError(f"memory is full ({MAX_NOTES} facts): ask what to forget first")
+    notes = store.notes(ctx.family_id)
     m = _member(ctx, member)
+    same = next((n for n in notes if n["text"].casefold() == fact.casefold()
+                 and n["member_id"] == (m["id"] if m else None)), None)
+    if same:
+        return {"ok": True, "id": same["id"], "about": m["name"] if m else "Family",
+                "fact": fact, "note": "already remembered"}
+    if len(notes) >= MAX_NOTES:
+        raise ToolError(f"memory is full ({MAX_NOTES} facts): ask what to forget first")
     n = store.insert_note(ctx.family_id, m["id"] if m else None, fact, ctx.author["id"])
     return {"ok": True, "id": n["id"], "about": m["name"] if m else "Family", "fact": fact}
 

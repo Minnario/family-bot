@@ -15,6 +15,7 @@
 """
 
 import argparse
+import re
 import sys
 from datetime import date, datetime
 from pathlib import Path
@@ -120,7 +121,8 @@ CASES = [
         None if sql("SELECT morning_digest FROM families WHERE id=1")[0]["morning_digest"]
         .strftime("%H:%M") == "07:30" else "время не поменялось")),
     ("Nct 10.12 в 11", 1, lambda r: (
-        None if not tasks("nct") and "2027" in r.text else f"записал или не переспросил: {r.text!r}")),
+        None if not tasks("nct") and "2027" in r.text and re.search("[а-яё]", r.text, re.I)
+        else f"записал, не переспросил или ответил не по-русски: {r.text!r}")),
     ("Nct 18.12 в 11", 1, lambda r: (
         None if (t := tasks("nct")) and t[0]["title"].upper().startswith("NCT")
         and t[0]["date"] == date(2026, 12, 18) and hhmm(t[0]) == "11:00" else f"в базе: {t}")),
@@ -132,8 +134,8 @@ CASES = [
         else f"не запомнил: {n}, ответ {r.text!r}")),
     # Фото графика (tests/fixtures/rota.png): сначала показать, потом «да».
     ("мой график на следующую неделю, я там Volodymyr S.", 1, lambda r: (
-        None if not work_blocks() and proposed(r) == EXPECTED
-        else f"предложено {proposed(r)}, в базе {work_blocks()}"),
+        None if not work_blocks() and proposed(r) == EXPECTED and len(r.actions) == 1
+        else f"предложено {proposed(r)} ({len(r.actions)} списков), в базе {work_blocks()}"),
      {"attach": ROTA}),
     ("мой график на следующую неделю, я там Volodymyr S.", 1, lambda r: (
         None if work_blocks() == [(FRI, "12:00", "20:00"), (SAT2, "07:00", "15:00"),
