@@ -116,6 +116,44 @@ PDF_TYPE = "application/pdf"
 # меньше; больше бывает только файл-оригинал или большой PDF.
 MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
 
+WEEKDAYS_RU = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+WEEKDAYS_EN = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+
+def shifts_text(proposals: List[Dict[str, Any]], ru: bool) -> str:
+    """
+    Список предложенных смен — его пишет код (agent_eval 13.12: модель
+    то писала часы, то нет). Под ним кнопки ✅/✖.
+    """
+    days = WEEKDAYS_RU if ru else WEEKDAYS_EN
+    out = []
+    for p in proposals:
+        out.append(f"<b>{escape(p['member'])}</b>:")
+        for x in p["shifts"]:
+            d = datetime.strptime(x["date"], "%Y-%m-%d")
+            out.append(f"• {days[d.weekday()]} {d.strftime('%d.%m')}  {x['start']}–{x['end']}")
+    return "\n".join(out)
+
+
+# Короткий ответ на вопрос с кнопками. Только целиком: «да, но в субботу
+# с 8» — уже не «да», это уходит модели.
+YES_WORDS = {"да", "ага", "ок", "окей", "ok", "okay", "yes", "yep", "yeah", "sure", "давай",
+             "добавь", "добавляй", "подтверждаю", "верно", "да добавь", "да давай",
+             "да подтверждаю", "да добавляй", "да верно", "yes please", "go ahead", "add them",
+             "добре", "так", "звісно", "так додай"}
+NO_WORDS = {"нет", "не надо", "не", "отмена", "отмени", "no", "nope", "cancel", "ні", "не треба"}
+
+
+def typed_answer(text: str) -> Optional[bool]:
+    """«да» → True, «нет» → False, всё остальное → None."""
+    norm = " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())
+    if norm in YES_WORDS:
+        return True
+    if norm in NO_WORDS:
+        return False
+    return None
+
+
 TEXTS.update({
     "too_big": ("Файл слишком большой. Пришли его как обычное фото (не файлом) или скриншот.",
                 "The file is too big. Send it as a regular photo (not as a file) or a screenshot."),
@@ -285,6 +323,9 @@ class AgentResult:
         "input": 0, "output": 0, "cache_read": 0, "cache_write": 0})
     rounds: int = 0
     stop: str = ""
+    # Предложенные смены: [{"member": имя, "shifts": [...]}] — их список
+    # под ответом выводит код, а не модель.
+    proposals: List[Dict[str, Any]] = field(default_factory=list)
 
 
 def run_agent(ctx: tools.Ctx, user_text: Any,
@@ -344,6 +385,8 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
                               "error": out.get("error")})
             if out.get("needs_confirmation"):
                 res.actions.append((out["action_id"], out["summary"]))
+                if out.get("shifts"):
+                    res.proposals.append({"member": out["member"], "shifts": out["shifts"]})
             if out.get("ask") and out.get("options"):
                 res.options = list(out["options"])
             results.append({"type": "tool_result", "tool_use_id": b.id,
@@ -423,6 +466,16 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
         return Reply(t(bad, ru))
 
     ctx = tools.Ctx.build(member["family_id"], member["id"])
+
+    # «да» / «нет» текстом сразу после вопроса с кнопками — то же, что
+    # нажать ✅ / ✖. Решает код, модель не зовём: ей нечего додумывать,
+    # и подтверждение не зависит от того, что она помнит.
+    answer = typed_answer(text) if not attachments else None
+    if answer is not None:
+        pending = store.last_turn_actions(ctx.family_id, chat_id)
+        if pending:
+            return _resolve_typed(ctx, chat_id, member, pending, answer, ru, text)
+
     tz = ZoneInfo(store.family(ctx.family_id)["timezone"])
     now = datetime.now(tz)
     said = text.strip() or "(no text)"
@@ -452,7 +505,12 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
         log.warning("пустой ответ модели: stop=%s rounds=%s", res.stop, res.rounds)
 
     options = [OPTION_RU.get(o, o) if ru else o for o in res.options]
-    store.save_turn(ctx.family_id, chat_id, member["id"], saved_text, reply)
+    # Список смен — и в историю: на «а поменяй субботу на 8–16» агент
+    # должен знать, что предлагал.
+    saved_reply = reply
+    if res.proposals:
+        saved_reply += "\n\n" + re.sub(r"<[^>]+>", "", shifts_text(res.proposals, ru))
+    store.save_turn(ctx.family_id, chat_id, member["id"], saved_text, saved_reply)
     db.log_message(
         chat_id, text,
         {"agent": True, "member": member["name"], "calls": res.calls,
@@ -466,7 +524,10 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
              res.rounds, [c["tool"] for c in res.calls], res.usage)
 
     markup = confirm_markup(res.actions, ru)
-    return Reply(to_html(reply), None if markup else (options or None), markup, True)
+    html = to_html(reply)
+    if res.proposals:
+        html = f"{html}\n\n{shifts_text(res.proposals, ru)}"
+    return Reply(html, None if markup else (options or None), markup, True)
 
 
 # ------------------------------------------------------------------
@@ -479,7 +540,7 @@ TEXTS.update({
     "expired": ("⌛ Подтверждение устарело — попроси ещё раз", "⌛ This has expired — please ask again"),
     "gone": ("Уже отвечено", "Already answered"),
     "pick_first": ("Сначала напиши что-нибудь боту и выбери себя", "Message the bot first and pick yourself"),
-    "added": ("добавлено занятий: {n}", "sessions added: {n}"),
+    "added": ("добавлено: {n}", "added: {n}"),
     "skipped": ("заняты, пропущены: {x}", "busy, skipped: {x}"),
     "hello": ("Привет, {name}! Теперь я знаю, кто пишет.", "Hi {name}! Now I know who is writing."),
     "taken": ("Это имя уже занято или ты уже выбран", "This name is taken, or you have already picked yourself"),
@@ -526,6 +587,29 @@ def on_confirm(chat_id: int, user_id: int, action_id: int, yes: bool,
                           f"(pressed {'Yes' if yes else 'No'} on the confirmation)"),
                     note)
     return note, bool(out.get("ok"))
+
+
+def _resolve_typed(ctx: tools.Ctx, chat_id: int, member: Dict[str, Any],
+                   pending: List[Dict[str, Any]], yes: bool, ru: bool, text: str) -> Reply:
+    notes = []
+    for act in pending:
+        out = (tools.confirm_action(ctx, act["id"]) if yes
+               else tools.decline_action(ctx, act["id"]))
+        if not yes:
+            notes.append(t("declined", ru))
+        elif out.get("ok"):
+            note = t("done", ru)
+            if "added" in out:
+                note += "; " + t("added", ru).format(n=out["added"])
+            notes.append(note)
+        else:
+            notes.append(t("expired", ru) if "expired" in (out.get("error") or "")
+                         else t("gone", ru))
+    reply = "\n".join(dict.fromkeys(notes))
+    tz = ZoneInfo(store.family(ctx.family_id)["timezone"])
+    store.save_turn(ctx.family_id, chat_id, member["id"],
+                    stamp(member["name"], datetime.now(tz), text), reply)
+    return Reply(escape(reply), None, None, True)
 
 
 def on_pick_member(chat_id: int, user_id: int, member_id: int, ru: bool) -> str:

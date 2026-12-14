@@ -209,6 +209,35 @@ check("«забудь» — удалено", r.get("ok") and run(vova, "get_fami
 r = run(vova, "remember", fact="x" * 501)
 check("слишком длинный факт — отказ", r.get("ok") is False, r)
 
+print("\nСмены с фото (propose_shifts)")
+week = [{"date": "2026-12-18", "start": "12:00", "end": "20:00"},
+        {"date": "2026-12-19", "start": "7:00", "end": "15:00"},
+        {"date": "2026-12-22", "start": "16:00", "end": "23:00"}]
+
+
+def work():
+    return [(b["date"].isoformat(), b["time_start"].strftime("%H:%M"))
+            for b in T.store.blocks(1, [1]) if b["kind"] == "work" and b["date"]
+            and b["date"] >= date(2026, 12, 18)]
+
+
+r = run(vova, "propose_shifts", member="Вова", shifts=week)
+check("3 смены — предложение с кнопкой, список в порядке дат",
+      r.get("needs_confirmation") and [x["start"] for x in r["shifts"]] == ["12:00", "07:00", "16:00"], r)
+check("до подтверждения смен нет", work() == [], work())
+c = T.confirm_action(vova, r["action_id"])
+check("подтверждение — ровно 3 смены", c.get("added") == 3 and work() == [
+    ("2026-12-18", "12:00"), ("2026-12-19", "07:00"), ("2026-12-22", "16:00")], (c, work()))
+r = run(vova, "propose_shifts", member="Вова", shifts=week)
+c = T.confirm_action(vova, r["action_id"])
+check("то же ещё раз — не задваивает", c.get("added") == 0 and len(work()) == 3, c)
+r = run(vova, "propose_shifts", member="Вова", shifts=[{"date": "2026-12-01", "start": "8:00", "end": "9:00"}])
+check("прошедшая дата — отказ", r.get("ok") is False, r)
+r = run(vova, "propose_shifts", member="Вова", shifts=[{"date": "18.12", "start": "8", "end": "9"}])
+check("кривой формат — понятная ошибка", r.get("ok") is False and "YYYY-MM-DD" in r["error"], r)
+r = run(seva, "propose_shifts", member="Сева", shifts=week)
+check("без права менять дела — отказ", r.get("ok") is False, r)
+
 print()
 if failures:
     print(f"ПРОВАЛЕНО: {len(failures)}")

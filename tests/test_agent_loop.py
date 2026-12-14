@@ -222,6 +222,52 @@ r = L.handle_agent_message("", CHAT, user_id=VOVA_TG, client=FakeModel(),
                            attachments=[("application/zip", b"PK")])
 check("непонятный тип — отказ", r.text == L.t("bad_type", True), r.text)
 
+print("\nСмены с фото → «да» текстом")
+
+
+class NoModel(FakeModel):
+    def create(self, **kw):
+        raise AssertionError("модель не должна вызываться")
+
+
+SH = [{"date": "2027-01-15", "start": "12:00", "end": "20:00"},
+      {"date": "2027-01-16", "start": "07:00", "end": "15:00"}]
+m = FakeModel(call("propose_shifts", member="Вова", shifts=SH),
+              say("Нашёл 2 смены на следующей неделе. Добавить?"))
+r = L.handle_agent_message("мой график", CHAT, user_id=VOVA_TG, client=m,
+                           attachments=[("image/png", PNG)])
+check("список смен с часами выводит код, под ним ✅/✖",
+      "• Пт 15.01  12:00–20:00" in r.text and "• Сб 16.01  07:00–15:00" in r.text
+      and r.markup and r.markup.inline_keyboard[0][0].callback_data.startswith("act:"), r.text)
+hist = sql("SELECT content FROM agent_messages WHERE role = 'assistant' ORDER BY id DESC LIMIT 1")[0]["content"]
+check("список — и в истории агента", "Пт 15.01  12:00–20:00" in hist, hist)
+r = L.handle_agent_message("да, добавь", CHAT, user_id=VOVA_TG, client=NoModel())
+blocks = sql("SELECT date FROM blocks WHERE kind = 'work' AND date >= '2027-01-01' ORDER BY date")
+check("«да, добавь» текстом — код подтвердил сам, без модели",
+      r.text.startswith("✅") and [str(b["date"]) for b in blocks] == ["2027-01-15", "2027-01-16"],
+      (r.text, blocks))
+m = FakeModel(say("Хорошо."))
+L.handle_agent_message("да", CHAT, user_id=VOVA_TG, client=m)
+check("следующее «да» без вопроса — уходит модели", len(m.requests) == 1)
+m = FakeModel(call("propose_shifts", member="Вова", shifts=[{"date": "2027-01-20", "start": "08:00", "end": "16:00"},
+                                                          {"date": "2027-01-21", "start": "08:00", "end": "16:00"}]),
+              say("2 смены. Добавить?"))
+L.handle_agent_message("ещё график", CHAT, user_id=VOVA_TG, client=m, attachments=[("image/png", PNG)])
+m = FakeModel(say("Понял, поправлю субботу."))
+r = L.handle_agent_message("да, но в субботу с 8", CHAT, user_id=VOVA_TG, client=m)
+check("«да, но…» — не подтверждение, уходит модели", len(m.requests) == 1 and r.text == "Понял, поправлю субботу.")
+m = FakeModel(say("Хорошо, не трогаю."))
+L.handle_agent_message("нет", CHAT, user_id=VOVA_TG, client=m)
+check("«нет» через ход после вопроса — уже не ответ на кнопки, уходит модели",
+      len(m.requests) == 1)
+m = FakeModel(call("propose_shifts", member="Вова", shifts=[{"date": "2027-02-01", "start": "08:00", "end": "16:00"},
+                                                          {"date": "2027-02-02", "start": "08:00", "end": "16:00"}]),
+              say("2 смены. Добавить?"))
+L.handle_agent_message("график февраль", CHAT, user_id=VOVA_TG, client=m, attachments=[("image/png", PNG)])
+r = L.handle_agent_message("нет", CHAT, user_id=VOVA_TG, client=NoModel())
+check("«нет» сразу после вопроса — отказ кодом, смен нет", r.text.startswith("✖")
+      and not sql("SELECT 1 FROM blocks WHERE date >= '2027-02-01'"), r.text)
+
 print("\nСбои")
 err = anthropic.APIConnectionError(request=httpx.Request("POST", "https://api.anthropic.com"))
 r = L.handle_agent_message("Глебу футбол", CHAT, user_id=VOVA_TG, client=FakeModel(err))

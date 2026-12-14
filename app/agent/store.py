@@ -500,3 +500,38 @@ def delete_note(fid: int, note_id: int) -> Optional[Row]:
         return c.execute("""
             DELETE FROM family_notes WHERE id = %s AND family_id = %s RETURNING *
         """, (note_id, fid)).fetchone()
+
+
+def block_exists(fid: int, mid: int, kind: str, day: Any, start: Any, end: Any) -> bool:
+    """Такая же смена уже есть — чтобы повторное подтверждение не задвоило."""
+    with connect() as c:
+        return c.execute("""
+            SELECT 1 FROM blocks
+             WHERE family_id = %s AND member_id = %s AND kind = %s AND date = %s
+               AND time_start = %s AND time_end = %s
+        """, (fid, mid, kind, day, start, end)).fetchone() is not None
+
+
+def last_turn_actions(fid: int, chat_id: int) -> List[Row]:
+    """
+    Неотвеченные подтверждения из последнего ответа агента в этом чате.
+
+    «да» текстом относится только к ним. Реплики пишутся в историю после
+    работы модели, поэтому подтверждения последнего ответа созданы
+    между предпоследним и последним ответами агента.
+    """
+    with connect() as c:
+        rows = c.execute("""
+            SELECT role, created_at FROM agent_messages
+             WHERE chat_id = %s ORDER BY id DESC LIMIT 3
+        """, (chat_id,)).fetchall()
+        if not rows or rows[0]["role"] != "assistant":
+            return []
+        answered = rows[0]["created_at"]
+        before = rows[2]["created_at"] if len(rows) == 3 else None
+        return c.execute("""
+            SELECT * FROM pending_actions
+             WHERE family_id = %s AND resolved_at IS NULL AND expires_at > NOW()
+               AND created_at <= %s AND (%s::timestamptz IS NULL OR created_at > %s)
+             ORDER BY id
+        """, (fid, answered, before, before)).fetchall()

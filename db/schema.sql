@@ -607,7 +607,7 @@ CREATE TABLE pending_actions (
     resolution   TEXT,
 
     CONSTRAINT action_kind_known CHECK (
-        kind IN ('cancel_series', 'cancel_tasks', 'set_rule', 'apply_plan')
+        kind IN ('cancel_series', 'cancel_tasks', 'set_rule', 'apply_plan', 'add_blocks')
     ),
     CONSTRAINT action_resolution_known CHECK (
         resolution IS NULL OR resolution IN ('confirmed', 'declined', 'expired')

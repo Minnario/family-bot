@@ -596,6 +596,49 @@ def set_block(ctx: Ctx, member: str, kind: str, start: str, end: str,
     return out
 
 
+def propose_shifts(ctx: Ctx, member: str, shifts: List[Dict[str, str]],
+                   kind: str = "work") -> Dict[str, Any]:
+    """
+    Несколько смен сразу — например, прочитанных с фото графика.
+
+    Ничего не записывает: код сам покажет список с кнопками ✅/✖, а
+    запишет после подтверждения. Список смен держит код, а не текст
+    модели: с ним «да» через минуту всегда знает, что добавлять.
+    """
+    _need_edit(ctx)
+    m = _member(ctx, member)
+    if m is None:
+        raise ToolError("shifts need a member")
+    if kind not in ("work", "school", "other"):
+        raise ToolError("kind: work, school or other")
+    if not shifts:
+        raise ToolError("no shifts")
+    if len(shifts) > 31:
+        raise ToolError("at most 31 shifts at once")
+    clean, lines = [], []
+    for x in shifts:
+        try:
+            d = date.fromisoformat(str(x["date"]))
+            s, e = parse_hhmm(str(x["start"])), parse_hhmm(str(x["end"]))
+        except (KeyError, ValueError) as err:
+            raise ToolError(f"bad shift {x}: need date YYYY-MM-DD, start and end HH:MM") from err
+        if d < ctx.today:
+            raise ToolError(f"{d.isoformat()} is in the past")
+        if s == e:
+            raise ToolError(f"shift on {d.isoformat()}: start equals end")
+        clean.append({"date": d.isoformat(), "start": fmt(s), "end": fmt(e % DAY)})
+    clean.sort(key=lambda x: (x["date"], x["start"]))
+    for x in clean:
+        d = date.fromisoformat(x["date"])
+        lines.append(f"{WEEKDAYS_EN[d.weekday()]} {d.strftime('%d.%m')} {x['start']}–{x['end']}")
+    summary = f"Add {kind} for {m['name']}: " + "; ".join(lines)
+    aid = store.insert_pending(ctx.family_id, ctx.author["id"], "add_blocks",
+                               {"member_id": m["id"], "kind": kind, "shifts": clean}, summary)
+    return {"ok": True, "needs_confirmation": True, "action_id": aid, "summary": summary,
+            "member": m["name"], "shifts": clean,
+            "note": "The list with buttons is shown to the person automatically; do not repeat it."}
+
+
 def _overlap(t: Dict, s: int, e: int) -> bool:
     ts = to_min(t["time_start"])
     te = to_min(t["time_end"]) if t["time_end"] else ts + DEFAULT_TASK_MIN
@@ -867,6 +910,17 @@ def confirm_action(ctx: Ctx, action_id: int) -> Dict[str, Any]:
     if act["kind"] == "set_rule":
         store.insert_rule(ctx.family_id, p)
         return {"ok": True, "done": act["summary"]}
+    if act["kind"] == "add_blocks":
+        added = 0
+        for x in p["shifts"]:
+            d, s, e = (date.fromisoformat(x["date"]), to_time(parse_hhmm(x["start"])),
+                       to_time(parse_hhmm(x["end"])))
+            if not store.block_exists(ctx.family_id, p["member_id"], p["kind"], d, s, e):
+                store.insert_block(ctx.family_id, {
+                    "member_id": p["member_id"], "kind": p["kind"], "title": None,
+                    "weekdays": None, "date": d, "time_start": s, "time_end": e})
+                added += 1
+        return {"ok": True, "done": act["summary"], "added": added}
     if act["kind"] == "apply_plan":
         return {**_apply_plan(ctx, p["sessions"]), "done": "weekly plan"}
     return {"ok": False, "error": f"unknown action {act['kind']}"}
@@ -940,6 +994,16 @@ SPECS: List[Dict[str, Any]] = [
          "start": {"type": "string"}, "end": {"type": "string"},
          "weekdays": {"type": "array", "items": {"type": "integer"}}, **_DAY_PROPS,
          "title": {"type": "string"}}, "required": ["member", "kind", "start", "end"]}},
+    {"name": "propose_shifts", "description": "Several shifts at once, e.g. read from a photo of a work rota. Shows the person the list with Yes/No buttons; nothing is added before Yes. Use for 2+ shifts; set_block for a single one.",
+     "input_schema": {"type": "object", "properties": {
+         "member": {"type": "string"},
+         "shifts": {"type": "array", "items": {"type": "object", "properties": {
+             "date": {"type": "string", "description": "YYYY-MM-DD"},
+             "start": {"type": "string", "description": "HH:MM, 24h"},
+             "end": {"type": "string", "description": "HH:MM, 24h"}},
+             "required": ["date", "start", "end"], "additionalProperties": False}},
+         "kind": {"type": "string", "enum": ["work", "school", "other"]}},
+         "required": ["member", "shifts"]}},
     {"name": "delete_block", "description": "Delete a busy block by id.",
      "input_schema": {"type": "object", "properties": {"block_id": {"type": "integer"}}, "required": ["block_id"]}},
     {"name": "set_rule", "description": "Family rule: quiet_hours (when the family sleeps), activity_window (when to do activities with kids), no_day. Needs confirmation.",
@@ -995,7 +1059,7 @@ FUNCS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "set_block": set_block, "delete_block": delete_block, "set_rule": set_rule,
     "set_goal": set_goal, "find_free_slots": find_free_slots, "free_time": free_time,
     "update_member": update_member, "plan_week": plan_week, "stop_goal": stop_goal,
-    "remember": remember, "forget": forget,
+    "remember": remember, "forget": forget, "propose_shifts": propose_shifts,
     "set_summary_time": set_summary_time,
 }
 

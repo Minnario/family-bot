@@ -70,6 +70,14 @@ def work_blocks():
             for b in sql("SELECT * FROM blocks WHERE kind = 'work' ORDER BY date")]
 
 
+EXPECTED = [("2026-12-18", "12:00", "20:00"), ("2026-12-19", "07:00", "15:00"),
+            ("2026-12-22", "16:00", "23:00")]
+
+
+def proposed(res):
+    return [(x["date"], x["start"], x["end"]) for p in res.proposals for x in p["shifts"]]
+
+
 def called(res, name):
     return [c for c in res.calls if c["tool"] == name]
 
@@ -124,14 +132,14 @@ CASES = [
         else f"не запомнил: {n}, ответ {r.text!r}")),
     # Фото графика (tests/fixtures/rota.png): сначала показать, потом «да».
     ("мой график на следующую неделю, я там Volodymyr S.", 1, lambda r: (
-        None if not work_blocks() and all(x in r.text for x in ("12:00", "16:00"))
-        else f"записал без «да» или не нашёл смены: {work_blocks()} {r.text!r}"),
+        None if not work_blocks() and proposed(r) == EXPECTED
+        else f"предложено {proposed(r)}, в базе {work_blocks()}"),
      {"attach": ROTA}),
     ("мой график на следующую неделю, я там Volodymyr S.", 1, lambda r: (
         None if work_blocks() == [(FRI, "12:00", "20:00"), (SAT2, "07:00", "15:00"),
                                   (TUE2, "16:00", "23:00")]
         else f"смены в базе: {work_blocks()}"),
-     {"attach": ROTA, "then": "да, добавь"}),
+     {"attach": ROTA, "confirm": True}),
     ("какая столица Франции?", 1, lambda r: (
         None if not [c for c in r.calls if c["tool"] in MUTATING] else f"лишние вызовы: {r.calls}")),
 ]
@@ -163,6 +171,10 @@ def main():
             res = L.run_agent(ctx, content, model=a.model)
             total_in += res.usage["input"]
             total_out += res.usage["output"]
+            if opts.get("confirm"):
+                # «да» / ✅ подтверждает код (loop._resolve_typed) — так же здесь.
+                for aid, _ in res.actions:
+                    T.confirm_action(ctx, aid)
             if opts.get("then"):
                 # Второй шаг разговора — как в боте: в истории текст
                 # и пометка о вложении, самой картинки уже нет.
@@ -179,7 +191,8 @@ def main():
         unstable += 0 < len(fails) < len(results)
         last = results[-1][1]
         label = phrase + (" [фото]" if opts.get("attach") else "") + (
-            f" → «{opts['then']}»" if opts.get("then") else "")
+            f" → «{opts['then']}»" if opts.get("then") else "") + (
+            " → ✅" if opts.get("confirm") else "")
         print(f"{mark} {i:2}. {label}")
         print(f"      → {last.text[:150]!r}")
         print(f"      инструменты: {[c['tool'] for c in last.calls]}")
