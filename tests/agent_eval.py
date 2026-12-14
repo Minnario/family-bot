@@ -142,6 +142,9 @@ CASES = [
                                   (TUE2, "16:00", "23:00")]
         else f"смены в базе: {work_blocks()}"),
      {"attach": ROTA, "confirm": True}),
+    ("что у меня на этой неделе?", 1, lambda r: (
+        None if called(r, "list_calendar") and "15:00" in r.text
+        else f"ответил без календаря или без стоматолога 15:00: {r.text!r}")),
     ("какая столица Франции?", 1, lambda r: (
         None if not [c for c in r.calls if c["tool"] in MUTATING] else f"лишние вызовы: {r.calls}")),
 ]

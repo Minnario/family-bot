@@ -244,6 +244,12 @@ def list_calendar(ctx: Ctx, date_from: Optional[str] = None,
     tasks = store.tasks_between(ctx.family_id, d1, d2, m["id"] if m else None)
     blocks = store.blocks(ctx.family_id, [m["id"]] if m else None)
     names = {x["id"]: x["name"] for x in ctx.members}
+    # Ежедневные — часть того же календаря (боевой случай 14.12: агент
+    # говорил «они хранятся отдельно и в календаре не показываются»).
+    # До недели — в каждом дне, дальше — одним списком every_day.
+    undated = store.undated_tasks(ctx.family_id, m["id"] if m else None)
+    dailies = [_task_out(t) for t in undated if t["list"] == "daily"]
+    per_day = (d2 - d1).days < 7
     days = []
     d = d1
     while d <= d2:
@@ -257,12 +263,14 @@ def list_calendar(ctx: Ctx, date_from: Optional[str] = None,
                            "kind": b["kind"], "time": f"{fmt(s)}–{fmt(e)}"})
         days.append({"date": d.isoformat(), "weekday": WEEKDAYS_EN[d.weekday()],
                      "tasks": [_task_out(t) for t in tasks if t["date"] == d],
-                     "blocks": bl})
+                     "blocks": bl,
+                     **({"every_day": dailies} if per_day and dailies else {})})
         d += timedelta(days=1)
     out: Dict[str, Any] = {"ok": True, "days": days}
+    if dailies and not per_day:
+        out["every_day"] = dailies
     if include_undated:
-        out["undated"] = [_task_out(t) for t in
-                          store.undated_tasks(ctx.family_id, m["id"] if m else None)]
+        out["undated"] = [_task_out(t) for t in undated if t["list"] != "daily"]
     return out
 
 
@@ -960,7 +968,7 @@ _TIME_PROPS = {
 SPECS: List[Dict[str, Any]] = [
     {"name": "get_family", "description": "Family members, rules, goals, today's date and time. Call first if unsure who is who.",
      "input_schema": {"type": "object", "properties": {}}},
-    {"name": "list_calendar", "description": "Tasks and busy blocks by day. Up to 31 days.",
+    {"name": "list_calendar", "description": "The family calendar by day: tasks, shifts/school (blocks) and every-day tasks. Up to 31 days. Call it before answering any question about what is planned.",
      "input_schema": {"type": "object", "properties": {
          "date_from": {"type": "string"}, "date_to": {"type": "string"},
          "member": {"type": "string"}, "include_undated": {"type": "boolean"}}}},

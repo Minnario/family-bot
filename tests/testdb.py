@@ -24,6 +24,11 @@ SEED = """
            (1, 'Сева', '{Seva}', 'son', 3, FALSE, FALSE, FALSE, TRUE, FALSE),
            (1, 'Глеб', '{Gleb}', 'son', 4, FALSE, FALSE, FALSE, FALSE, FALSE),
            (2, 'Anna', '{}', 'mother', 1, TRUE, TRUE, TRUE, TRUE, TRUE);
+    -- Связь со старыми именами — как у настоящей семьи (миграция 004):
+    -- по ней старые сводки подписывают, чьё дело.
+    UPDATE members SET legacy_key = CASE name WHEN 'Вова' THEN 'vova' WHEN 'Саша' THEN 'sasha'
+        WHEN 'Сева' THEN 'seva' WHEN 'Глеб' THEN 'gleb' END::assignee
+     WHERE family_id = 1;
 """
 
 

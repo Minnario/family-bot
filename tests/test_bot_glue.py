@@ -225,6 +225,28 @@ async def main():
     os.environ["MODE"] = "agent"
     L.anthropic.Anthropic = Script
 
+    print("\nПравка сообщения")
+    got = {}
+
+    class EditSpy(Script):
+        def create(self, **kw):
+            got["text"] = kw["messages"][-1]["content"][-1]["text"]
+            return say("Исправил: теннис в 17:00.")
+
+    L.anthropic.Anthropic = EditSpy
+    replies = []
+    m = FakeMessage("Севе теннис завтра в 5", 555, replies)
+    await bot.on_edited(NS(edited_message=m), ctx_obj(b))
+    check("в режиме агента правка уходит агенту с пометкой (edited)",
+          "(edited) Севе теннис завтра в 5" in got.get("text", "")
+          and replies and replies[0].text == "Исправил: теннис в 17:00.", (got, replies))
+    os.environ["MODE"] = "legacy"
+    replies = []
+    await bot.on_edited(NS(edited_message=FakeMessage("x", 555, replies)), ctx_obj(b))
+    check("в старом режиме — прежний ответ", replies and "Правку я не вижу" in replies[0].text)
+    os.environ["MODE"] = "agent"
+    L.anthropic.Anthropic = Script
+
 
 asyncio.run(main())
 

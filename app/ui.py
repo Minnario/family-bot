@@ -26,6 +26,8 @@ from db import (list_templates, tasks_backlog, tasks_beyond, tasks_daily,
                 tasks_for_date, tasks_for_range, tasks_overdue,
                 deadlines_soon)
 
+import calendar_view as cal
+
 ASSIGNEE_RU = {
     "seva": "Сева", "gleb": "Глеб", "kamilla": "Камилла",
     "vova": "Вова", "sasha": "Саша",
@@ -325,7 +327,12 @@ def build_morning(today: date, family_id: Optional[int] = None
     lines = [f"☀️ <b>{WEEKDAYS_SHORT[today.weekday()]}, "
              f"{today.day} {MONTHS_RU[today.month - 1]}</b>", ""]
 
-    if today_tasks:
+    if cal.unified():
+        # Один календарь: смены, дела и ежедневные по времени (cal).
+        day = cal.day_lines(today, today_tasks, daily,
+                            cal.blocks_for_range(today, today, family_id), task_line)
+        lines += day or ["На сегодня ничего не запланировано."]
+    elif today_tasks:
         lines += [f"  {task_line(t)}" for t in today_tasks]
     else:
         lines.append("На сегодня ничего не запланировано.")
@@ -343,7 +350,7 @@ def build_morning(today: date, family_id: Optional[int] = None
             lines.append(f"  {name_prefix(t)}{escape(t['title'])} "
                          f"({day_label(t['date'], today)})")
 
-    if daily:
+    if daily and not cal.unified():
         lines += ["", "☑️ <b>Ежедневно:</b>"]
         lines += [daily_line(t) for t in daily]
 
@@ -366,7 +373,7 @@ def build_evening(today: date, family_id: Optional[int] = None
     else:
         lines.append("Всё на сегодня закрыто. ✅")
 
-    if daily:
+    if daily and not cal.unified():
         lines += ["", "<b>Ежедневные:</b>"]
         lines += [daily_line(t) for t in daily]
 
@@ -407,6 +414,16 @@ def _build_period(today: date, days: int, icon: str, heading: str
     head = (f"{icon} <b>{heading}: {today.day} {MONTHS_RU[today.month - 1]} — "
             f"{last.day} {MONTHS_RU[last.month - 1]}</b>")
 
+    if cal.unified():
+        lines = [head] + _unified_days(today, last, tasks)
+        if len(lines) == 1:
+            return f"{head}\n\nНичего не запланировано.", None
+        beyond = len(tasks_beyond(last))
+        if beyond:
+            lines += ["", f"<i>После {last.day} {MONTHS_RU[last.month - 1]} "
+                          f"ещё {beyond} {plural_tasks(beyond)} — смотри «сводка вся».</i>"]
+        return "\n".join(lines), period_buttons(tasks, today)
+
     if not tasks:
         return f"{head}\n\nНичего не запланировано.", None
 
@@ -444,6 +461,36 @@ def _build_period(today: date, days: int, icon: str, heading: str
                      f"смотри «сводка вся».</i>")
 
     return "\n".join(lines), period_buttons(tasks, today)
+
+
+def _period_label(d: date, today: date) -> str:
+    delta = (d - today).days
+    dm = d.strftime("%d.%m")
+    if delta == 0:
+        return f"сегодня {dm}"
+    if delta == 1:
+        return f"завтра {dm}"
+    return f"{WEEKDAYS_SHORT[d.weekday()]} {dm}"
+
+
+def _unified_days(today: date, last: date, tasks: List[Dict[str, Any]]) -> List[str]:
+    """
+    Дни отрезка единым календарём (режим агента): смены, дела и
+    ежедневные по времени. Ежедневные повторяются в каждом дне только
+    на коротких отрезках, на длинных — одной строкой сверху.
+    """
+    blocks = cal.blocks_for_range(today, last)
+    dailies = tasks_daily()
+    per_day = (last - today).days + 1 <= cal.DAILY_PER_DAY_MAX_DAYS
+    lines = [] if per_day else cal.daily_summary(dailies, task_line)
+    d = today
+    while d <= last:
+        day = cal.day_lines(d, [t for t in tasks if t["date"] == d],
+                            dailies if per_day else [], blocks, task_line)
+        if day:
+            lines += ["", f"<b>{_period_label(d, today)}</b>"] + day
+        d += timedelta(days=1)
+    return lines
 
 
 def build_week(today: date) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
@@ -516,7 +563,10 @@ def build_all(today: date) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
         lines += [f"  {day_label(t['date'], today)} {name_prefix(t)}"
                   f"{escape(t['title'])}" for t in overdue]
 
-    if scheduled:
+    if cal.unified():
+        days = _unified_days(today, last, scheduled)
+        lines += days or ["", "На ближайший месяц ничего не запланировано."]
+    elif scheduled:
         current = None
         for t in scheduled:
             if t["date"] != current:
@@ -552,7 +602,7 @@ def build_all(today: date) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
                 row += f"  ⏳ до {day_label(t['deadline'], today)}"
             lines.append(row)
 
-    if daily:
+    if daily and not cal.unified():
         lines += ["", "🔁 <b>Ежедневные:</b>"]
         lines += [daily_line(t) for t in daily]
 

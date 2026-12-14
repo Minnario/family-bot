@@ -220,6 +220,16 @@ async def on_edited(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     log.info("правка: chat=%s %r", msg.chat_id, msg.text)
+    if current_mode() == AGENT:
+        # Агент помнит разговор и сам исправит сделанное по старой
+        # версии (боевой случай 14.12: на правку отвечал старый текст).
+        reply = await asyncio.to_thread(
+            route_message, f"(edited) {msg.text}", msg.chat_id, msg.message_id,
+            msg.from_user.id if msg.from_user else None)
+        await msg.reply_text(reply.text, reply_markup=reply.markup or (
+            clarify_buttons(reply.options) if reply.options else None),
+            parse_mode="HTML" if reply.html else None)
+        return
     await msg.reply_text(
         "Правку я не вижу — Telegram присылает её отдельно от сообщения.\n"
         "Напиши фразу заново, а старую задачу отмени."
