@@ -102,3 +102,101 @@ def daily_summary(dailies: List[Dict[str, Any]], task_line) -> List[str]:
         return []
     parts = [task_line(t).replace("  ", " ") for t in sorted(dailies, key=_minutes)]
     return ["", "🔁 <i>Каждый день: " + " · ".join(parts) + "</i>"]
+
+
+# ------------------------------------------------------------------
+# Календарь по просьбе человека (инструмент агента show_calendar)
+# ------------------------------------------------------------------
+# Боевой случай 14.12: на «Календарь весь» модель сама сверстала ответ —
+# ежедневные списком внизу, пустые дни строками. Как и список смен,
+# календарь теперь рисует код: одинаково каждый раз, в любом языке.
+
+WD = {True: ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"],
+      False: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]}
+PART = {True: {"morning": "утром", "afternoon": "днём", "evening": "вечером"},
+        False: {"morning": "morning", "afternoon": "afternoon", "evening": "evening"}}
+BLOCK = {True: {"work": "работа", "school": "школа", "other": "занят"},
+         False: {"work": "work", "school": "school", "other": "busy"}}
+WORDS = {True: {"today": "сегодня", "tomorrow": "завтра", "undated": "Отдельные дела",
+                "empty": "Ничего не запланировано.", "every": "Каждый день"},
+         False: {"today": "today", "tomorrow": "tomorrow", "undated": "Tasks without a date",
+                 "empty": "Nothing planned.", "every": "Every day"}}
+
+# До двух недель ежедневные стоят в каждом дне. Дальше (до месяца) —
+# одной строкой сверху: 30 дней × 5 привычек — это 150 одинаковых строк.
+AGENT_DAILY_PER_DAY_MAX_DAYS = 14
+
+
+def _row_line(t: Dict[str, Any], ru: bool) -> str:
+    """Строка дела из store (у него есть имя человека, а не старый ключ)."""
+    if t.get("time_start"):
+        tl = t["time_start"].strftime("%H:%M")
+        if t.get("time_end"):
+            tl += "–" + t["time_end"].strftime("%H:%M")
+    else:
+        tl = PART[ru].get(t.get("daypart") or "", "")
+    who = t.get("member") or ""
+    if t.get("partner"):
+        who = f"{who} + {t['partner']}" if who else t["partner"]
+    name = f"{escape(who)} — " if who else ""
+    return f"{tl + '  ' if tl else ''}{name}{escape(t['title'])}"
+
+
+def _block_row(b: Dict[str, Any], ru: bool) -> str:
+    icon = BLOCK_LABEL.get(b["kind"], ("⏳", ""))[0]
+    what = escape(b["title"]) if b.get("title") else BLOCK[ru].get(b["kind"], "")
+    span = f"{b['time_start'].strftime('%H:%M')}–{b['time_end'].strftime('%H:%M')}"
+    return f"{span}  {icon} {escape(b['member'])} — {what}"
+
+
+def render_range(family_id: int, d1: date, d2: date, today: date, ru: bool = True,
+                 member_id: Optional[int] = None, undated: bool = True) -> str:
+    """
+    Календарь семьи за период: дни по порядку, в каждом — смены, дела
+    и ежедневные по времени; внизу — дела без даты. Пустые дни
+    пропускаются. HTML для Telegram (теги только <b> и <i>).
+    """
+    from datetime import timedelta
+    from agent import store
+
+    tasks = store.tasks_between(family_id, d1, d2, member_id)
+    undated_rows = store.undated_tasks(family_id, member_id)
+    dailies = [t for t in undated_rows if t["list"] == "daily"]
+    backlog = [t for t in undated_rows if t["list"] != "daily"]
+    blocks = [b for b in blocks_for_range(d1, d2, family_id)
+              if member_id is None or b["member_id"] == member_id]
+    per_day = (d2 - d1).days < AGENT_DAILY_PER_DAY_MAX_DAYS
+    w = WORDS[ru]
+
+    lines: List[str] = []
+    if dailies and not per_day:
+        parts = [_row_line(t, ru).replace("  ", " ") for t in sorted(dailies, key=_minutes)]
+        lines += [f"🔁 <i>{w['every']}: " + " · ".join(parts) + "</i>"]
+    d = d1
+    while d <= d2:
+        items: List[Tuple[float, int, str]] = []
+        for b in blocks_on(d, blocks):
+            items.append((b["time_start"].hour * 60 + b["time_start"].minute, 0, _block_row(b, ru)))
+        day_tasks = [t for t in tasks if t["date"] == d] + (dailies if per_day else [])
+        for t in day_tasks:
+            items.append((_minutes(t), 1, _row_line(t, ru)))
+        if items:
+            items.sort(key=lambda x: (x[0], x[1]))
+            delta = (d - today).days
+            head = f"{WD[ru][d.weekday()]} {d.strftime('%d.%m')}"
+            if delta == 0:
+                head += f" · {w['today']}"
+            elif delta == 1:
+                head += f" · {w['tomorrow']}"
+            lines += ["", f"<b>{head}</b>"] + [f"  {x[2]}" for x in items]
+        d += timedelta(days=1)
+    if not any(line.startswith("<b>") for line in lines):
+        lines += ["", w["empty"]]
+    if undated and backlog:
+        lines += ["", f"📌 <b>{w['undated']}:</b>"]
+        for t in backlog:
+            row = f"  {_row_line(t, ru)}"
+            if t.get("deadline"):
+                row += f"  ⏳ {t['deadline'].strftime('%d.%m')}"
+            lines.append(row)
+    return "\n".join(lines).strip("\n")

@@ -293,6 +293,17 @@ for phrase, lang in (("Nct 10.12 в 11", "Russian or Ukrainian"), ("Запиши
     ok = (line.startswith(lang) or (lang in line and "Russian or Ukrainian" in lang)) if lang else not line
     check(f"язык ответа для «{phrase}»: {lang or 'как у человека'}", ok, brief[-160:])
 
+print("\nПоказать календарь")
+m = FakeModel(call("show_calendar", date_from="2027-01-15", date_to="2027-01-16"),
+              say("Вот календарь."))
+r = L.handle_agent_message("календарь весь", CHAT, user_id=VOVA_TG, client=m)
+check("календарь нарисован кодом под ответом модели",
+      r.text.startswith("Вот календарь.") and "<b>Пт 15.01</b>" in r.text
+      and "12:00–20:00  💼 Вова — работа" in r.text, r.text[:300])
+hist = sql("SELECT content FROM agent_messages WHERE role = 'assistant' ORDER BY id DESC LIMIT 1")[0]["content"]
+check("в истории — отметка, а не весь календарь", "[calendar 2027-01-15..2027-01-16 shown" in hist
+      and "💼" not in hist, hist)
+
 print("\nСбои")
 err = anthropic.APIConnectionError(request=httpx.Request("POST", "https://api.anthropic.com"))
 r = L.handle_agent_message("Глебу футбол", CHAT, user_id=VOVA_TG, client=FakeModel(err))

@@ -143,8 +143,13 @@ CASES = [
         else f"смены в базе: {work_blocks()}"),
      {"attach": ROTA, "confirm": True}),
     ("что у меня на этой неделе?", 1, lambda r: (
-        None if called(r, "list_calendar") and "15:00" in r.text
-        else f"ответил без календаря или без стоматолога 15:00: {r.text!r}")),
+        None if r.calendars and r.calendars[0]["from"] <= "2026-12-16" <= r.calendars[0]["to"]
+        else f"календарь не показан или не та неделя: {r.calendars} {r.text!r}")),
+    ("календарь весь", 2, lambda r: (
+        None if r.calendars and r.calendars[0]["member_id"] is None
+        and r.calendars[0]["from"] == "2026-12-14" and r.calendars[0]["to"] >= "2026-12-20"
+        and len(r.text) < 400
+        else f"show_calendar: {r.calendars}; текст модели: {r.text!r}")),
     ("какая столица Франции?", 1, lambda r: (
         None if not [c for c in r.calls if c["tool"] in MUTATING] else f"лишние вызовы: {r.calls}")),
 ]

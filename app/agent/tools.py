@@ -274,6 +274,25 @@ def list_calendar(ctx: Ctx, date_from: Optional[str] = None,
     return out
 
 
+def show_calendar(ctx: Ctx, date_from: Optional[str] = None, date_to: Optional[str] = None,
+                  member: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Показать человеку календарь. Рисует код (calendar_view.render_range),
+    модель только выбирает период и человека.
+    """
+    d1 = date.fromisoformat(date_from) if date_from else ctx.today
+    d2 = date.fromisoformat(date_to) if date_to else d1
+    if d2 < d1:
+        raise ToolError("date_to is before date_from")
+    if (d2 - d1).days >= MAX_RANGE_DAYS:
+        raise ToolError(f"at most {MAX_RANGE_DAYS} days per call")
+    m = _member(ctx, member)
+    return {"ok": True, "calendar": {"from": d1.isoformat(), "to": d2.isoformat(),
+                                     "member_id": m["id"] if m else None},
+            "note": "The calendar is shown to the person right under your message. "
+                    "Do not list it yourself; write at most one short line."}
+
+
 def find_tasks(ctx: Ctx, query: str) -> Dict[str, Any]:
     rows = store.find_tasks(ctx.family_id, query.strip(), ctx.today)
     return {"ok": True, "tasks": [_task_out(t) for t in rows]}
@@ -972,6 +991,10 @@ SPECS: List[Dict[str, Any]] = [
      "input_schema": {"type": "object", "properties": {
          "date_from": {"type": "string"}, "date_to": {"type": "string"},
          "member": {"type": "string"}, "include_undated": {"type": "boolean"}}}},
+    {"name": "show_calendar", "description": "Show the person the calendar for a period (shifts, tasks and every-day tasks by day, tasks without a date at the bottom). Use whenever they ask to see the calendar, a day, a week or a summary. Up to 31 days.",
+     "input_schema": {"type": "object", "properties": {
+         "date_from": {"type": "string"}, "date_to": {"type": "string"},
+         "member": {"type": "string", "description": "Only this person; omit for the whole family"}}}},
     {"name": "find_tasks", "description": "Find open tasks by words in the title. Use to get task ids before changing them.",
      "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
     {"name": "create_task", "description": "Create one task. No day and no hour → a task without a date (Tasks tab). Hour without day → today.",
@@ -1068,6 +1091,7 @@ SPECS: List[Dict[str, Any]] = [
 
 FUNCS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "get_family": get_family, "list_calendar": list_calendar, "find_tasks": find_tasks,
+    "show_calendar": show_calendar,
     "create_task": create_task, "create_series": create_series, "update_task": update_task,
     "complete_task": complete_task, "cancel_tasks": cancel_tasks, "cancel_series": cancel_series,
     "set_block": set_block, "delete_block": delete_block, "set_rule": set_rule,

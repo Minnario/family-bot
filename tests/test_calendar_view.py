@@ -107,6 +107,34 @@ check("две недели: ежедневные одним списком, бе
       "every_day" in r and "every_day" not in r["days"][0]
       and [t["title"] for t in r["undated"]] == ["купить цемент"], list(r))
 
+print("\nКалендарь по просьбе (show_calendar → render_range)")
+import calendar_view as cv  # noqa: E402
+
+html = cv.render_range(1, TODAY, TODAY + timedelta(days=13), TODAY, ru=True)
+first_day = html.split("\n\n")[0].split("\n")
+check("день: заголовок «сегодня», смена, ежедневные и дела по времени",
+      first_day[0].endswith("· сегодня</b>") and first_day[1].strip() == "07:00–13:00  💼 Вова — работа"
+      and first_day[2].strip() == "07:00  Вова — зарядка", first_day)
+check("ежедневные в каждом из 14 дней", html.count("Вова — зарядка") == 14, html.count("зарядка"))
+check("отдельные дела внизу, после всех дней", html.rstrip().endswith("купить цемент")
+      and "📌 <b>Отдельные дела:</b>" in html, html[-200:])
+check("отдельного списка «Ежедневные» нет", "Ежедневн" not in html and "Каждый день" not in html)
+check("чужая семья не видна", "чужое" not in html and "Anna" not in html)
+html = cv.render_range(1, TODAY, TODAY + timedelta(days=30), TODAY, ru=True)
+check("месяц: ежедневные одной строкой сверху", html.startswith("🔁") and html.count("Вова — зарядка") == 1)
+html = cv.render_range(1, TODAY, TODAY + timedelta(days=1), TODAY, ru=False, member_id=1)
+check("по-английски и только Вова", "Mon" in html or "Tue" in html or "today" in html)
+check("только Вова: нет тенниса Севы и дневного сна", "теннис" not in html and "work" in html, html)
+
+print("\nДлинные сообщения")
+import bot  # noqa: E402
+long = "\n\n".join(f"<b>День {i}</b>\n" + "\n".join(f"  {h:02d}:00  дело номер {h}" for h in range(20))
+                     for i in range(30))
+parts = bot.split_message(long)
+check(f"{len(long)} символов → {len(parts)} сообщения, каждое ≤ 4000, ничего не потеряно",
+      all(len(x) <= 4000 for x in parts) and "\n\n".join(parts) == long and len(parts) > 1)
+check("теги не разорваны", all(x.count("<b>") == x.count("</b>") for x in parts))
+
 print()
 if failures:
     print(f"ПРОВАЛЕНО: {len(failures)}")

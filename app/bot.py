@@ -99,6 +99,45 @@ async def cmd_ping(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 # Обычные сообщения
 # ------------------------------------------------------------------
 
+# Предел Telegram — 4096 символов. Календарь на две-три недели с
+# ежедневными в каждом дне бывает длиннее: делим по пустым строкам
+# (между днями), а если и день не влез — по строкам. Теги <b>/<i>
+# у нас внутри одной строки, поэтому деление их не рвёт.
+TG_LIMIT = 4000
+
+
+def split_message(text: str, limit: int = TG_LIMIT) -> list:
+    if len(text) <= limit:
+        return [text]
+    parts, cur = [], ""
+    for block in text.split("\n\n"):
+        piece = block if not cur else "\n\n" + block
+        if len(cur) + len(piece) <= limit:
+            cur += piece
+            continue
+        if cur:
+            parts.append(cur)
+        cur = ""
+        for line in block.split("\n"):
+            add = line if not cur else "\n" + line
+            if len(cur) + len(add) > limit and cur:
+                parts.append(cur)
+                cur = line[:limit]
+            else:
+                cur += add
+    if cur:
+        parts.append(cur)
+    return parts
+
+
+async def send_long(send, text: str, reply_markup=None, parse_mode=None):
+    """Отправляет частями; кнопки — под последней. Возвращает последнее сообщение."""
+    chunks = split_message(text)
+    for chunk in chunks[:-1]:
+        await send(chunk, parse_mode=parse_mode)
+    return await send(chunks[-1], reply_markup=reply_markup, parse_mode=parse_mode)
+
+
 async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
     if not msg or not msg.text:
@@ -138,8 +177,8 @@ async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     # на первом же символе < в названии.
     kb = reply.markup or (clarify_buttons(reply.options)
                           if reply.options else None)
-    sent = await msg.reply_text(reply.text, reply_markup=kb,
-                                parse_mode="HTML" if reply.html else None)
+    sent = await send_long(msg.reply_text, reply.text, reply_markup=kb,
+                           parse_mode="HTML" if reply.html else None)
 
     # Варианты переспроса храним в памяти бота, привязав к отправленному
     # сообщению: в callback_data влезает только номер варианта.
@@ -196,8 +235,8 @@ async def on_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     log.info("ответ: %r", reply.text.replace("\n", " | "))
     kb = reply.markup or (clarify_buttons(reply.options) if reply.options else None)
-    sent = await msg.reply_text(reply.text, reply_markup=kb,
-                                parse_mode="HTML" if reply.html else None)
+    sent = await send_long(msg.reply_text, reply.text, reply_markup=kb,
+                           parse_mode="HTML" if reply.html else None)
     if reply.options:
         ctx.bot_data.setdefault("clarify", {})[sent.message_id] = {
             "original": caption, "options": reply.options}
@@ -226,7 +265,7 @@ async def on_edited(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         reply = await asyncio.to_thread(
             route_message, f"(edited) {msg.text}", msg.chat_id, msg.message_id,
             msg.from_user.id if msg.from_user else None)
-        await msg.reply_text(reply.text, reply_markup=reply.markup or (
+        await send_long(msg.reply_text, reply.text, reply_markup=reply.markup or (
             clarify_buttons(reply.options) if reply.options else None),
             parse_mode="HTML" if reply.html else None)
         return
@@ -396,8 +435,9 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             # тогда снова кнопки. Старый разбор так не делает, у него
             # поведение прежнее.
             again = reply.options if current_mode() == AGENT else None
-            sent = await ctx.bot.send_message(
-                query.message.chat_id, reply.text,
+            chat = query.message.chat_id
+            sent = await send_long(
+                lambda t, **kw: ctx.bot.send_message(chat, t, **kw), reply.text,
                 reply_markup=reply.markup or (clarify_buttons(again) if again else None),
                 parse_mode="HTML" if reply.html else None)
             if again:

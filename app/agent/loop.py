@@ -355,6 +355,8 @@ class AgentResult:
     # Предложенные смены: [{"member": имя, "shifts": [...]}] — их список
     # под ответом выводит код, а не модель.
     proposals: List[Dict[str, Any]] = field(default_factory=list)
+    # Календари, которые попросили показать: рисует код под ответом.
+    calendars: List[Dict[str, Any]] = field(default_factory=list)
 
 
 def run_agent(ctx: tools.Ctx, user_text: Any,
@@ -424,6 +426,8 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
             done_calls[key] = out
             res.calls.append({"tool": b.name, "input": b.input, "ok": bool(out.get("ok")),
                               "error": out.get("error")})
+            if out.get("calendar"):
+                res.calendars.append(out["calendar"])
             if out.get("needs_confirmation"):
                 res.actions.append((out["action_id"], out["summary"]))
                 if out.get("shifts"):
@@ -551,6 +555,9 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
     saved_reply = reply
     if res.proposals:
         saved_reply += "\n\n" + re.sub(r"<[^>]+>", "", shifts_text(res.proposals, ru))
+    # Сам календарь в историю не кладём (длинный и устареет) — только отметку.
+    for c in res.calendars:
+        saved_reply += f"\n\n[calendar {c['from']}..{c['to']} shown to the person]"
     store.save_turn(ctx.family_id, chat_id, member["id"], saved_text, saved_reply)
     db.log_message(
         chat_id, text,
@@ -568,6 +575,12 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
     html = to_html(reply)
     if res.proposals:
         html = f"{html}\n\n{shifts_text(res.proposals, ru)}"
+    for c in res.calendars:
+        import calendar_view
+        cal_html = calendar_view.render_range(
+            ctx.family_id, datetime.fromisoformat(c["from"]).date(),
+            datetime.fromisoformat(c["to"]).date(), ctx.today, ru, c["member_id"])
+        html = f"{html}\n\n{cal_html}" if html.strip() else cal_html
     return Reply(html, None if markup else (options or None), markup, True)
 
 
