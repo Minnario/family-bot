@@ -15,6 +15,7 @@
 """
 
 import argparse
+import json
 import re
 import sys
 from datetime import date, datetime
@@ -210,6 +211,16 @@ def main():
         print(f"      инструменты: {[c['tool'] for c in last.calls]}")
         for why in dict.fromkeys(fails):
             print(f"      ✗ {why}")
+        # Подробности провалов: каждый вызов, аргументы и ошибка — без
+        # них непонятно, модель ошиблась или код (eval 14.12, №17).
+        for why, r in results:
+            if not why:
+                continue
+            for c in r.calls:
+                mark = "ok" if c["ok"] else f"ОШИБКА: {c.get('error')}"
+                print(f"        · {c['tool']}({json.dumps(c['input'], ensure_ascii=False)[:300]}) → {mark}")
+            print(f"        · подтверждений: {len(r.actions)}; ответ: {r.text[:300]!r}")
+            break
 
     pin, pout = L.PRICES.get(a.model, (0, 0))
     cost = total_in / 1e6 * pin + total_out / 1e6 * pout

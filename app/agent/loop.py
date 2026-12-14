@@ -572,6 +572,11 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
              res.rounds, [c["tool"] for c in res.calls], res.usage)
 
     markup = confirm_markup(res.actions, ru)
+    # Модель обещает кнопку ✅, а подтверждения нет (инструмент вернул
+    # ошибку) — говорим честно, иначе человек ищет несуществующую кнопку
+    # (agent_eval 14.12, №17).
+    if not res.actions and "✅" in reply:
+        reply = f"{reply}\n\n{t('no_button', ru)}"
     html = to_html(reply)
     if res.proposals:
         html = f"{html}\n\n{shifts_text(res.proposals, ru)}"
@@ -595,6 +600,8 @@ TEXTS.update({
     "gone": ("Уже отвечено", "Already answered"),
     "pick_first": ("Сначала напиши что-нибудь боту и выбери себя", "Message the bot first and pick yourself"),
     "added": ("добавлено: {n}", "added: {n}"),
+    "no_button": ("⚠️ Ничего не добавлено: кнопки подтверждения нет. Повтори, пожалуйста.",
+                  "⚠️ Nothing was added: there is no confirmation button. Please try again."),
     "skipped": ("заняты, пропущены: {x}", "busy, skipped: {x}"),
     "hello": ("Привет, {name}! Теперь я знаю, кто пишет.", "Hi {name}! Now I know who is writing."),
     "taken": ("Это имя уже занято или ты уже выбран", "This name is taken, or you have already picked yourself"),

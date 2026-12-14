@@ -304,6 +304,14 @@ hist = sql("SELECT content FROM agent_messages WHERE role = 'assistant' ORDER BY
 check("в истории — отметка, а не весь календарь", "[calendar 2027-01-15..2027-01-16 shown" in hist
       and "💼" not in hist, hist)
 
+print("\nОбещанная кнопка, которой нет")
+m = FakeModel(call("propose_shifts", member="Петя", shifts=[{"date": "2027-04-01", "start": "08:00", "end": "16:00"},
+                                                          {"date": "2027-04-02", "start": "08:00", "end": "16:00"}]),
+              say("Нашёл 2 смены. Нажми ✅, чтобы добавить."))
+r = L.handle_agent_message("график апрель", CHAT, user_id=VOVA_TG, client=m, attachments=[("image/png", PNG)])
+check("инструмент вернул ошибку — к ответу честная строка, кнопок нет",
+      r.markup is None and L.t("no_button", True) in r.text, r.text)
+
 print("\nСбои")
 err = anthropic.APIConnectionError(request=httpx.Request("POST", "https://api.anthropic.com"))
 r = L.handle_agent_message("Глебу футбол", CHAT, user_id=VOVA_TG, client=FakeModel(err))
