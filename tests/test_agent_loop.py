@@ -332,6 +332,20 @@ m = FakeModel(say("Привет! Чем помочь?"))
 L.handle_agent_message("привет", CHAT, user_id=VOVA_TG, client=m)
 check("обычный ответ без фото и без ✅ — без напоминаний", len(m.requests) == 1)
 
+print("\nМодель остановилась на лимите, но с вызовами")
+cut = NS(content=[NS(type="tool_use", id="x1", name="remember",
+                     input={"fact": "в графике Вова — Volodymyr S.", "member": "Вова"}),
+                  NS(type="tool_use", id="x2", name="propose_shifts",
+                     input={"member": "Вова", "shifts": [{"date": "2027-06-04", "start": "12:00", "end": "20:00"},
+                                                         {"date": "2027-06-05", "start": "07:00", "end": "15:00"}]})],
+         stop_reason="max_tokens", usage=usage())
+m = FakeModel(cut, say("2 смены. Добавить?"))
+r = L.handle_agent_message("график июнь", CHAT, user_id=VOVA_TG, client=m, attachments=[("image/png", PNG)])
+after = m.requests[1]["messages"][-1]["content"]
+check("вызовы выполнены, сразу за ними — их результаты (иначе API 400)",
+      [b["tool_use_id"] for b in after] == ["x1", "x2"] and r.markup is not None, after)
+L.handle_agent_message("нет", CHAT, user_id=VOVA_TG, client=NoModel())
+
 print("\nСбои")
 err = anthropic.APIConnectionError(request=httpx.Request("POST", "https://api.anthropic.com"))
 r = L.handle_agent_message("Глебу футбол", CHAT, user_id=VOVA_TG, client=FakeModel(err))

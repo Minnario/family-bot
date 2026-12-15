@@ -58,7 +58,9 @@ MAX_TOOL_ROUNDS = 8
 HISTORY_MESSAGES = 10
 
 # Включает размышления модели 5.x, которые тоже считаются в лимит.
-MAX_TOKENS = 4000
+# На фото графика модель размышляет долго: 4000 не хватало (eval 15.12).
+# Платится только за написанное, поэтому запас ничего не стоит.
+MAX_TOKENS = 8000
 
 TELEGRAM_LIMIT = 4000
 
@@ -430,7 +432,11 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
         text = "\n".join(b.text for b in resp.content if b.type == "text").strip()
         uses = [b for b in resp.content if b.type == "tool_use"]
 
-        if resp.stop_reason != "tool_use" or not uses:
+        # Есть вызовы — выполняем, по какой бы причине модель ни
+        # остановилась (в том числе max_tokens). Иначе вызов без результата
+        # в истории — и API отвечает 400 (agent_eval 15.12: «tool_use ids
+        # were found without tool_result blocks» после напоминания).
+        if not uses:
             nudge = None if nudged else _nudge(res, text, has_attachment)
             if nudge and res.rounds <= MAX_TOOL_ROUNDS:
                 # Один раз возвращаем модели напоминание — и она доделывает.
