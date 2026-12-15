@@ -386,6 +386,20 @@ def _nudge(res: "AgentResult", text: str, has_attachment: bool) -> Optional[str]
     return None
 
 
+def _recent_user_text(user_text: Any, history: Optional[List[Dict[str, Any]]]) -> str:
+    def text_of(content: Any) -> str:
+        if isinstance(content, list):
+            return " ".join(b.get("text", "") for b in content
+                            if isinstance(b, dict) and b.get("type") == "text")
+        return str(content)
+    said = [text_of(user_text)]
+    for m in reversed(history or []):
+        if m["role"] == "user" and len(said) < 3:
+            said.append(text_of(m["content"]))
+    # Без «[Вова, Tue 15.12 13:05]» — в нём есть время, это не слова человека.
+    return " ".join(re.sub(r"^\[[^\]]*\]\s*", "", x) for x in said).lower()
+
+
 def run_agent(ctx: tools.Ctx, user_text: Any,
               history: Optional[List[Dict[str, Any]]] = None,
               client: Optional[Any] = None, model: str = MODEL) -> AgentResult:
@@ -399,6 +413,10 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
     """
     client = client or anthropic.Anthropic()
     messages = list(history or []) + [{"role": "user", "content": user_text}]
+    # Что человек сказал сам: это и две прошлые его реплики. По этому
+    # тексту инструменты проверяют «утром/вечером» от модели.
+    if ctx.said is None:
+        ctx.said = _recent_user_text(user_text, history)
     res = AgentResult(text="")
     system = _system(ctx, reply_language(user_text))
     # Один и тот же вызов дважды за ответ (модель иногда так делает,

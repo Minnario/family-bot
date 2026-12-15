@@ -20,6 +20,7 @@
 """
 
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -58,6 +59,10 @@ class Ctx:
     today: date
     now_min: int                           # минуты от полуночи по часам семьи
     _members: Optional[List[Dict]] = field(default=None, repr=False)
+    # Что человек сказал в последних сообщениях (нижний регистр). По нему
+    # код проверяет «утром/вечером» от модели. None — не проверять
+    # (прямые вызовы в тестах и из кода).
+    said: Optional[str] = None
 
     @classmethod
     def build(cls, family_id: int, author_id: int,
@@ -122,7 +127,41 @@ def _day(ctx: Ctx, a: Dict[str, Any]) -> Optional[date]:
         raise ToolError(str(e)) from e
 
 
+# Слова, по которым видно, что человек сам назвал часть суток.
+PART_WORDS = {
+    "morning": ("утр", "ранку", "morning"),
+    "afternoon": ("днём", "днем", "дня", "обед", "вдень", "afternoon"),
+    "evening": ("вечер", "увечері", "evening", "tonight"),
+    "night": ("ноч", "вночі", "night"),
+}
+# «10am», «9 a.m.», «7pm» — английские утро и после полудня.
+AM = re.compile(r"\d\s*a\.?m\b")
+PM = re.compile(r"\d\s*p\.?m\b")
+
+
+def _part_said(ctx: Ctx, hour: int, minute: int, part: str) -> bool:
+    """
+    Сказал ли человек часть суток сам — словом («утром», «вечером») или
+    временем по 24 часа («09:00», «21:00» — так выглядят кнопки).
+
+    Боевой случай 15.12 (agent_eval №4): на «зарядка в 9» модель сама
+    передала morning и записала 09:00 без вопроса. Догадку модели код
+    отбрасывает — и спрашивает «09:00 или 21:00?».
+    """
+    if ctx.said is None:
+        return True
+    text = f" {ctx.said} "
+    if any(w in text for w in PART_WORDS.get(part, ())):
+        return True
+    if (part == "morning" and AM.search(text)) or (part != "morning" and PM.search(text)):
+        return True
+    r = resolve_clock(int(hour), int(minute or 0), part, _quiet(ctx))
+    return r.status == "ok" and fmt(r.minutes) in text
+
+
 def _clock(ctx: Ctx, hour: int, minute: int, part: Optional[str]) -> Dict[str, Any]:
+    if part and not _part_said(ctx, hour, minute, part):
+        part = None
     r = resolve_clock(int(hour), int(minute or 0), part, _quiet(ctx))
     if r.status == "invalid":
         raise ToolError(r.reason)

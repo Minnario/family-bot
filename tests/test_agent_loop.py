@@ -346,6 +346,29 @@ check("вызовы выполнены, сразу за ними — их рез
       [b["tool_use_id"] for b in after] == ["x1", "x2"] and r.markup is not None, after)
 L.handle_agent_message("нет", CHAT, user_id=VOVA_TG, client=NoModel())
 
+print("\nЧасть суток — только если человек её сказал")
+m = FakeModel(call("create_task", title="зарядка", day="tomorrow", hour=9, part_of_day="morning"),
+              say("Во сколько: 09:00 или 21:00?"))
+r = L.handle_agent_message("зарядка завтра в 9", CHAT, user_id=VOVA_TG, client=m)
+res_ = m.requests[1]["messages"][-1]["content"][0]["content"]
+check("«зарядка в 9» + догадка модели «утром» → код спрашивает 09:00/21:00",
+      '"ask"' in res_ and r.options == ["09:00", "21:00"], res_)
+m = FakeModel(call("create_task", title="зарядка", day="tomorrow", hour=9, part_of_day="morning"),
+              say("Записал на 09:00."))
+L.handle_agent_message("09:00", CHAT, user_id=VOVA_TG, client=m)
+res_ = m.requests[1]["messages"][-1]["content"][0]["content"]
+check("ответ кнопкой «09:00» — это сказано, записано без вопроса", '"ok": true' in res_, res_)
+m = FakeModel(call("create_task", title="бег", day="tomorrow", hour=7, part_of_day="morning"),
+              say("Записал."))
+L.handle_agent_message("бег завтра в 7 утра", CHAT, user_id=VOVA_TG, client=m)
+res_ = m.requests[1]["messages"][-1]["content"][0]["content"]
+check("«в 7 утра» — сказано словом, записано без вопроса", '"07:00"' in res_ and '"ok": true' in res_, res_)
+m = FakeModel(call("create_task", title="swimming", member="Глеб", weekday=5, hour=10, part_of_day="morning"),
+              say("Added."))
+L.handle_agent_message("Add swimming for Gleb on Saturday at 10am", CHAT, user_id=VOVA_TG, client=m)
+res_ = m.requests[1]["messages"][-1]["content"][0]["content"]
+check("«at 10am» — утро сказано, записано без вопроса", '"10:00"' in res_ and '"ok": true' in res_, res_)
+
 print("\nСбои")
 err = anthropic.APIConnectionError(request=httpx.Request("POST", "https://api.anthropic.com"))
 r = L.handle_agent_message("Глебу футбол", CHAT, user_id=VOVA_TG, client=FakeModel(err))
