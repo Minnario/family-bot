@@ -359,6 +359,31 @@ class AgentResult:
     calendars: List[Dict[str, Any]] = field(default_factory=list)
 
 
+NUDGE_ATTACHMENT = (
+    "(system) You have not called any tool, so nothing happened and the person sees only "
+    "your text. If the attachment has shifts or dates to add, call propose_shifts (or "
+    "create_task) now. Otherwise write your final answer to the person.")
+NUDGE_BUTTON = (
+    "(system) You told the person to press ✅, but no confirmation exists: no tool asked "
+    "for one. Call the tool now (propose_shifts, cancel_series…), or correct your answer.")
+
+
+def _nudge(res: "AgentResult", text: str, has_attachment: bool) -> Optional[str]:
+    """
+    Модель закончила, ничего не сделав, хотя должна была.
+
+    Боевой случай 15.12 (agent_eval №17): на фото графика модель
+    написала себе заметку («Смены Volodymyr S.: Fri 18/12 12–20…») и
+    остановилась, не вызвав ни одного инструмента. Раньше было и
+    «нажми ✅» без подтверждения. Одно напоминание — и она доделывает.
+    """
+    if has_attachment and not res.calls:
+        return NUDGE_ATTACHMENT
+    if "✅" in text and not res.actions:
+        return NUDGE_BUTTON
+    return None
+
+
 def run_agent(ctx: tools.Ctx, user_text: Any,
               history: Optional[List[Dict[str, Any]]] = None,
               client: Optional[Any] = None, model: str = MODEL) -> AgentResult:
@@ -385,6 +410,9 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
     # вызовы, потом один ответ со всем, что найдено. Промежуточный текст
     # нужен только как запас, если финальный пуст.
     last_said = ""
+    nudged = False
+    has_attachment = isinstance(user_text, list) and any(
+        isinstance(b, dict) and b.get("type") in ("image", "document") for b in user_text)
 
     for _ in range(MAX_TOOL_ROUNDS + 1):
         _mark_last(messages)
@@ -403,6 +431,13 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
         uses = [b for b in resp.content if b.type == "tool_use"]
 
         if resp.stop_reason != "tool_use" or not uses:
+            nudge = None if nudged else _nudge(res, text, has_attachment)
+            if nudge and res.rounds <= MAX_TOOL_ROUNDS:
+                # Один раз возвращаем модели напоминание — и она доделывает.
+                nudged = True
+                messages.append({"role": "assistant", "content": resp.content})
+                messages.append({"role": "user", "content": nudge})
+                continue
             res.text = text or last_said
             break
         if text:

@@ -102,7 +102,8 @@ check("меток кеша в переписке ровно одна", marks == 
 check("кешированные токены посчитаны", res.usage["cache_read"] == 6, res.usage)
 
 print("\nКартинка через SDK")
-c, sent = client_with(message([{"type": "text", "text": "Вижу график."}], "end_turn"))
+c, sent = client_with(message([{"type": "text", "text": "Вижу график."}], "end_turn"),
+                      message([{"type": "text", "text": "Вижу график."}], "end_turn"))  # после напоминания
 blocks = L.attachment_blocks([("image/jpeg", b"\xff\xd8\xff" + b"0" * 50)])
 res = L.run_agent(ctx, blocks + [{"type": "text", "text": "[Вова] график"}], client=c)
 img = sent[0]["messages"][-1]["content"][0]

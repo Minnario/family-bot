@@ -205,7 +205,7 @@ async def main():
 
     class Spy(Script):
         def create(self, **kw):
-            seen["content"] = kw["messages"][-1]["content"]
+            seen.setdefault("content", kw["messages"][-1]["content"])   # первый запрос
             return say("Вижу смены: Пт 18.12 12–20. Добавить?")
 
     L.anthropic.Anthropic = Spy

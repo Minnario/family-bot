@@ -307,10 +307,30 @@ check("в истории — отметка, а не весь календарь
 print("\nОбещанная кнопка, которой нет")
 m = FakeModel(call("propose_shifts", member="Петя", shifts=[{"date": "2027-04-01", "start": "08:00", "end": "16:00"},
                                                           {"date": "2027-04-02", "start": "08:00", "end": "16:00"}]),
-              say("Нашёл 2 смены. Нажми ✅, чтобы добавить."))
+              say("Нашёл 2 смены. Нажми ✅, чтобы добавить."),
+              say("Нажми ✅, чтобы добавить."))      # и после напоминания — то же
 r = L.handle_agent_message("график апрель", CHAT, user_id=VOVA_TG, client=m, attachments=[("image/png", PNG)])
 check("инструмент вернул ошибку — к ответу честная строка, кнопок нет",
       r.markup is None and L.t("no_button", True) in r.text, r.text)
+
+print("\nНапоминание модели, если она ничего не сделала")
+SH2 = [{"date": "2027-05-07", "start": "12:00", "end": "20:00"},
+       {"date": "2027-05-08", "start": "07:00", "end": "15:00"}]
+m = FakeModel(say("Смены Volodymyr S.: Fri 07/05 12–20, Sat 08/05 7–15. Год 2027."),
+              call("propose_shifts", member="Вова", shifts=SH2),
+              say("Нашёл 2 смены. Добавить?"))
+r = L.handle_agent_message("график май", CHAT, user_id=VOVA_TG, client=m, attachments=[("image/png", PNG)])
+check("фото без единого вызова → одно напоминание → модель предложила смены",
+      len(m.requests) == 3 and "(system) You have not called any tool" in str(m.requests[1]["messages"][-1])
+      and r.markup is not None and "Пт 07.05" in r.text and "Смены Volodymyr" not in r.text, r.text)
+L.handle_agent_message("нет", CHAT, user_id=VOVA_TG, client=NoModel())
+m = FakeModel(say("Нажми ✅, чтобы добавить."), say("Нажми ✅ ещё раз."))
+r = L.handle_agent_message("добавь мои смены", CHAT, user_id=VOVA_TG, client=m)
+check("«нажми ✅» без подтверждения → напоминание один раз, потом честная строка",
+      len(m.requests) == 2 and L.t("no_button", True) in r.text, (len(m.requests), r.text))
+m = FakeModel(say("Привет! Чем помочь?"))
+L.handle_agent_message("привет", CHAT, user_id=VOVA_TG, client=m)
+check("обычный ответ без фото и без ✅ — без напоминаний", len(m.requests) == 1)
 
 print("\nСбои")
 err = anthropic.APIConnectionError(request=httpx.Request("POST", "https://api.anthropic.com"))
