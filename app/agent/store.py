@@ -535,3 +535,43 @@ def last_turn_actions(fid: int, chat_id: int) -> List[Row]:
                AND created_at <= %s AND (%s::timestamptz IS NULL OR created_at > %s)
              ORDER BY id
         """, (fid, answered, before, before)).fetchall()
+
+
+# ------------------------------------------------------------------
+# Напоминания: настройки и отметки по сменам
+# ------------------------------------------------------------------
+
+def reminder_prefs(fid: int) -> List[Row]:
+    with connect() as c:
+        return c.execute("SELECT * FROM reminder_prefs WHERE family_id = %s ORDER BY id",
+                         (fid,)).fetchall()
+
+
+def set_reminder_pref(fid: int, mid: Optional[int], applies_to: str, leads: List[int],
+                      source: Optional[str]) -> Row:
+    """Одна настройка на человека и вид дела: новая заменяет прежнюю."""
+    with connect() as c:
+        return c.execute("""
+            INSERT INTO reminder_prefs (family_id, member_id, applies_to, leads, source_text)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (family_id, COALESCE(member_id, 0), applies_to)
+            DO UPDATE SET leads = EXCLUDED.leads, source_text = EXCLUDED.source_text,
+                          updated_at = NOW()
+            RETURNING *
+        """, (fid, mid, applies_to, leads, source)).fetchone()
+
+
+def block_reminder_sent(block_id: int, kind: str, day: date) -> bool:
+    with connect() as c:
+        return c.execute("""
+            SELECT 1 FROM block_reminders WHERE block_id = %s AND kind = %s AND sent_date = %s
+        """, (block_id, kind, day)).fetchone() is not None
+
+
+def record_block_reminder(block_id: int, kind: str, day: date, chat_id: int,
+                          message_id: int) -> None:
+    with connect() as c:
+        c.execute("""
+            INSERT INTO block_reminders (block_id, kind, sent_date, chat_id, message_id)
+            VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING
+        """, (block_id, kind, day, chat_id, message_id))

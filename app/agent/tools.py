@@ -25,7 +25,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
-from agent import planner, store
+from agent import planner, reminders, store
 from agent.timecalc import (DAY, DEFAULT_QUIET, block_minutes_on, fmt,
                             free_runs, intersect, parse_hhmm, resolve_clock,
                             resolve_day, to_min, to_time)
@@ -224,6 +224,7 @@ def get_family(ctx: Ctx) -> Dict[str, Any]:
                    "with": names.get(g["member_id"]), "lead": names.get(g["lead_member_id"]),
                    "per_week": g["per_week"], "minutes": g["duration_min"],
                    "flexible": g["flexible"]} for g in goals],
+        "reminders": _reminders_view(ctx),
         "remembered": [{"id": n["id"], "about": names.get(n["member_id"], "Family"),
                         "fact": n["text"]} for n in notes],
         "summaries": {"morning": fam["morning_digest"].strftime("%H:%M") if fam["morning_digest"] else None,
@@ -793,6 +794,39 @@ def forget(ctx: Ctx, fact_id: int) -> Dict[str, Any]:
     return {"ok": True, "forgot": n["text"]}
 
 
+def _reminders_view(ctx: Ctx) -> Dict[str, Any]:
+    """Действующие напоминания: по умолчанию и что сказали люди."""
+    names = {m["id"]: m["name"] for m in ctx.members}
+    prefs = store.reminder_prefs(ctx.family_id)
+    return {"default": {"single_time": reminders.DEFAULT_LEADS["point"],
+                        "time_range_and_shifts": reminders.DEFAULT_LEADS["range"]},
+            "set_by_people": [{"who": names.get(p["member_id"], "Family"),
+                               "for": "single_time" if p["applies_to"] == "point"
+                               else "time_range_and_shifts",
+                               "minutes_before": list(p["leads"])} for p in prefs]}
+
+
+def set_reminders(ctx: Ctx, minutes_before: List[int], applies_to: str = "both",
+                  member: Optional[str] = None, said: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Какие напоминания человеку (или всей семье). Действует на все его
+    дела — и новые, и уже стоящие. Пустой список — не напоминать.
+    """
+    _need_edit(ctx)
+    m = _member(ctx, member)
+    if applies_to not in ("single_time", "time_range", "both"):
+        raise ToolError("applies_to: single_time, time_range or both")
+    leads = sorted({int(x) for x in minutes_before or []}, reverse=True)
+    bad = [x for x in leads if x not in reminders.ALLOWED]
+    if bad:
+        raise ToolError(f"allowed minutes: {list(reminders.ALLOWED)}; not {bad}")
+    kinds = {"single_time": ["point"], "time_range": ["range"], "both": ["point", "range"]}[applies_to]
+    for k in kinds:
+        store.set_reminder_pref(ctx.family_id, m["id"] if m else None, k, leads, said)
+    return {"ok": True, "who": m["name"] if m else "Family", "applies_to": applies_to,
+            "minutes_before": leads}
+
+
 def stop_goal(ctx: Ctx, goal_id: int) -> Dict[str, Any]:
     """Цель больше не нужна. Уже поставленные занятия остаются."""
     _need_edit(ctx)
@@ -1077,6 +1111,14 @@ SPECS: List[Dict[str, Any]] = [
          "required": ["fact"]}},
     {"name": "forget", "description": "Delete a remembered fact by its id (see 'remembered').",
      "input_schema": {"type": "object", "properties": {"fact_id": {"type": "integer"}}, "required": ["fact_id"]}},
+    {"name": "set_reminders", "description": "Which reminders a person (or the whole family) gets, in minutes before the start; 0 = at the start; [] = none. Applies to all their tasks, existing and new. Defaults: single time 60, 10, 0; time ranges and shifts 60.",
+     "input_schema": {"type": "object", "properties": {
+         "minutes_before": {"type": "array", "items": {"type": "integer", "enum": [0, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180]}},
+         "applies_to": {"type": "string", "enum": ["single_time", "time_range", "both"],
+                        "description": "single_time: tasks at one time; time_range: tasks with an end time, shifts, school"},
+         "member": {"type": "string", "description": "Omit for the whole family"},
+         "said": {"type": "string", "description": "The person's own words"}},
+         "required": ["minutes_before"]}},
     {"name": "stop_goal", "description": "Stop a weekly goal. Already scheduled sessions stay.",
      "input_schema": {"type": "object", "properties": {"goal_id": {"type": "integer"}}, "required": ["goal_id"]}},
     {"name": "set_summary_time", "description": "Change the time of the morning or evening summary; omit time to turn it off.",
@@ -1098,6 +1140,7 @@ FUNCS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "set_goal": set_goal, "find_free_slots": find_free_slots, "free_time": free_time,
     "update_member": update_member, "plan_week": plan_week, "stop_goal": stop_goal,
     "remember": remember, "forget": forget, "propose_shifts": propose_shifts,
+    "set_reminders": set_reminders,
     "set_summary_time": set_summary_time,
 }
 

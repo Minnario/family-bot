@@ -43,7 +43,10 @@ CREATE TYPE task_status AS ENUM ('pending', 'done', 'skipped', 'cancelled');
 -- 'timed' остаётся за пингом части дня — у него ступеней нет.
 CREATE TYPE reminder_kind AS ENUM ('digest_morning', 'digest_evening',
                                    'timed', 'deadline',
-                                   'lead_60', 'lead_30', 'lead_10', 'start');
+                                   'lead_60', 'lead_30', 'lead_10', 'start',
+                                   -- 009: для своих настроек напоминаний
+                                   'lead_5', 'lead_15', 'lead_20', 'lead_45',
+                                   'lead_90', 'lead_120', 'lead_180');
 
 
 -- ------------------------------------------------------------
@@ -688,3 +691,41 @@ CREATE TABLE family_notes (
 );
 
 CREATE INDEX idx_family_notes_family ON family_notes (family_id);
+
+
+-- ============================================================
+-- НАСТРОЙКИ НАПОМИНАНИЙ И НАПОМИНАНИЯ ПО СМЕНАМ (миграции 009–010)
+-- ============================================================
+-- Подробные пояснения — в db/migrations/010_reminder_prefs.sql.
+
+CREATE TABLE reminder_prefs (
+    id          SERIAL      PRIMARY KEY,
+    family_id   INTEGER     NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+    member_id   INTEGER              REFERENCES members(id)  ON DELETE CASCADE,
+    -- point — дело с одним временем; range — с промежутком и смены.
+    applies_to  TEXT        NOT NULL,
+    -- За сколько минут; 0 — в момент начала; пусто — не напоминать.
+    leads       SMALLINT[]  NOT NULL,
+    source_text TEXT,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT pref_applies_known CHECK (applies_to IN ('point', 'range')),
+    CONSTRAINT pref_leads_allowed CHECK (
+        leads <@ ARRAY[0, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180]::SMALLINT[])
+);
+
+-- Одна настройка на человека (или семью) и вид дела.
+CREATE UNIQUE INDEX uq_reminder_prefs
+    ON reminder_prefs (family_id, COALESCE(member_id, 0), applies_to);
+
+
+CREATE TABLE block_reminders (
+    block_id    INTEGER       NOT NULL REFERENCES blocks(id) ON DELETE CASCADE,
+    kind        reminder_kind NOT NULL,
+    sent_date   DATE          NOT NULL,
+    chat_id     BIGINT        NOT NULL,
+    message_id  BIGINT        NOT NULL,
+    sent_at     TIMESTAMPTZ   NOT NULL DEFAULT NOW(),
+
+    PRIMARY KEY (block_id, kind, sent_date)
+);

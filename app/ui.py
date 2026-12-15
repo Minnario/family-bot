@@ -804,7 +804,11 @@ def build_reminder(task: Dict[str, Any], stage: str
     напоминаний по ней больше не придёт, и человек узнает об этом,
     когда событие уже прошло.
     """
-    label = REMINDER_LABELS[stage]
+    if stage in REMINDER_LABELS:
+        label = REMINDER_LABELS[stage]
+    else:                       # свои настройки: lead_15, lead_120… (режим агента)
+        from agent.reminders import label as lead_label
+        label = lead_label(stage)
     text = (f"{label}: {name_prefix(task)}"
             f"<b>{escape(task['title'])}</b>  ({time_label(task)})")
     return text, (task_buttons([task]) if stage == "start" else None)

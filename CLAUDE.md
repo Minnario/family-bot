@@ -28,7 +28,7 @@
 - Боевые кейсы из старых тестов и eval не удаляются: агент должен проходить их не хуже старого бота.
 
 ## База
-- Изменения схемы — только миграциями `db/migrations/00N_*.sql` (следующая — 009). `db/schema.sql` обновлять тоже, чтобы установка с нуля давала ту же схему.
+- Изменения схемы — только миграциями `db/migrations/00N_*.sql` (следующая — 011). `db/schema.sql` обновлять тоже, чтобы установка с нуля давала ту же схему.
 - `ALTER TYPE ... ADD VALUE` — в отдельной миграции с маркером `-- no-transaction`.
 - Перед первой миграцией на сервере — копия базы: `pg_dump familybot > ~/backup_$(date +%F).sql`.
 
@@ -40,7 +40,7 @@
 - Команды по одной.
 - После `git pull` всегда `sudo systemctl restart familybot`, потом проверка: `systemctl show familybot -p ActiveEnterTimestamp`.
 - Переключатель режима в `.env`: `MODE=legacy` (старый бот) или `MODE=agent`. Откат — сменить строку и перезапустить сервис.
-- Запуск агента на сервере — по `docs/agent-deploy.md`. Расход: `python3 app/agent/cost.py 7`.
+- Запуск агента на сервере — по `docs/agent-deploy.md`; повторный деплой — командой `/deploy-agent` (`.claude/skills/deploy-agent/SKILL.md`). Расход: `python3 app/agent/cost.py 7`.
 
 ## Агент — где что
 - `app/agent/tools.py` — инструменты и все проверки; `store.py` — SQL; `timecalc.py` — время; `planner.py` — план недели.

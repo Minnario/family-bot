@@ -164,6 +164,69 @@ async def family_digests(bot, now_utc: Optional[datetime] = None) -> int:
     return sent
 
 
+async def family_reminders(bot, now_utc: Optional[datetime] = None) -> int:
+    """
+    Напоминания режима агента: по настройкам людей и тихим часам семьи.
+
+    15.12 Вова: дело с одним временем — за час, за 10 минут и в момент
+    начала; дело с промежутком и смена — только за час; свои настройки
+    человека важнее (agent/reminders.py). В тихие часы семьи (у Вовы
+    23:00–07:00) — ни одного сообщения; дневной сон ребёнка тихими
+    часами не считается — он не правило семьи, а дело.
+    """
+    from zoneinfo import ZoneInfo
+
+    import calendar_view as cal
+    from agent import reminders as R
+    from agent import store
+    from agent.timecalc import DEFAULT_QUIET, inside, to_min
+    from db import tasks_timed_on
+
+    sent = 0
+    for fam in store.main_chats():
+        tz = ZoneInfo(fam["timezone"])
+        now = now_utc.astimezone(tz) if now_utc else datetime.now(tz)
+        day, minute = now.date(), now.hour * 60 + now.minute + now.second / 60
+        quiet = [(to_min(r["time_start"]), to_min(r["time_end"]))
+                 for r in store.rules(fam["id"])
+                 if r["kind"] == "quiet_hours" and r["member_id"] is None] or [DEFAULT_QUIET]
+        if any(inside(int(minute), s, e) for s, e in quiet):
+            continue
+        prefs = store.reminder_prefs(fam["id"])
+        chat = fam["chat_id"]
+
+        for t in await asyncio.to_thread(tasks_timed_on, day, fam["id"]):
+            leads = R.leads_for(prefs, t["member_id"], R.applies_to(t["time_end"]))
+            lead = R.due_lead(to_min(t["time_start"]) - minute, leads)
+            if lead is None:
+                continue
+            kind = R.kind_name(lead)
+            if reminder_sent(t["id"], kind, day):
+                continue
+            text, kb = build_reminder(t, kind)
+            msg = await bot.send_message(chat, text, parse_mode="HTML", reply_markup=kb)
+            record_reminder(t["id"], chat, msg.message_id, kind, day)
+            sent += 1
+            log.info("напоминание %s по задаче #%s", kind, t["id"])
+
+        # Смены, школа, «занят» — по настройке для промежутков (по
+        # умолчанию за час). Школа детей — тоже: родителям выходить.
+        for b in cal.blocks_on(day, cal.blocks_for_range(day, day, fam["id"])):
+            leads = R.leads_for(prefs, b["member_id"], "range")
+            lead = R.due_lead(to_min(b["time_start"]) - minute, leads)
+            if lead is None:
+                continue
+            kind = R.kind_name(lead)
+            if store.block_reminder_sent(b["id"], kind, day):
+                continue
+            text = f"{R.label(kind)}: {cal.block_line(b)}"
+            msg = await bot.send_message(chat, text, parse_mode="HTML")
+            store.record_block_reminder(b["id"], kind, day, chat, msg.message_id)
+            sent += 1
+            log.info("напоминание %s по смене #%s", kind, b["id"])
+    return sent
+
+
 # ------------------------------------------------------------------
 # Точечные напоминания
 # ------------------------------------------------------------------
@@ -317,8 +380,13 @@ def register_jobs(app, chat_id: int) -> None:
         jq.run_daily(lambda ctx: evening_digest(ctx.bot, chat_id),
                      time=DIGEST_EVENING.replace(tzinfo=TZ), name="evening")
 
-    jq.run_repeating(lambda ctx: timed_reminders(ctx.bot, chat_id),
-                     interval=POLL_INTERVAL, first=30, name="timed")
+    if agent_mode:
+        # По настройкам людей и тихим часам семьи (family_reminders).
+        jq.run_repeating(lambda ctx: family_reminders(ctx.bot),
+                         interval=POLL_INTERVAL, first=30, name="timed")
+    else:
+        jq.run_repeating(lambda ctx: timed_reminders(ctx.bot, chat_id),
+                         interval=POLL_INTERVAL, first=30, name="timed")
 
     jq.run_daily(lambda ctx: expand_week_templates(ctx.bot),
                  time=EXPAND_AT.replace(tzinfo=TZ), name="expand")

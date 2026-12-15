@@ -366,6 +366,29 @@ def tasks_timed_today(now: datetime) -> List[Dict[str, Any]]:
             return cur.fetchall()
 
 
+def tasks_timed_on(day: date, family_id: int) -> List[Dict[str, Any]]:
+    """
+    Дела семьи с точным временем на этот день — для напоминаний режима
+    агента. Как tasks_timed_today, но только одной семьи и с member_id:
+    по нему выбираются настройки напоминаний человека.
+    """
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"""
+                SELECT t.id, t.title, t.assignee, t.member_id, t.list, t.time_mode,
+                       t.time_start, t.time_end, t.daypart, t.date
+                  FROM tasks t
+                 WHERE t.status = 'pending'
+                   AND t.time_mode IN ('exact', 'range')
+                   AND t.time_start IS NOT NULL
+                   AND (t.date = %(today)s OR t.list = 'daily')
+                   AND t.family_id = %(fid)s
+                   AND {_NOT_PAUSED}
+                 ORDER BY t.time_start
+            """, {"today": day, "fid": family_id})
+            return cur.fetchall()
+
+
 def tasks_daypart_now(now: datetime, daypart_name: str) -> List[Dict[str, Any]]:
     """
     Задачи на сегодня с указанной частью дня — для пинга в начале окна.
