@@ -402,11 +402,12 @@ def register_jobs(app, chat_id: int) -> None:
             time=start.replace(tzinfo=TZ), name=f"daypart_{name}")
 
     log.info("расписание: сводки %s, проверка задач каждые %d сек, "
-             "ступени %s, развёртка правил в %s на %d дней",
+             "напоминания: %s, развёртка правил в %s на %d дней",
              "по настройкам семьи" if agent_mode else
              f"{DIGEST_MORNING.strftime('%H:%M')} и {DIGEST_EVENING.strftime('%H:%M')}",
              POLL_INTERVAL,
-             ", ".join(str(o) for o, _ in REMINDER_LADDER),
+             "по настройкам людей (по умолчанию 60, 10, 0; промежутки и смены 60)"
+             if agent_mode else ", ".join(str(o) for o, _ in REMINDER_LADDER),
              EXPAND_AT.strftime("%H:%M"), EXPAND_DAYS)
 
 

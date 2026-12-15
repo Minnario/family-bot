@@ -552,7 +552,9 @@ def cancel_tasks(ctx: Ctx, task_ids: List[int]) -> Dict[str, Any]:
     if not ids:
         raise ToolError("no task ids")
     tasks = [store.get_task(ctx.family_id, i) for i in ids]
-    missing = [i for i, t in zip(ids, tasks, strict=True) if t is None or t["status"] != "pending"]
+    # Без zip(strict=True): на сервере Python 3.9, а strict появился в 3.10
+    # (боевой случай 15.12 — падала отмена любого дела). Длины и так равны.
+    missing = [i for i, t in zip(ids, tasks) if t is None or t["status"] != "pending"]
     if missing:
         raise ToolError(f"no open tasks: {missing}")
     if len(ids) == 1:
