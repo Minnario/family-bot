@@ -548,25 +548,40 @@ def who_markup(fid: int) -> Optional[InlineKeyboardMarkup]:
                                  for m in free])
 
 
-def _identify(chat_id: int, user_id: Optional[int], ru: bool
+def _identify(chat_id: int, user_id: Optional[int], ru: bool,
+              as_owner_of: Optional[int] = None
               ) -> Tuple[Optional[Dict[str, Any]], Optional[Reply]]:
-    """Участник, который пишет, или готовый ответ, если его нет."""
-    if user_id is not None:
-        member = store.member_by_telegram(user_id)
-        if member:
-            return member, None
-        fid = store.family_by_chat(chat_id)
-        if fid is None:
-            return None, Reply(t("no_family", ru))
-        kb = who_markup(fid)
-        if kb is None:
-            return None, Reply(t("nobody_left", ru))
-        return None, Reply(t("who", ru), None, kb)
+    """
+    Участник, который пишет, или готовый ответ, если его нет.
 
-    # Командная строка: пишем от имени владельца семьи этого чата.
-    fid = store.family_by_chat(chat_id) or 1
-    owner = next((m for m in store.members(fid) if m["is_owner"]), None)
-    return (owner, None) if owner else (None, Reply(t("no_family", ru)))
+    Family isolation: the writer must belong to the family of THIS chat.
+    Before, the family was the writer's only, so a member of family 2 in
+    family 1's group got family 2's calendar posted into family 1's chat,
+    and a message with no user ran as family 1's owner (`or 1`).
+    """
+    if as_owner_of is not None:
+        # Command line only (python3 app/agent/loop.py): the family is named.
+        owner = next((m for m in store.members(as_owner_of) if m["is_owner"]), None)
+        return (owner, None) if owner else (None, Reply(t("no_family", ru)))
+    if user_id is None:
+        log.warning("message without a Telegram user in chat %s — refused", chat_id)
+        return None, Reply(t("no_family", ru))
+
+    from router import resolve_family
+    fid = resolve_family(chat_id, user_id)
+    if fid is None:
+        return None, Reply(t("no_family", ru))
+    member = store.member_by_telegram(user_id)
+    if member:
+        if member["family_id"] != fid:
+            log.warning("member %s of family %s wrote in chat %s of family %s — refused",
+                        member["id"], member["family_id"], chat_id, fid)
+            return None, Reply(t("other_family", ru))
+        return member, None
+    kb = who_markup(fid)
+    if kb is None:
+        return None, Reply(t("nobody_left", ru))
+    return None, Reply(t("who", ru), None, kb)
 
 
 def _lang_ru(text: str, chat_id: int) -> bool:
@@ -587,7 +602,8 @@ def _lang_ru(text: str, chat_id: int) -> bool:
 def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = None,
                          user_id: Optional[int] = None,
                          client: Optional[Any] = None,
-                         attachments: Optional[List[Tuple[str, bytes]]] = None) -> Reply:
+                         attachments: Optional[List[Tuple[str, bytes]]] = None,
+                         as_owner_of: Optional[int] = None) -> Reply:
     """
     Ответ агента на сообщение. Возвращает тот же Reply, что и старый разбор.
 
@@ -595,7 +611,7 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
     """
     attachments = attachments or []
     ru = _lang_ru(text, chat_id)
-    member, early = _identify(chat_id, user_id, ru)
+    member, early = _identify(chat_id, user_id, ru, as_owner_of)
     if early:
         return early
     if not member["can_message_agent"]:
@@ -711,6 +727,7 @@ TEXTS.update({
     "skipped": ("заняты, пропущены: {x}", "busy, skipped: {x}"),
     "hello": ("Привет, {name}! Теперь я знаю, кто пишет.", "Hi {name}! Now I know who is writing."),
     "taken": ("Это имя уже занято или ты уже выбран", "This name is taken, or you have already picked yourself"),
+    "other_family": ("Ты не участник семьи этого чата.", "You are not a member of this chat's family."),
 })
 
 
@@ -726,6 +743,12 @@ def on_confirm(chat_id: int, user_id: int, action_id: int, yes: bool,
     member = store.member_by_telegram(user_id)
     if member is None:
         return t("pick_first", ru), False
+    # The button is under a message in this chat: only this chat's family
+    # may answer it (pending actions are already filtered by the presser's
+    # family; this stops a family-1 action being confirmed in family 2's chat).
+    from router import resolve_family
+    if resolve_family(chat_id, user_id) != member["family_id"]:
+        return t("other_family", ru), False
     ctx = tools.Ctx.build(member["family_id"], member["id"])
     if not ctx.can_edit():
         return t("no_rights", ru), False
@@ -803,7 +826,8 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     if len(sys.argv) < 2:
         sys.exit('Использование: python3 app/agent/loop.py "фраза"')
-    r = handle_agent_message(" ".join(sys.argv[1:]), chat_id=0)
+    # Command line: as the owner of family 1, named explicitly.
+    r = handle_agent_message(" ".join(sys.argv[1:]), chat_id=0, as_owner_of=1)
     print(r.text)
     if r.options:
         print("Варианты:", r.options)

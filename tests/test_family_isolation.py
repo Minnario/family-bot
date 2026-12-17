@@ -100,7 +100,8 @@ def reset():
     from db import expand_templates
     with connect() as c:
         c.execute("TRUNCATE tasks, task_templates, habit_marks, blocks, family_chats, "
-                  "reminders, block_reminders, digest_log, family_rules RESTART IDENTITY CASCADE")
+                  "reminders, block_reminders, digest_log, family_rules, agent_messages, "
+                  "pending_actions RESTART IDENTITY CASCADE")
     seed()
     expand_templates(TODAY)
 
@@ -540,8 +541,71 @@ async def group_scheduler():
           "F2-evening" in " ".join(by_chat(b).get(CHAT2, [])), b.sent)
 
 
+# ------------------------------------------------------------------
+# 5. Agent entry: the chat's family, not only the writer's
+# ------------------------------------------------------------------
+
+class SpyModel:
+    """Fake Anthropic client: records every request, answers "ok"."""
+    def __init__(self):
+        self.calls = []
+        self.messages = self
+
+    def create(self, **kw):
+        self.calls.append(kw)
+        return NS(content=[NS(type="text", text="ok")], stop_reason="end_turn",
+                  usage=NS(input_tokens=1, output_tokens=1, cache_read_input_tokens=0,
+                           cache_creation_input_tokens=0))
+
+
+def agent_turns(chat):
+    with connect() as c:
+        return c.execute("SELECT family_id FROM agent_messages WHERE chat_id = %s",
+                         (chat,)).fetchall()
+
+
+def group_agent_entry():
+    from agent import loop as L
+    from agent import store
+    os.environ["MODE"] = "agent"
+    print("\nAgent entry")
+    reset()
+    cases = [("Anna (family 2) in family 1's group", CHAT1, ANNA_TG),
+             ("Вова (family 1) in family 2's group", CHAT2, VOVA_TG),
+             ("Вова in a group linked to no family", STRANGER_CHAT, VOVA_TG),
+             ("no Telegram user in family 2's group", CHAT2, None),
+             ("no Telegram user in an unlinked group", STRANGER_CHAT, None)]
+    for who, chat, user in cases:
+        m = SpyModel()
+        before = len(agent_turns(chat))
+        r = L.handle_agent_message("что у нас завтра?", chat, None, user, client=m)
+        check(f"{who}: refused, model not called, nothing saved",
+              not m.calls and len(agent_turns(chat)) == before, (r.text, len(m.calls)))
+
+    m = SpyModel()
+    r = L.handle_agent_message("что у нас завтра?", VOVA_TG, None, VOVA_TG, client=m)
+    check("Вова in a private chat with the bot: answered for family 1",
+          m.calls and {t["family_id"] for t in agent_turns(VOVA_TG)} == {1}, r.text)
+    m = SpyModel()
+    r = L.handle_agent_message("что у нас завтра?", CHAT2, None, ANNA_TG, client=m)
+    check("Anna in her own family's group: answered", m.calls and r.text == "ok", r.text)
+
+    print("\nConfirmation buttons ✅ in another family's chat")
+    for fid, own_chat, user, other_chat in ((1, CHAT1, VOVA_TG, CHAT2), (2, CHAT2, ANNA_TG, CHAT1)):
+        reset()
+        mid = 1 if fid == 1 else 5
+        aid = store.insert_pending(fid, mid, "cancel_tasks",
+                                   {"task_ids": [task_id(f"{F[fid]}-today")]}, "cancel")
+        note, ok = L.on_confirm(other_chat, user, aid, True, "x")
+        check(f"family {fid} member presses ✅ in family {OTHER[fid]}'s chat: nothing done",
+              not ok and status(f"{F[fid]}-today") == "pending", note)
+        note, ok = L.on_confirm(own_chat, user, aid, True, "x")
+        check(f"family {fid} member presses ✅ in own chat: done",
+              ok and status(f"{F[fid]}-today") == "cancelled", note)
+
+
 GROUPS = [group_summaries, group_startup, group_buttons_family, group_legacy_messages,
-          group_button_rights, group_scheduler]
+          group_button_rights, group_scheduler, group_agent_entry]
 
 
 async def main():
