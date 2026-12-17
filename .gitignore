@@ -1,4 +1,4 @@
 parser/.env
 .DS_Store
 .env
-__pycache__/
+__pycache__/.claude/agent-memory/
