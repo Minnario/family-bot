@@ -312,6 +312,11 @@ def list_calendar(ctx: Ctx, date_from: Optional[str] = None,
         raise ToolError(f"at most {MAX_RANGE_DAYS} days per call")
     m = _member(ctx, member)
     tasks = store.tasks_between(ctx.family_id, d1, d2, m["id"] if m else None)
+    # Beyond the expansion window series tasks do not exist yet: show them
+    # from the rule, without id (change or cancel via series_id).
+    import db
+    planned = db.rule_tasks_after_window(d1, d2, ctx.today, ctx.family_id,
+                                         m["id"] if m else None)
     blocks = store.blocks(ctx.family_id, [m["id"]] if m else None)
     names = {x["id"]: x["name"] for x in ctx.members}
     # Ежедневные — часть того же календаря (боевой случай 14.12: агент
@@ -332,7 +337,9 @@ def list_calendar(ctx: Ctx, date_from: Optional[str] = None,
                 bl.append({"id": b["id"], "member": names[b["member_id"]],
                            "kind": b["kind"], "time": f"{fmt(s)}–{fmt(e)}"})
         days.append({"date": d.isoformat(), "weekday": WEEKDAYS_EN[d.weekday()],
-                     "tasks": [_task_out(t) for t in tasks if t["date"] == d],
+                     "tasks": [_task_out(t) for t in tasks if t["date"] == d]
+                     + [{**_task_out(t), "planned_by_series": True}
+                        for t in planned if t["date"] == d],
                      "blocks": bl,
                      **({"every_day": dailies} if per_day and dailies else {})})
         d += timedelta(days=1)

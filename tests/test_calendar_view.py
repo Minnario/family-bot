@@ -176,6 +176,45 @@ check("сводка на неделю: сегодня без начавшего�
 ui._now_min = _real_now_min
 check("_now_min для другого дня — None", ui._now_min(TOM) is None)
 
+print("\nWeekly series a month ahead (17.12)")
+from db import EXPAND_DAYS, expand_templates, rule_tasks  # noqa: E402
+with connect() as c:
+    tpl = c.execute("""INSERT INTO task_templates (title, weekdays, time_mode, time_start,
+                                                   family_id, member_id)
+                       VALUES ('корт', '{1,3}', 'exact', '16:00', 1,
+                               (SELECT id FROM members WHERE name='Сева' AND family_id=1))
+                       RETURNING id""").fetchone()["id"]
+expand_templates(TODAY)
+end = TODAY + timedelta(days=30)
+want = sum(1 for i in range(31) if (TODAY + timedelta(days=i)).weekday() in (1, 3))
+html = cv.render_range(1, TODAY, end, TODAY, ru=True)
+check("month calendar: every Tue and Thu, not only two weeks",
+      html.count("Сева — корт") == want, (html.count("Сева — корт"), want))
+with connect() as c:
+    n_db = c.execute("SELECT count(*) AS n FROM tasks WHERE template_id=%s", (tpl,)).fetchone()["n"]
+check("nothing written to the DB beyond the window",
+      n_db == sum(1 for i in range(EXPAND_DAYS) if (TODAY + timedelta(days=i)).weekday() in (1, 3)),
+      n_db)
+with connect() as c:
+    c.execute("UPDATE tasks SET status='cancelled' WHERE id = (SELECT min(id) FROM tasks "
+              "WHERE template_id=%s)", (tpl,))
+    late = end - timedelta(days=(end.weekday() - 1) % 7)       # last Tuesday in range
+    c.execute("""INSERT INTO tasks (family_id, title, list, date, time_mode, time_start,
+                                    template_id, status)
+                 VALUES (1, 'корт', 'scheduled', %s, 'exact', '16:00', %s, 'cancelled')""",
+              (late, tpl))
+html = cv.render_range(1, TODAY, end, TODAY, ru=True)
+check("cancelled days (inside and beyond the window) do not come back",
+      html.count("Сева — корт") == want - 2, html.count("Сева — корт"))
+check("rule_tasks skips days that already have a task",
+      not [r for r in rule_tasks(TODAY, TODAY + timedelta(days=EXPAND_DAYS - 1), 1)
+           if r["template_id"] == tpl])
+ui._now_min = lambda today: None
+text, _ = ui.build_month(TODAY)
+check("month digest (buttons) uses the rule beyond the window too",
+      text.count("корт") >= want - 2, text.count("корт"))
+ui._now_min = _real_now_min
+
 print("\nДлинные сообщения")
 import bot  # noqa: E402
 long = "\n\n".join(f"<b>День {i}</b>\n" + "\n".join(f"  {h:02d}:00  дело номер {h}" for h in range(20))

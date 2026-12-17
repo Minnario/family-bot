@@ -24,7 +24,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from db import (list_templates, tasks_backlog, tasks_beyond, tasks_daily,
                 tasks_for_date, tasks_for_range, tasks_overdue,
-                deadlines_soon)
+                deadlines_soon, rule_tasks_after_window)
 
 import calendar_view as cal
 from zoneinfo import ZoneInfo
@@ -493,6 +493,8 @@ def _unified_days(today: date, last: date, tasks: List[Dict[str, Any]]) -> List[
     на коротких отрезках, на длинных — одной строкой сверху.
     """
     blocks = cal.blocks_for_range(today, last)
+    # Weekly series beyond the expansion window too (owner, 17.12).
+    tasks = list(tasks) + rule_tasks_after_window(today, last, today)
     dailies = tasks_daily()
     per_day = (last - today).days + 1 <= cal.DAILY_PER_DAY_MAX_DAYS
     lines = [] if per_day else cal.daily_summary(dailies, task_line)

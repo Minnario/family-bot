@@ -746,6 +746,51 @@ def expand_templates(start: date, days: int = EXPAND_DAYS) -> int:
             return cur.rowcount
 
 
+def rule_tasks(d1: date, d2: date, family_id: Optional[int] = None,
+               member_id: Optional[int] = None) -> List[Dict[str, Any]]:
+    """
+    Tasks from active weekly rules ("tennis Tue and Thu") on days where
+    no task exists yet. Display only: nothing is written to the database.
+
+    Why: expand_templates() creates tasks only EXPAND_DAYS ahead, so a
+    month calendar showed tennis for the first two weeks only (owner,
+    17.12). Days that already have a task from the rule in any status
+    (done, cancelled) are skipped, so a cancelled day does not come back.
+    No id: such a task cannot be closed; expansion creates it when the
+    day comes into the window.
+    """
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT NULL::int AS id, tt.title, 'scheduled' AS list, d::date AS date,
+                       NULL::date AS deadline, tt.time_mode, tt.time_start, tt.time_end,
+                       tt.daypart, 'pending' AS status, tt.id AS template_id,
+                       NULL::int AS goal_id, tt.member_id,
+                       NULL::int AS partner_member_id, m.name AS member,
+                       NULL::text AS partner, tt.assignee, tt.family_id
+                  FROM task_templates tt
+                  CROSS JOIN generate_series(%(d1)s::date, %(d2)s::date,
+                                             INTERVAL '1 day') AS d
+                  LEFT JOIN members m ON m.id = tt.member_id
+                 WHERE tt.active
+                   AND (EXTRACT(ISODOW FROM d)::int - 1) = ANY(tt.weekdays)
+                   AND (%(fid)s::int IS NULL OR tt.family_id = %(fid)s)
+                   AND (%(mid)s::int IS NULL OR tt.member_id = %(mid)s)
+                   AND NOT EXISTS (SELECT 1 FROM tasks t
+                                    WHERE t.template_id = tt.id AND t.date = d::date)
+                 ORDER BY d, tt.time_start NULLS LAST, tt.id
+            """, {"d1": d1, "d2": d2, "fid": family_id, "mid": member_id})
+            return cur.fetchall()
+
+
+def rule_tasks_after_window(d1: date, d2: date, today: date,
+                            family_id: Optional[int] = None,
+                            member_id: Optional[int] = None) -> List[Dict[str, Any]]:
+    """rule_tasks() beyond the expansion window only: inside it the tasks already exist."""
+    start = max(d1, today + timedelta(days=EXPAND_DAYS))
+    return rule_tasks(start, d2, family_id, member_id) if start <= d2 else []
+
+
 # ------------------------------------------------------------------
 # Отметки привычек
 # ------------------------------------------------------------------

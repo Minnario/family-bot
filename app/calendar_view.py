@@ -24,7 +24,7 @@ from html import escape
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.config import AGENT, current_mode
-from db import connect
+from db import connect, rule_tasks_after_window
 
 BLOCK_LABEL = {"work": ("💼", "работа"), "school": ("🏫", "школа"), "other": ("⏳", "занят")}
 
@@ -197,7 +197,9 @@ def render_range(family_id: int, d1: date, d2: date, today: date, ru: bool = Tru
     if d2 < d1:
         d2 = d1
 
-    tasks = store.tasks_between(family_id, d1, d2, member_id)
+    # Weekly series stay visible beyond the two-week expansion window (17.12).
+    tasks = list(store.tasks_between(family_id, d1, d2, member_id)) + \
+        rule_tasks_after_window(d1, d2, today, family_id, member_id)
     undated_rows = store.undated_tasks(family_id, member_id)
     dailies = [t for t in undated_rows if t["list"] == "daily"]
     backlog = [t for t in undated_rows if t["list"] != "daily"]

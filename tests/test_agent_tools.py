@@ -10,7 +10,7 @@
 """
 
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -278,6 +278,16 @@ b1 = run(vova, "create_task", title="косить траву")
 b2 = run(vova, "create_task", title="Косить траву")
 check("дело без даты второй раз — тоже не дублируется",
       b2.get("existing") and b2["task"]["id"] == b1["task"]["id"], b2)
+
+print("\nSeries visible a month ahead (17.12)")
+r = run(vova, "create_series", title="бассейн", weekdays=[5], member="Сева", hour=10,
+        part_of_day="morning")
+end = (vova.today + timedelta(days=30)).isoformat()
+cal_ = run(vova, "list_calendar", date_from=vova.today.isoformat(), date_to=end)
+got = [(d["date"], t.get("planned_by_series", False)) for d in cal_["days"] for t in d["tasks"]
+       if t["title"] == "бассейн"]
+check("every Saturday of the month: near ones are tasks, far ones come from the rule",
+      len(got) >= 4 and any(p for _, p in got) and not got[0][1], got)
 
 print()
 if failures:
