@@ -380,6 +380,32 @@ async def _rerender(query, chat_id: int, family_id: Optional[int] = None) -> Non
         query.edit_message_text(text, parse_mode="HTML", reply_markup=kb))
 
 
+def _edit_refusal(family_id: int, user_id: Optional[int]) -> Optional[str]:
+    """
+    Why this person may not press a task/rule button here, or None if they may.
+
+    Agent mode: the presser must be a member of the chat's family (linked
+    via «Кто ты?») and be the owner or have can_edit_tasks — spec, «Семья»:
+    «Менять и удалять дела — только взрослые». Before the fix anyone who
+    could see a summary could close, move or delete anything.
+
+    Legacy mode keeps the old behaviour: the old bot never linked
+    Telegram users to members, so there is nobody to check. The family
+    check (task belongs to the chat's family) still applies.
+    """
+    if current_mode() != AGENT:
+        return None
+    from agent import store
+    member = store.member_by_telegram(user_id) if user_id is not None else None
+    if member is None:
+        return "Сначала напиши что-нибудь боту и выбери себя"
+    if member["family_id"] != family_id:
+        return "Эти кнопки — для участников этой семьи"
+    if not (member["is_owner"] or member["can_edit_tasks"]):
+        return "Менять дела тебе пока нельзя — попроси владельца семьи."
+    return None
+
+
 async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     data = query.data or ""
@@ -494,6 +520,10 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         family_id = await asyncio.to_thread(resolve_family, chat, query.from_user.id)
         if family_id is None:
             await _answer(query, NO_FAMILY)
+            return
+        refusal = await asyncio.to_thread(_edit_refusal, family_id, query.from_user.id)
+        if refusal:
+            await _answer(query, refusal)
             return
 
         if action == "done":

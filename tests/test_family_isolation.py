@@ -372,7 +372,46 @@ def group_legacy_messages():
         handle.parse = real
 
 
-GROUPS = [group_summaries, group_startup, group_buttons_family, group_legacy_messages]
+# ------------------------------------------------------------------
+# 3. Buttons: who may press them
+# ------------------------------------------------------------------
+
+SEVA_TG, STRANGER_TG = 9003, 4242
+
+
+async def group_button_rights():
+    os.environ["MODE"] = "agent"
+    print("\nButton rights, MODE=agent")
+    cases = [("Сева (family 1, no can_edit_tasks)", SEVA_TG),
+             ("a Telegram user not linked to any member", STRANGER_TG),
+             ("Anna (family 2) in family 1's chat", ANNA_TG)]
+    for who, user in cases:
+        for data in ("done:{t}", "pto:{t}:1", "cancel:{t}", "hmark:{d}", "tpl_off:{r}",
+                     "tpl_del:{r}"):
+            reset()
+            with connect() as c:
+                c.execute("UPDATE members SET telegram_user_id = %s WHERE name = 'Сева'",
+                          (SEVA_TG,))
+            d = data.format(t=task_id("F1-today"), d=task_id("F1-daily"), r=rule("F1-rule")["id"])
+            before = snapshot()
+            q = await press(d, CHAT1, user, "🔁 x" if d.startswith("hmark") else "☀️ x")
+            check(f"{who} presses «{d}»: nothing changed, told why",
+                  snapshot() == before and q.answers and q.answers[-1], q.answers)
+    reset()
+    q = await press(f"done:{task_id('F1-today')}", CHAT1, VOVA_TG)
+    check("owner Вова still closes the task", status("F1-today") == "done", q.answers)
+
+    os.environ["MODE"] = "legacy"
+    print("\nButton rights, MODE=legacy (no members linked in the old bot)")
+    reset()
+    q = await press(f"done:{task_id('F1-today')}", CHAT1, STRANGER_TG)
+    check("legacy: anyone in family 1's chat closes its task, as before",
+          status("F1-today") == "done", q.answers)
+    reset()
+
+
+GROUPS = [group_summaries, group_startup, group_buttons_family, group_legacy_messages,
+          group_button_rights]
 
 
 async def main():
