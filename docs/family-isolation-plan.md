@@ -149,3 +149,15 @@ Line numbers are from commit `e6dea5b` (branch `agent`), before any fix.
 7. **Agent daypart pings** now go per family every minute inside 12:00–12:10
    and 17:00–17:10 (family time zone), skipping the family's quiet hours.
    Before: one job at exactly 12:00/17:00 Dublin. Same chat for family 1.
+8. **Review 🟠1 — rollout of button rights.** In agent mode a family 1
+   member who never picked «Кто ты?» (no `telegram_user_id`) or has no
+   `can_edit_tasks` can no longer press ✅/⏰/✖. Before switching the server,
+   check `SELECT name, telegram_user_id, can_edit_tasks, is_owner FROM members
+   WHERE family_id = 1;` — everyone who uses buttons must be linked and allowed.
+9. **Review 🟠2 — other chats.** Only linked chats (the `.env` group) and
+   private chats of linked members are served. A second group or a private
+   chat in legacy mode now gets «Этот чат не привязан к семье.» If the family
+   uses another chat, it must be added to `family_chats` first.
+
+Review 🟡3 (default logged on every start) and 🟡4 (clarify memory keyed by
+message only, harmless: family is checked after) — left as they are.
