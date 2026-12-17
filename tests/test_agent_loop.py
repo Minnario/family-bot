@@ -297,8 +297,8 @@ print("\nПоказать календарь")
 m = FakeModel(call("show_calendar", date_from="2027-01-15", date_to="2027-01-16"),
               say("Вот календарь."))
 r = L.handle_agent_message("календарь весь", CHAT, user_id=VOVA_TG, client=m)
-check("календарь нарисован кодом под ответом модели",
-      r.text.startswith("Вот календарь.") and "<b>Пт 15.01</b>" in r.text
+check("календарь нарисован кодом, текста модели нет",
+      r.text.startswith("<b>Пт 15.01</b>") and "<b>Пт 15.01</b>" in r.text
       and "12:00–20:00  💼 Вова — работа" in r.text, r.text[:300])
 hist = sql("SELECT content FROM agent_messages WHERE role = 'assistant' ORDER BY id DESC LIMIT 1")[0]["content"]
 check("в истории — отметка, а не весь календарь", "[calendar 2027-01-15..2027-01-16 shown" in hist
@@ -310,6 +310,17 @@ m = FakeModel(call("show_calendar", date_from="2027-01-15", date_to="2027-01-16"
 r = L.handle_agent_message("Сводка на эту неделю", CHAT, user_id=VOVA_TG, client=m)
 check("просили сводку — длинного текста модели нет, только календарь (15.12)",
       r.text.startswith("<b>Пт 15.01</b>") and "Теперь всё создано" not in r.text, r.text[:200])
+m = FakeModel(call("show_calendar", date_from="2027-01-15", date_to="2027-01-16"),
+              say("Сводка на неделю 14–20.12 ниже."))
+r = L.handle_agent_message("Сводка на эту неделю", CHAT, user_id=VOVA_TG, client=m)
+check("только смотрели — даже короткой строки нет (17.12)",
+      r.text.startswith("<b>Пт 15.01</b>") and "Сводка на неделю" not in r.text, r.text[:120])
+m = FakeModel(call("create_task", title="ёлка", date="2027-01-15", hour=10, part_of_day="morning"),
+              call("show_calendar", date_from="2027-01-15", date_to="2027-01-16"),
+              say("Записал ёлку."))
+r = L.handle_agent_message("ёлка 15.01 в 10 утра и покажи календарь", CHAT, user_id=VOVA_TG, client=m)
+check("записал и показал — одна короткая строка остаётся",
+      r.text.startswith("Записал ёлку.") and "<b>Пт 15.01</b>" in r.text, r.text[:120])
 check("короткая строка остаётся, длинная и многострочная — нет",
       L.short_line("В четверг пересечение.") == "В четверг пересечение."
       and L.short_line("а\nб") == "" and L.short_line("x" * 200) == "")

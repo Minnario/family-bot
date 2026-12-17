@@ -132,6 +132,10 @@ def done_note(tool: str, out: Dict[str, Any]) -> str:
     return f"{tag} #{task['id']} «{task['title']}» {when}, {task.get('member', 'Family')}"
 
 
+# Инструменты, которые только смотрят: после них текст рядом с календарём не нужен.
+LOOK_ONLY = {"get_family", "list_calendar", "show_calendar", "find_tasks",
+             "find_free_slots", "free_time"}
+
 SHORT_LINE_MAX = 150
 
 
@@ -662,10 +666,12 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
 
     markup = confirm_markup(res.actions, ru)
     # Просили сводку — даём сводку (Вова, 15.12: перед календарём шли
-    # абзацы «теперь всё создано…»). Остаётся одна короткая строка, а
-    # длинный текст уходит, если нет вопроса с кнопками.
+    # абзацы «теперь всё создано…»; 17.12: «Сводка на неделю 14–20.12
+    # ниже…»). Если только смотрели — текста модели нет вовсе; если ещё
+    # что-то меняли — одна короткая строка. Вопрос с кнопками остаётся.
     if res.calendars and not res.actions and not res.proposals:
-        reply = short_line(reply)
+        changed = [c for c in res.calls if c["ok"] and c["tool"] not in LOOK_ONLY]
+        reply = short_line(reply) if changed else ""
     # Модель обещает кнопку ✅, а подтверждения нет (инструмент вернул
     # ошибку) — говорим честно, иначе человек ищет несуществующую кнопку
     # (agent_eval 14.12, №17).
