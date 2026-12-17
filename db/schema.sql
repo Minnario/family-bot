@@ -533,6 +533,11 @@ ALTER TABLE tasks
 
 CREATE INDEX idx_tasks_family_due ON tasks (family_id, date)
     WHERE status = 'pending';
+
+-- Every pause belongs to a family (migration 012): a system-wide pause
+-- used to pause every family.
+ALTER TABLE pauses
+    ADD COLUMN family_id INTEGER NOT NULL REFERENCES families(id) ON DELETE CASCADE;
 CREATE INDEX idx_tasks_member ON tasks (member_id, date)
     WHERE status = 'pending';
 
@@ -543,9 +548,9 @@ CREATE INDEX idx_tasks_member ON tasks (member_id, date)
 -- Старый код знает только assignee, агент — только member_id.
 -- Триггер дописывает недостающее, чтобы обе версии видели одно и то же.
 --
--- Семья без явного family_id — семья участника, а у дела дома без
--- участника — первая семья. Это нужно только старому коду: у него
--- семья одна. Агент family_id передаёт всегда.
+-- Семья без явного family_id — семья участника. Without a member the
+-- row is refused (migration 012): the old "first family" fallback put
+-- another family's tasks into family 1.
 
 CREATE FUNCTION sync_owner() RETURNS trigger AS $$
 BEGIN
@@ -565,12 +570,12 @@ BEGIN
         END IF;
     END IF;
 
+    IF NEW.family_id IS NULL AND NEW.member_id IS NOT NULL THEN
+        NEW.family_id := (SELECT family_id FROM members WHERE id = NEW.member_id);
+    END IF;
     IF NEW.family_id IS NULL THEN
-        IF NEW.member_id IS NOT NULL THEN
-            NEW.family_id := (SELECT family_id FROM members WHERE id = NEW.member_id);
-        ELSE
-            NEW.family_id := (SELECT id FROM families ORDER BY id LIMIT 1);
-        END IF;
+        RAISE EXCEPTION 'family_id is required for %', TG_TABLE_NAME
+            USING ERRCODE = 'not_null_violation';
     END IF;
 
     RETURN NEW;

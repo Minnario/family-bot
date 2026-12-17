@@ -358,7 +358,8 @@ def tasks_for_range(start: date, end: date, family_id: int) -> List[Dict[str, An
 _NOT_PAUSED = """
     NOT EXISTS (
         SELECT 1 FROM pauses p
-         WHERE (p.starts_on <= CURRENT_DATE)
+         WHERE p.family_id = t.family_id   -- a pause never crosses families (migration 012)
+           AND (p.starts_on <= CURRENT_DATE)
            AND (p.ends_on IS NULL OR p.ends_on >= CURRENT_DATE)
            AND (
                 (p.scope_person IS NULL AND p.task_id IS NULL)  -- вся система
