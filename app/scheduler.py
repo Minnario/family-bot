@@ -153,22 +153,36 @@ async def family_digests(bot, now_utc: Optional[datetime] = None) -> int:
 
     sent = 0
     for fam in store.main_chats():
-        tz = ZoneInfo(fam["timezone"])
-        now = (now_utc.astimezone(tz) if now_utc else datetime.now(tz))
-        minutes = now.hour * 60 + now.minute
-        for kind, at, build in (("morning", fam["morning_digest"], build_morning),
-                                ("evening", fam["evening_digest"], build_evening)):
-            if at is None:
-                continue                      # сводка выключена
-            start = at.hour * 60 + at.minute
-            if not start <= minutes < start + DIGEST_GRACE_MIN:
-                continue
-            if not store.claim_digest(fam["id"], kind, now.date()):
-                continue
-            text, kb = build(now.date(), fam["id"])
-            await bot.send_message(fam["chat_id"], text, parse_mode="HTML", reply_markup=kb)
-            log.info("сводка %s семье %s отправлена", kind, fam["id"])
-            sent += 1
+        # One family's error (bad data, Telegram refusing its chat) must
+        # not stop the others: before, an exception ended the whole loop.
+        try:
+            sent += await _family_digest(bot, fam, now_utc)
+        except Exception:
+            log.exception("сводка семьи %s не отправлена", fam["id"])
+    return sent
+
+
+async def _family_digest(bot, fam: Dict[str, Any], now_utc: Optional[datetime]) -> int:
+    from zoneinfo import ZoneInfo
+    from agent import store
+
+    sent = 0
+    tz = ZoneInfo(fam["timezone"])
+    now = (now_utc.astimezone(tz) if now_utc else datetime.now(tz))
+    minutes = now.hour * 60 + now.minute
+    for kind, at, build in (("morning", fam["morning_digest"], build_morning),
+                            ("evening", fam["evening_digest"], build_evening)):
+        if at is None:
+            continue                      # сводка выключена
+        start = at.hour * 60 + at.minute
+        if not start <= minutes < start + DIGEST_GRACE_MIN:
+            continue
+        if not store.claim_digest(fam["id"], kind, now.date()):
+            continue
+        text, kb = build(now.date(), fam["id"])
+        await bot.send_message(fam["chat_id"], text, parse_mode="HTML", reply_markup=kb)
+        log.info("сводка %s семье %s отправлена", kind, fam["id"])
+        sent += 1
     return sent
 
 
@@ -182,56 +196,77 @@ async def family_reminders(bot, now_utc: Optional[datetime] = None) -> int:
     23:00–07:00) — ни одного сообщения; дневной сон ребёнка тихими
     часами не считается — он не правило семьи, а дело.
     """
-    from zoneinfo import ZoneInfo
-
-    import calendar_view as cal
-    from agent import reminders as R
     from agent import store
-    from agent.timecalc import DEFAULT_QUIET, inside, to_min
-    from db import tasks_timed_on
 
     sent = 0
     for fam in store.main_chats():
-        tz = ZoneInfo(fam["timezone"])
-        now = now_utc.astimezone(tz) if now_utc else datetime.now(tz)
-        day, minute = now.date(), now.hour * 60 + now.minute + now.second / 60
-        quiet = [(to_min(r["time_start"]), to_min(r["time_end"]))
-                 for r in store.rules(fam["id"])
-                 if r["kind"] == "quiet_hours" and r["member_id"] is None] or [DEFAULT_QUIET]
-        if any(inside(int(minute), s, e) for s, e in quiet):
+        # Each family separately: an error in one must not stop the others.
+        try:
+            sent += await _family_reminders_one(bot, fam, now_utc)
+        except Exception:
+            log.exception("напоминания семьи %s не отправлены", fam["id"])
+    return sent
+
+
+def _family_now(fam: Dict[str, Any], now_utc: Optional[datetime]) -> datetime:
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo(fam["timezone"])
+    return now_utc.astimezone(tz) if now_utc else datetime.now(tz)
+
+
+def _family_quiet(fid: int, minute: float) -> bool:
+    """Inside this family's own quiet hours (its rule, else the default)."""
+    from agent import store
+    from agent.timecalc import DEFAULT_QUIET, inside, to_min
+    quiet = [(to_min(r["time_start"]), to_min(r["time_end"]))
+             for r in store.rules(fid)
+             if r["kind"] == "quiet_hours" and r["member_id"] is None] or [DEFAULT_QUIET]
+    return any(inside(int(minute), s, e) for s, e in quiet)
+
+
+async def _family_reminders_one(bot, fam: Dict[str, Any], now_utc: Optional[datetime]) -> int:
+    import calendar_view as cal
+    from agent import reminders as R
+    from agent import store
+    from agent.timecalc import to_min
+    from db import tasks_timed_on
+
+    sent = 0
+    now = _family_now(fam, now_utc)
+    day, minute = now.date(), now.hour * 60 + now.minute + now.second / 60
+    if _family_quiet(fam["id"], minute):
+        return 0
+    prefs = store.reminder_prefs(fam["id"])
+    chat = fam["chat_id"]
+    for t in await asyncio.to_thread(tasks_timed_on, day, fam["id"]):
+        leads = R.leads_for(prefs, t["member_id"], R.applies_to(t["time_end"]))
+        lead = R.due_lead(to_min(t["time_start"]) - minute, leads)
+        if lead is None:
             continue
-        prefs = store.reminder_prefs(fam["id"])
-        chat = fam["chat_id"]
+        kind = R.kind_name(lead)
+        if reminder_sent(t["id"], kind, day):
+            continue
+        text, kb = build_reminder(t, kind)
+        msg = await bot.send_message(chat, text, parse_mode="HTML", reply_markup=kb)
+        record_reminder(t["id"], chat, msg.message_id, kind, day)
+        sent += 1
+        log.info("напоминание %s по задаче #%s", kind, t["id"])
 
-        for t in await asyncio.to_thread(tasks_timed_on, day, fam["id"]):
-            leads = R.leads_for(prefs, t["member_id"], R.applies_to(t["time_end"]))
-            lead = R.due_lead(to_min(t["time_start"]) - minute, leads)
-            if lead is None:
-                continue
-            kind = R.kind_name(lead)
-            if reminder_sent(t["id"], kind, day):
-                continue
-            text, kb = build_reminder(t, kind)
-            msg = await bot.send_message(chat, text, parse_mode="HTML", reply_markup=kb)
-            record_reminder(t["id"], chat, msg.message_id, kind, day)
-            sent += 1
-            log.info("напоминание %s по задаче #%s", kind, t["id"])
-
-        # Смены, школа, «занят» — по настройке для промежутков (по
-        # умолчанию за час). Школа детей — тоже: родителям выходить.
-        for b in cal.blocks_on(day, cal.blocks_for_range(day, day, fam["id"])):
-            leads = R.leads_for(prefs, b["member_id"], "range")
-            lead = R.due_lead(to_min(b["time_start"]) - minute, leads)
-            if lead is None:
-                continue
-            kind = R.kind_name(lead)
-            if store.block_reminder_sent(b["id"], kind, day):
-                continue
-            text = f"{R.label(kind)}: {cal.block_line(b)}"
-            msg = await bot.send_message(chat, text, parse_mode="HTML")
-            store.record_block_reminder(b["id"], kind, day, chat, msg.message_id)
-            sent += 1
-            log.info("напоминание %s по смене #%s", kind, b["id"])
+    # Смены, школа, «занят» — по настройке для промежутков (по
+    # умолчанию за час). Школа детей — тоже: родителям выходить.
+    for b in cal.blocks_on(day, cal.blocks_for_range(day, day, fam["id"])):
+        leads = R.leads_for(prefs, b["member_id"], "range")
+        lead = R.due_lead(to_min(b["time_start"]) - minute, leads)
+        if lead is None:
+            continue
+        kind = R.kind_name(lead)
+        if store.block_reminder_sent(b["id"], kind, day):
+            continue
+        text = f"{R.label(kind)}: {cal.block_line(b)}"
+        msg = await bot.send_message(chat, text, parse_mode="HTML")
+        store.record_block_reminder(b["id"], kind, day, chat, msg.message_id)
+        sent += 1
+        log.info("напоминание %s по смене #%s", kind, b["id"])
     return sent
 
 
@@ -276,9 +311,13 @@ async def timed_reminders(bot, chat_id: int, now: Optional[datetime] = None) -> 
     now = now or datetime.now(TZ)
     if is_quiet(now):
         return 0
+    fid = family_by_chat(chat_id)
+    if fid is None:
+        log.error("напоминания: чат %s не привязан к семье — не отправлены", chat_id)
+        return 0
 
     sent = 0
-    for t in tasks_timed_today(now):
+    for t in tasks_timed_today(now, fid):
         left = (datetime.combine(now.date(), t["time_start"]) -
                 datetime.combine(now.date(), now.time()))
         stage = due_stage(left.total_seconds() / 60)
@@ -301,12 +340,24 @@ async def timed_reminders(bot, chat_id: int, now: Optional[datetime] = None) -> 
 
 async def daypart_reminders(bot, chat_id: int, daypart_name: str,
                             now: Optional[datetime] = None) -> int:
-    """Один пинг в начале части дня для задач без точного времени."""
+    """Один пинг в начале части дня для задач без точного времени.
+
+    Legacy mode: tasks of the family of chat_id only. Agent mode uses
+    family_dayparts() instead: every family to its own chat."""
     now = now or datetime.now(TZ)
     if is_quiet(now):
         return 0
+    fid = family_by_chat(chat_id)
+    if fid is None:
+        log.error("пинг на %s: чат %s не привязан к семье — не отправлен",
+                  daypart_name, chat_id)
+        return 0
+    return await _daypart_ping(bot, chat_id, daypart_name, now, fid)
 
-    tasks = [t for t in tasks_daypart_now(now, daypart_name)
+
+async def _daypart_ping(bot, chat_id: int, daypart_name: str, now: datetime,
+                        fid: int) -> int:
+    tasks = [t for t in tasks_daypart_now(now, daypart_name, fid)
              if not reminder_sent(t["id"], "timed", now.date())]
     if not tasks:
         return 0
@@ -326,6 +377,34 @@ async def daypart_reminders(bot, chat_id: int, daypart_name: str,
 
     log.info("напоминание на %s: %d задач", label, len(tasks))
     return len(tasks)
+
+
+async def family_dayparts(bot, now_utc: Optional[datetime] = None) -> int:
+    """
+    Daypart pings in agent mode: each family to its own main chat, at the
+    start of the part of day in the family's own time zone, never in its
+    quiet hours. Before, one job sent every family's tasks to the .env chat.
+
+    Checked every minute; the ping goes in the first DIGEST_GRACE_MIN
+    minutes of the part of day. reminder_sent() stops repeats.
+    """
+    from agent import store
+
+    sent = 0
+    for fam in store.main_chats():
+        try:
+            now = _family_now(fam, now_utc)
+            minutes = now.hour * 60 + now.minute
+            for name, start in DAYPART_START.items():
+                begin = start.hour * 60 + start.minute
+                if not begin <= minutes < begin + DIGEST_GRACE_MIN:
+                    continue
+                if _family_quiet(fam["id"], minutes):
+                    continue
+                sent += await _daypart_ping(bot, fam["chat_id"], name, now, fam["id"])
+        except Exception:
+            log.exception("пинг на часть дня семье %s не отправлен", fam["id"])
+    return sent
 
 
 async def expand_week_templates(bot=None, now: Optional[datetime] = None) -> int:
@@ -404,10 +483,15 @@ def register_jobs(app, chat_id: int) -> None:
     jq.run_once(lambda ctx: expand_week_templates(ctx.bot), when=10,
                 name="expand_now")
 
-    for name, start in DAYPART_START.items():
-        jq.run_daily(
-            lambda ctx, n=name: daypart_reminders(ctx.bot, chat_id, n),
-            time=start.replace(tzinfo=TZ), name=f"daypart_{name}")
+    if agent_mode:
+        # Every family to its own chat, in its own time zone and quiet hours.
+        jq.run_repeating(lambda ctx: family_dayparts(ctx.bot),
+                         interval=POLL_INTERVAL, first=40, name="dayparts")
+    else:
+        for name, start in DAYPART_START.items():
+            jq.run_daily(
+                lambda ctx, n=name: daypart_reminders(ctx.bot, chat_id, n),
+                time=start.replace(tzinfo=TZ), name=f"daypart_{name}")
 
     log.info("расписание: сводки %s, проверка задач каждые %d сек, "
              "напоминания: %s, развёртка правил в %s на %d дней",

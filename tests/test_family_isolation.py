@@ -91,8 +91,8 @@ def status(title):
 
 def leaks(text, fid):
     """Titles of the OTHER family found in a text meant for family fid."""
-    other = F[OTHER[fid]]
-    return [w for w in (text or "").replace("<", " ").split() if w.startswith(other + "-")]
+    import re
+    return re.findall(F[OTHER[fid]] + r"-\w+", text or "")
 
 
 def reset():
@@ -100,7 +100,7 @@ def reset():
     from db import expand_templates
     with connect() as c:
         c.execute("TRUNCATE tasks, task_templates, habit_marks, blocks, family_chats, "
-                  "reminders, block_reminders, digest_log RESTART IDENTITY CASCADE")
+                  "reminders, block_reminders, digest_log, family_rules RESTART IDENTITY CASCADE")
     seed()
     expand_templates(TODAY)
 
@@ -410,8 +410,138 @@ async def group_button_rights():
     reset()
 
 
+# ------------------------------------------------------------------
+# 4. Scheduler
+# ------------------------------------------------------------------
+
+class FakeBot:
+    def __init__(self, fail_chat=None):
+        self.sent, self.fail_chat = [], fail_chat
+
+    async def send_message(self, chat_id, text, **kw):
+        if chat_id == self.fail_chat:
+            raise RuntimeError("Telegram said no")
+        self.sent.append((chat_id, text))
+        return NS(message_id=len(self.sent))
+
+
+def local(h, m, s=30):
+    return datetime(TODAY.year, TODAY.month, TODAY.day, h, m, s, tzinfo=TZ)
+
+
+def by_chat(bot):
+    out = {}
+    for chat, text in bot.sent:
+        out.setdefault(chat, []).append(text)
+    return out
+
+
+async def group_scheduler():
+    import scheduler
+    from agent import store
+    from datetime import timezone
+
+    print("\nScheduler, legacy jobs (bound to the .env chat)")
+    for fid, chat in ((1, CHAT1), (2, CHAT2)):
+        reset()
+        b = FakeBot()
+        await scheduler.timed_reminders(b, chat, local(14, 50))
+        text = " ".join(t for _, t in b.sent)
+        check(f"legacy timed reminders to family {fid} chat: only its tasks",
+              F[fid] + "-timed" in text and not leaks(text, fid), b.sent)
+        b = FakeBot()
+        await scheduler.daypart_reminders(b, chat, "evening", local(17, 0))
+        text = " ".join(t for _, t in b.sent)
+        check(f"legacy evening ping to family {fid} chat: only its tasks",
+              F[fid] + "-evening" in text and not leaks(text, fid), b.sent)
+        for digest in (scheduler.morning_digest, scheduler.evening_digest):
+            b = FakeBot()
+            await digest(b, chat, local(8, 0))
+            text = " ".join(t for _, t in b.sent)
+            check(f"legacy {digest.__name__} to family {fid} chat: only its data",
+                  text and not leaks(text, fid), text[:200])
+    b = FakeBot()
+    await scheduler.timed_reminders(b, STRANGER_CHAT, local(14, 50))
+    await scheduler.daypart_reminders(b, STRANGER_CHAT, "evening", local(17, 0))
+    check("legacy jobs for an unlinked chat send nothing", not b.sent, b.sent)
+
+    print("\nScheduler, agent mode: every family separately")
+    reset()
+    with connect() as c:
+        c.execute("INSERT INTO family_rules (family_id, kind, time_start, time_end) "
+                  "VALUES (2, 'quiet_hours', '16:30', '18:00')")
+    b = FakeBot()
+    sent = await scheduler.family_dayparts(b, local(17, 0).astimezone(timezone.utc)) \
+        if hasattr(scheduler, "family_dayparts") else None
+    got = by_chat(b)
+    check("agent evening ping: family 1 gets its own tasks in its own chat",
+          sent is not None and "F1-evening" in " ".join(got.get(CHAT1, []))
+          and not leaks(" ".join(got.get(CHAT1, [])), 1), got)
+    check("agent evening ping: family 2 in its quiet hours gets nothing",
+          sent is not None and not got.get(CHAT2), got)
+
+    class App:
+        def __init__(self):
+            self.job_queue = self
+            self.names = []
+
+        def run_daily(self, cb, time=None, name=None):
+            self.names.append(name)
+
+        def run_repeating(self, cb, interval=None, first=None, name=None):
+            self.names.append(name)
+
+        def run_once(self, cb, when=None, name=None):
+            self.names.append(name)
+
+    os.environ["MODE"] = "agent"
+    app = App()
+    scheduler.register_jobs(app, CHAT1)
+    check("agent mode: no daypart job bound to the .env chat",
+          not [n for n in app.names if n and n.startswith("daypart_")], app.names)
+
+    print("\nScheduler: one family's error does not stop the others")
+    reset()
+    real_rules = store.rules
+
+    def broken_rules(fid):
+        if fid == 1:
+            raise RuntimeError("broken family 1")
+        return real_rules(fid)
+    store.rules = broken_rules
+    try:
+        b = FakeBot()
+        try:
+            await scheduler.family_reminders(b, local(14, 50).astimezone(timezone.utc))
+        except RuntimeError:
+            pass
+        check("family 1 fails in reminders → family 2 still gets its reminder",
+              "F2-timed" in " ".join(by_chat(b).get(CHAT2, [])), b.sent)
+    finally:
+        store.rules = real_rules
+
+    reset()
+    b = FakeBot(fail_chat=CHAT1)
+    try:
+        await scheduler.family_digests(b, local(8, 1).astimezone(timezone.utc))
+    except RuntimeError:
+        pass
+    check("Telegram refuses family 1's digest → family 2 still gets its digest",
+          by_chat(b).get(CHAT2), b.sent)
+
+    reset()
+    b = FakeBot(fail_chat=CHAT1)
+    if hasattr(scheduler, "family_dayparts"):
+        try:
+            await scheduler.family_dayparts(b, local(17, 0).astimezone(timezone.utc))
+        except RuntimeError:
+            pass
+    check("Telegram refuses family 1's ping → family 2 still gets its ping",
+          "F2-evening" in " ".join(by_chat(b).get(CHAT2, [])), b.sent)
+
+
 GROUPS = [group_summaries, group_startup, group_buttons_family, group_legacy_messages,
-          group_button_rights]
+          group_button_rights, group_scheduler]
 
 
 async def main():

@@ -107,6 +107,16 @@ Line numbers are from commit `e6dea5b` (branch `agent`), before any fix.
   luck: the `sync_owner()` trigger puts such a task into the FIRST family,
   and family 1 is first. Now `family_id` is written explicitly.
 
+- Group 4: the legacy timed reminder test passed before the fix — the
+  test was wrong, not the code. Helper `leaks()` split text on spaces and
+  missed titles inside `<b>…</b>`. Fixed (regex); groups 1–3 re-run with
+  the stricter helper and still pass.
+- Group 4, agent mode: daypart pings (12:00, 17:00) were one job for the
+  `.env` chat with all families' tasks. Now `family_dayparts()` runs every
+  minute and sends each family's tasks to its own main chat, in its own
+  time zone, skipping its quiet hours. For family 1 the chat and times are
+  the same; the ping can come up to a minute later than before.
+
 ## 4. Decisions for Vova
 
 (filled in during the work, see below)

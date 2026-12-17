@@ -374,7 +374,7 @@ _NOT_PAUSED = """
 _FAMILY = "t.family_id = %(fid)s"
 
 
-def tasks_timed_today(now: datetime) -> List[Dict[str, Any]]:
+def tasks_timed_today(now: datetime, family_id: int) -> List[Dict[str, Any]]:
     """
     Все незакрытые задачи на сегодня с точным временем начала.
 
@@ -410,9 +410,10 @@ def tasks_timed_today(now: datetime) -> List[Dict[str, Any]]:
                    AND t.time_mode IN ('exact', 'range')
                    AND t.time_start IS NOT NULL
                    AND (t.date = %(today)s OR t.list = 'daily')
+                   AND t.family_id = %(fid)s
                    AND {_NOT_PAUSED}
                  ORDER BY t.time_start
-            """, {"today": now.date()})
+            """, {"today": now.date(), "fid": _need_family(family_id)})
             return cur.fetchall()
 
 
@@ -439,7 +440,8 @@ def tasks_timed_on(day: date, family_id: int) -> List[Dict[str, Any]]:
             return cur.fetchall()
 
 
-def tasks_daypart_now(now: datetime, daypart_name: str) -> List[Dict[str, Any]]:
+def tasks_daypart_now(now: datetime, daypart_name: str,
+                      family_id: int) -> List[Dict[str, Any]]:
     """
     Задачи на сегодня с указанной частью дня — для пинга в начале окна.
 
@@ -458,9 +460,10 @@ def tasks_daypart_now(now: datetime, daypart_name: str) -> List[Dict[str, Any]]:
                    AND t.time_mode = 'daypart'
                    AND t.daypart = %(dp)s
                    AND (t.date = %(today)s OR t.list = 'daily')
+                   AND t.family_id = %(fid)s
                    AND {_NOT_PAUSED}
                  ORDER BY t.id
-            """, {"today": now.date(), "dp": daypart_name})
+            """, {"today": now.date(), "dp": daypart_name, "fid": _need_family(family_id)})
             return cur.fetchall()
 
 
