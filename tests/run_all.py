@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """
-Все тесты одной командой. Без сети и без затрат.
+All tests in one command. No network, no cost.
 
     python3 tests/run_all.py
 
-Тесты с базой нужны TEST_DATABASE_URL (база *_test, см. tests/testdb.py).
-Без неё они пропускаются, остальные идут. Боевой прогон на настоящей
-модели (tests/agent_eval.py) сюда не входит: он стоит денег.
+DB tests need TEST_DATABASE_URL (a *_test database, see tests/testdb.py).
+Without it they are skipped and the rest still run, but the run does NOT
+count as passed: it ends with a warning and exit code 2. Review finding 15:
+a run without the database printed "ВСЁ ПРОШЛО" while most agent tests
+never ran, so "all green" could hide broken tools.
+
+Exit codes: 0 = everything ran and passed, 1 = something failed,
+2 = nothing failed but DB tests were skipped.
+
+The real-model run (tests/agent_eval.py) is not part of this: it costs money.
 """
 
 import os
@@ -40,9 +47,17 @@ def main() -> int:
             print("\n".join("    " + x for x in (r.stdout + r.stderr).splitlines()
                             if "✗" in x or "Error" in x or "Traceback" in x))
     if skipped:
-        print(f"— пропущены без TEST_DATABASE_URL: {', '.join(skipped)}")
-    print(f"\n{'ВСЁ ПРОШЛО' if not failed else 'ПРОВАЛЕНО: ' + ', '.join(failed)}")
-    return 1 if failed else 0
+        print(f"\n⚠ ПРОПУЩЕНО {len(skipped)} файлов с тестами базы (нет TEST_DATABASE_URL):")
+        print("\n".join("    " + x for x in skipped))
+        print("  Проверка НЕПОЛНАЯ. Задайте TEST_DATABASE_URL (база *_test) и запустите снова.")
+    if failed:
+        print(f"\nПРОВАЛЕНО: {', '.join(failed)}")
+        return 1
+    if skipped:
+        print("\nНЕ ВСЁ ПРОВЕРЕНО: тесты базы не запускались.")
+        return 2
+    print("\nВСЁ ПРОШЛО")
+    return 0
 
 
 if __name__ == "__main__":
