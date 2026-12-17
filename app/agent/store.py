@@ -212,8 +212,7 @@ def insert_task(fid: int, t: Dict[str, Any]) -> int:
         """, {"fid": fid, **row}).fetchone()["id"]
 
 
-def same_task(fid: int, title: str, lst: str, day: Optional[date],
-              time_start: Any, member_id: Optional[int]) -> Optional[int]:
+def same_task(fid: int, row: Dict[str, Any]) -> Optional[int]:
     """
     Открытое дело с тем же названием, днём, временем и человеком.
     Боевой случай 15.12: модель решила, что прошлые дела «не создались»,
@@ -227,10 +226,16 @@ def same_task(fid: int, title: str, lst: str, day: Optional[date],
                AND list = %(list)s
                AND date IS NOT DISTINCT FROM %(day)s
                AND time_start IS NOT DISTINCT FROM %(ts)s
+               AND time_end IS NOT DISTINCT FROM %(te)s
+               AND daypart IS NOT DISTINCT FROM %(dp)s
+               AND deadline IS NOT DISTINCT FROM %(dl)s
                AND member_id IS NOT DISTINCT FROM %(mid)s
+               AND partner_member_id IS NOT DISTINCT FROM %(pid)s
              ORDER BY id LIMIT 1
-        """, {"fid": fid, "title": title, "list": lst, "day": day,
-              "ts": time_start, "mid": member_id}).fetchone()
+        """, {"fid": fid, "title": row["title"], "list": row["list"], "day": row["date"],
+              "ts": row.get("time_start"), "te": row.get("time_end"),
+              "dp": row.get("daypart"), "dl": row.get("deadline"),
+              "mid": row.get("member_id"), "pid": row.get("partner_member_id")}).fetchone()
     return row["id"] if row else None
 
 
@@ -348,6 +353,14 @@ def take_pending(fid: int, action_id: int, resolution: str) -> Optional[Row]:
             RETURNING *
         """, (resolution, action_id, fid)).fetchone()
         return row
+
+
+def reopen_pending(fid: int, action_id: int) -> None:
+    """Undo take_pending() after a failed action, so it can be confirmed again."""
+    with connect() as c:
+        c.execute("""UPDATE pending_actions SET resolved_at = NULL, resolution = NULL
+                      WHERE id = %s AND family_id = %s AND resolution = 'confirmed'""",
+                  (action_id, fid))
 
 
 def insert_tasks(fid: int, rows: List[Dict[str, Any]]) -> List[int]:

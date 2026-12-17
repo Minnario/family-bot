@@ -461,6 +461,10 @@ def _time_fields(ctx: Ctx, a: Dict[str, Any], day: Optional[date],
     поменяться: время без дня — сегодня.
     """
     if a.get("hour") is None:
+        # "вечером почистить зубы": part of day without a clock time.
+        # It used to be dropped, so the task lost "вечером" (review 17.12).
+        if a.get("part_of_day") in ("morning", "afternoon", "evening"):
+            return ({"time_mode": "daypart", "daypart": a["part_of_day"]}, None, day)
         return ({"time_mode": "allday" if day else "undated"}, None, day)
     c = _clock(ctx, a["hour"], a.get("minute") or 0, a.get("part_of_day"))
     if c["ask"]:
@@ -474,7 +478,8 @@ def _time_fields(ctx: Ctx, a: Dict[str, Any], day: Optional[date],
             # Спрашиваем.
             return ({}, {"ok": False, "ask": f"{fmt(start)} has already passed today. "
                          "Today or tomorrow?", "options": ["today", "tomorrow"]}, day)
-    fields: Dict[str, Any] = {"time_mode": "exact", "time_start": to_time(start)}
+    fields: Dict[str, Any] = {"time_mode": "exact", "time_start": to_time(start),
+                              "time_end": None, "daypart": None}
     if a.get("end_hour") is not None:
         end = int(a["end_hour"]) * 60 + int(a.get("end_minute") or 0)
         if end <= start and end + 720 > start:
@@ -544,8 +549,9 @@ def create_task(ctx: Ctx, title: str, member: Optional[str] = None,
            "partner_member_id": partner["id"] if partner else None,
            "list": lst, "date": day,
            "deadline": date.fromisoformat(deadline) if deadline else None, **fields}
-    same = store.same_task(ctx.family_id, title, lst, day, fields.get("time_start"),
-                           row["member_id"])
+    # Review 17.12, item 5: "brush teeth" in the morning and in the evening
+    # are two tasks, so part of day, end, deadline and partner count too.
+    same = store.same_task(ctx.family_id, row)
     if same:
         return {"ok": True, "existing": True,
                 "task": _task_out(store.get_task(ctx.family_id, same)),
@@ -626,6 +632,14 @@ def update_task(ctx: Ctx, task_id: int, title: Optional[str] = None,
             if ask:
                 return ask
             tf.pop("_warning", None)
+            # Review 17.12, item 1: moving 10:00–12:00 to 15 used to give
+            # 15:00–12:00. A range without a new end keeps its length.
+            if (a.get("end_hour") is None and t["time_start"] and t["time_end"]
+                    and tf.get("time_start")):
+                length = to_min(t["time_end"]) - to_min(t["time_start"])
+                end = to_min(tf["time_start"]) + length
+                if length > 0 and end <= DAY:
+                    tf.update(time_mode="range", time_end=to_time(end))
             fields.update(tf)
         if day is not None and t["list"] != "daily":
             fields.update(date=day, list="scheduled")
@@ -1072,6 +1086,18 @@ def confirm_action(ctx: Ctx, action_id: int) -> Dict[str, Any]:
         return {"ok": False, "error": "already answered or not found"}
     if act["resolution"] == "expired":
         return {"ok": False, "error": "this request has expired — ask again"}
+    # Review 17.12, item 3: the action was marked confirmed before the work.
+    # If the work fails halfway (say on shift 12 of 20), reopen it so a second
+    # ✅ finishes the job. Every kind is safe to repeat: blocks and plan
+    # sessions skip what already exists, cancels skip what is cancelled.
+    try:
+        return _do_action(ctx, act)
+    except Exception:
+        store.reopen_pending(ctx.family_id, act["id"])
+        raise
+
+
+def _do_action(ctx: Ctx, act: Dict[str, Any]) -> Dict[str, Any]:
     p = act["payload"]
     if act["kind"] == "cancel_series":
         n = store.drop_series(ctx.family_id, p["series_id"], ctx.today)
@@ -1099,6 +1125,7 @@ def confirm_action(ctx: Ctx, action_id: int) -> Dict[str, Any]:
 
 
 def decline_action(ctx: Ctx, action_id: int) -> Dict[str, Any]:
+    _need_edit(ctx)                  # review 17.12, item 2: same rights as confirm
     act = store.take_pending(ctx.family_id, int(action_id), "declined")
     return {"ok": act is not None}
 

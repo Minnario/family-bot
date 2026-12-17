@@ -18,7 +18,15 @@ from testdb import fresh_db  # noqa: E402
 
 fresh_db()
 
+from agent import store  # noqa: E402
 from agent import tools as T  # noqa: E402
+from db import connect  # noqa: E402
+
+
+def sql(q, *a):
+    with connect() as c:
+        return c.execute(q, a).fetchall()
+
 
 NOW = datetime(2026, 12, 14, 15, 37)        # понедельник
 MON, TUE, WED = date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 16)
@@ -288,6 +296,53 @@ got = [(d["date"], t.get("planned_by_series", False)) for d in cal_["days"] for 
        if t["title"] == "бассейн"]
 check("every Saturday of the month: near ones are tasks, far ones come from the rule",
       len(got) >= 4 and any(p for _, p in got) and not got[0][1], got)
+
+print("\nReview 17.12: moving keeps the length, same-name tasks differ by part of day")
+r = run(vova, "create_task", title="встреча", day="tomorrow", hour=10, part_of_day="morning",
+        end_hour=12)
+r2 = run(vova, "update_task", task_id=r["task"]["id"], hour=3, part_of_day="afternoon")
+check("10:00–12:00 moved to 15 → 15:00–17:00 (item 1)",
+      r2.get("task", {}).get("time") == "15:00–17:00", r2)
+r3 = run(vova, "update_task", task_id=r["task"]["id"], hour=9, part_of_day="morning",
+         end_hour=9, end_minute=30)
+check("new end given → it wins", r3.get("task", {}).get("time") == "09:00–09:30", r3)
+r = run(vova, "create_task", title="прогулка", day="tomorrow", part_of_day="evening")
+r2 = run(vova, "update_task", task_id=r["task"]["id"], hour=6, part_of_day="evening")
+t_ = store.get_task(1, r["task"]["id"])
+check("exact time clears the old part of day", t_["daypart"] is None
+      and t_["time_start"].hour == 18 and t_["time_end"] is None, dict(t_))
+a = run(vova, "create_task", title="чистить зубы", daily=True, part_of_day="morning")
+b = run(vova, "create_task", title="чистить зубы", daily=True, part_of_day="evening")
+check("brush teeth morning and evening are two tasks (item 5)",
+      a.get("ok") and b.get("ok") and not b.get("existing")
+      and a["task"]["id"] != b["task"]["id"], (a, b))
+
+print("\nReview 17.12: a failed confirmation can be confirmed again (item 3)")
+p = run(vova, "propose_shifts", member="Вова", shifts=[
+    {"date": "2026-12-28", "start": "08:00", "end": "16:00"},
+    {"date": "2026-12-29", "start": "08:00", "end": "16:00"}])
+aid = p["action_id"]
+real_insert, calls_ = store.insert_block, []
+
+
+def flaky(fid, row):
+    calls_.append(row["date"])
+    if len(calls_) == 2:
+        raise RuntimeError("database went away")
+    return real_insert(fid, row)
+
+
+store.insert_block = flaky
+try:
+    T.confirm_action(vova, aid)
+    failed = False
+except RuntimeError:
+    failed = True
+store.insert_block = real_insert
+again = T.confirm_action(vova, aid)
+n = sql("SELECT count(*) AS n FROM blocks WHERE kind='work' AND date IN ('2026-12-28','2026-12-29')")[0]["n"]
+check("second ✅ finishes the job, no duplicates", failed and again.get("ok") and n == 2, (again, n))
+check("third ✅ is 'already answered'", T.confirm_action(vova, aid).get("ok") is False)
 
 print()
 if failures:

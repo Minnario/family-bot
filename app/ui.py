@@ -435,7 +435,12 @@ def _build_period(today: date, days: int, icon: str, heading: str
         if beyond:
             lines += ["", f"<i>После {last.day} {MONTHS_RU[last.month - 1]} "
                           f"ещё {beyond} {plural_tasks(beyond)} — смотри «сводка вся».</i>"]
-        return "\n".join(lines), period_buttons(tasks, today)
+        # Review 17.12, item 14: buttons only for what the text shows —
+        # today's tasks that already started are hidden from the text.
+        nm = _now_min(today)
+        shown = [t for t in tasks
+                 if t["date"] != today or nm is None or cal.task_ahead(t, nm)]
+        return "\n".join(lines), period_buttons(shown, today)
 
     if not tasks:
         return f"{head}\n\nНичего не запланировано.", None

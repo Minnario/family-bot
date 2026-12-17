@@ -504,7 +504,10 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
         results = []
         for b in uses:
             key = b.name + json.dumps(b.input or {}, sort_keys=True, ensure_ascii=False)
-            if key in done_calls:
+            # Review 17.12, item 4: only changes are deduplicated. A look-up
+            # repeated after a change (find_tasks after a cancel) runs again,
+            # otherwise the model sees the old state.
+            if key in done_calls and b.name not in LOOK_ONLY:
                 out = {**done_calls[key], "repeated": "same call already done in this reply"}
                 results.append({"type": "tool_result", "tool_use_id": b.id,
                                 "content": json.dumps(out, ensure_ascii=False, default=str),
@@ -699,6 +702,8 @@ TEXTS.update({
     "declined": ("✖ Отменено, ничего не изменил", "✖ Cancelled, nothing changed"),
     "expired": ("⌛ Подтверждение устарело — попроси ещё раз", "⌛ This has expired — please ask again"),
     "gone": ("Уже отвечено", "Already answered"),
+    "no_rights": ("Менять дела тебе пока нельзя — попроси владельца семьи.",
+                  "You can't change tasks yet — ask the family owner."),
     "pick_first": ("Сначала напиши что-нибудь боту и выбери себя", "Message the bot first and pick yourself"),
     "added": ("добавлено: {n}", "added: {n}"),
     "no_button": ("⚠️ Ничего не добавлено: кнопки подтверждения нет. Повтори, пожалуйста.",
@@ -722,6 +727,8 @@ def on_confirm(chat_id: int, user_id: int, action_id: int, yes: bool,
     if member is None:
         return t("pick_first", ru), False
     ctx = tools.Ctx.build(member["family_id"], member["id"])
+    if not ctx.can_edit():
+        return t("no_rights", ru), False
     try:
         out = (tools.confirm_action(ctx, action_id) if yes
                else tools.decline_action(ctx, action_id))
@@ -754,9 +761,18 @@ def on_confirm(chat_id: int, user_id: int, action_id: int, yes: bool,
 def _resolve_typed(ctx: tools.Ctx, chat_id: int, member: Dict[str, Any],
                    pending: List[Dict[str, Any]], yes: bool, ru: bool, text: str) -> Reply:
     notes = []
+    # Review 17.12, item 2: a typed "yes" from someone without rights used to
+    # raise and leave the person with no reply at all.
+    if not ctx.can_edit():
+        pending = []
+        notes.append(t("no_rights", ru))
     for act in pending:
-        out = (tools.confirm_action(ctx, act["id"]) if yes
-               else tools.decline_action(ctx, act["id"]))
+        try:
+            out = (tools.confirm_action(ctx, act["id"]) if yes
+                   else tools.decline_action(ctx, act["id"]))
+        except tools.ToolError as exc:
+            notes.append(f"⚠️ {exc}")
+            continue
         if not yes:
             notes.append(t("declined", ru))
         elif out.get("ok"):

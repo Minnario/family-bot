@@ -14,6 +14,7 @@ tests/agent_eval.py — он ходит в API и стоит денег.
 """
 
 import asyncio
+import json
 import sys
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -114,7 +115,7 @@ r = L.handle_agent_message("привет", CHAT, user_id=444)
 check("Глебу писать агенту нельзя", r.text == L.t("not_allowed", True), r)
 
 print("\nСоздание дела")
-m = FakeModel(call("create_task", title="врач <b>", member="Сева", date="2027-01-15", hour=15),
+m = FakeModel(call("create_task", title="врач <b>", member="Сева", date="2038-01-15", hour=15),
               say("Записал <b>врач</b> для Севы <script>alert(1)</script>"))
 r = L.handle_agent_message("Севе врач 15 января в 3", CHAT, user_id=VOVA_TG, client=m)
 rows = sql("SELECT title, member_id, date, time_start FROM tasks WHERE title LIKE 'врач%%'")
@@ -170,7 +171,9 @@ check("кнопки ✅ Да / ✖ Нет под ответом", [b.text for b 
 aid = int(btn[0].callback_data.split(":")[1])
 check("до кнопки серия цела", sql("SELECT count(*) AS n FROM tasks WHERE template_id = %s", tpl)[0]["n"] == before > 0)
 note, ok = L.on_confirm(CHAT, 444, aid, True, r.text)
-check("Глеб (без права) подтвердить не может", not ok and "⚠️" in note, note)
+check("Глеб (без права) подтвердить не может", not ok and note == L.t("no_rights", True), note)
+note, ok = L.on_confirm(CHAT, 444, aid, False, r.text)
+check("…и отклонить тоже (review 17.12, item 2)", not ok and note == L.t("no_rights", True), note)
 note, ok = L.on_confirm(CHAT, VOVA_TG, aid, True, r.text)
 check("Вова нажал ✅ — серия удалена", ok and note.startswith("✅")
       and not sql("SELECT 1 FROM task_templates WHERE id = %s", tpl), note)
@@ -230,8 +233,11 @@ class NoModel(FakeModel):
         raise AssertionError("модель не должна вызываться")
 
 
-SH = [{"date": "2027-01-15", "start": "12:00", "end": "20:00"},
-      {"date": "2027-01-16", "start": "07:00", "end": "15:00"}]
+# Fixed future dates (review 17.12, item 18): 2027 dates stopped being in
+# the future in January 2027. 2038 has the same calendar as 2027
+# (15.01 is a Friday), so the weekday checks below stay the same.
+SH = [{"date": "2038-01-15", "start": "12:00", "end": "20:00"},
+      {"date": "2038-01-16", "start": "07:00", "end": "15:00"}]
 m = FakeModel(call("propose_shifts", member="Вова", shifts=SH),
               say("Нашёл 2 смены на следующей неделе. Добавить?"))
 r = L.handle_agent_message("мой график", CHAT, user_id=VOVA_TG, client=m,
@@ -242,15 +248,25 @@ check("список смен с часами выводит код, под ни�
 hist = sql("SELECT content FROM agent_messages WHERE role = 'assistant' ORDER BY id DESC LIMIT 1")[0]["content"]
 check("список — и в истории агента", "Пт 15.01  12:00–20:00" in hist, hist)
 r = L.handle_agent_message("да, добавь", CHAT, user_id=VOVA_TG, client=NoModel())
-blocks = sql("SELECT date FROM blocks WHERE kind = 'work' AND date >= '2027-01-01' ORDER BY date")
+blocks = sql("SELECT date FROM blocks WHERE kind = 'work' AND date >= '2038-01-01' ORDER BY date")
 check("«да, добавь» текстом — код подтвердил сам, без модели",
-      r.text.startswith("✅") and [str(b["date"]) for b in blocks] == ["2027-01-15", "2027-01-16"],
+      r.text.startswith("✅") and [str(b["date"]) for b in blocks] == ["2038-01-15", "2038-01-16"],
       (r.text, blocks))
 m = FakeModel(say("Хорошо."))
 L.handle_agent_message("да", CHAT, user_id=VOVA_TG, client=m)
 check("следующее «да» без вопроса — уходит модели", len(m.requests) == 1)
-m = FakeModel(call("propose_shifts", member="Вова", shifts=[{"date": "2027-01-20", "start": "08:00", "end": "16:00"},
-                                                          {"date": "2027-01-21", "start": "08:00", "end": "16:00"}]),
+
+m = FakeModel(call("propose_shifts", member="Вова", shifts=[{"date": "2038-01-25", "start": "08:00", "end": "16:00"},
+                                                          {"date": "2038-01-26", "start": "08:00", "end": "16:00"}]),
+              say("2 смены. Добавить?"))
+L.handle_agent_message("график", CHAT, user_id=VOVA_TG, client=m, attachments=[("image/png", PNG)])
+L.on_pick_member(CHAT, 557, 3, True)                  # Сева: may write, may not edit
+r = L.handle_agent_message("да", CHAT, user_id=557, client=FakeModel())
+check("«да» текстом без права — бот отвечает, а не молчит (review 17.12, item 2)",
+      r.text == L.t("no_rights", True)
+      and not sql("SELECT 1 FROM blocks WHERE date = '2038-01-25'"), r.text)
+m = FakeModel(call("propose_shifts", member="Вова", shifts=[{"date": "2038-01-20", "start": "08:00", "end": "16:00"},
+                                                          {"date": "2038-01-21", "start": "08:00", "end": "16:00"}]),
               say("2 смены. Добавить?"))
 L.handle_agent_message("ещё график", CHAT, user_id=VOVA_TG, client=m, attachments=[("image/png", PNG)])
 m = FakeModel(say("Понял, поправлю субботу."))
@@ -260,21 +276,21 @@ m = FakeModel(say("Хорошо, не трогаю."))
 L.handle_agent_message("нет", CHAT, user_id=VOVA_TG, client=m)
 check("«нет» через ход после вопроса — уже не ответ на кнопки, уходит модели",
       len(m.requests) == 1)
-m = FakeModel(call("propose_shifts", member="Вова", shifts=[{"date": "2027-02-01", "start": "08:00", "end": "16:00"},
-                                                          {"date": "2027-02-02", "start": "08:00", "end": "16:00"}]),
+m = FakeModel(call("propose_shifts", member="Вова", shifts=[{"date": "2038-02-01", "start": "08:00", "end": "16:00"},
+                                                          {"date": "2038-02-02", "start": "08:00", "end": "16:00"}]),
               say("2 смены. Добавить?"))
 L.handle_agent_message("график февраль", CHAT, user_id=VOVA_TG, client=m, attachments=[("image/png", PNG)])
 r = L.handle_agent_message("нет", CHAT, user_id=VOVA_TG, client=NoModel())
 check("«нет» сразу после вопроса — отказ кодом, смен нет", r.text.startswith("✖")
-      and not sql("SELECT 1 FROM blocks WHERE date >= '2027-02-01'"), r.text)
+      and not sql("SELECT 1 FROM blocks WHERE date >= '2038-02-01'"), r.text)
 
 print("\nДвойной вызов и язык ответа")
 twice = NS(content=[NS(type="tool_use", id="a1", name="propose_shifts",
-                       input={"member": "Вова", "shifts": [{"date": "2027-03-01", "start": "08:00", "end": "16:00"},
-                                                          {"date": "2027-03-02", "start": "08:00", "end": "16:00"}]}),
+                       input={"member": "Вова", "shifts": [{"date": "2038-03-01", "start": "08:00", "end": "16:00"},
+                                                          {"date": "2038-03-02", "start": "08:00", "end": "16:00"}]}),
                     NS(type="tool_use", id="a2", name="propose_shifts",
-                       input={"member": "Вова", "shifts": [{"date": "2027-03-01", "start": "08:00", "end": "16:00"},
-                                                          {"date": "2027-03-02", "start": "08:00", "end": "16:00"}]})],
+                       input={"member": "Вова", "shifts": [{"date": "2038-03-01", "start": "08:00", "end": "16:00"},
+                                                          {"date": "2038-03-02", "start": "08:00", "end": "16:00"}]})],
            stop_reason="tool_use", usage=usage())
 m = FakeModel(twice, say("2 смены. Добавить?"))
 r = L.handle_agent_message("график март", CHAT, user_id=VOVA_TG, client=m, attachments=[("image/png", PNG)])
@@ -294,29 +310,29 @@ for phrase, lang in (("Nct 10.12 в 11", "Russian or Ukrainian"), ("Запиши
     check(f"язык ответа для «{phrase}»: {lang or 'как у человека'}", ok, brief[-160:])
 
 print("\nПоказать календарь")
-m = FakeModel(call("show_calendar", date_from="2027-01-15", date_to="2027-01-16"),
+m = FakeModel(call("show_calendar", date_from="2038-01-15", date_to="2038-01-16"),
               say("Вот календарь."))
 r = L.handle_agent_message("календарь весь", CHAT, user_id=VOVA_TG, client=m)
 check("календарь нарисован кодом, текста модели нет",
       r.text.startswith("<b>Пт 15.01</b>") and "<b>Пт 15.01</b>" in r.text
       and "12:00–20:00  💼 Вова — работа" in r.text, r.text[:300])
 hist = sql("SELECT content FROM agent_messages WHERE role = 'assistant' ORDER BY id DESC LIMIT 1")[0]["content"]
-check("в истории — отметка, а не весь календарь", "[calendar 2027-01-15..2027-01-16 shown" in hist
+check("в истории — отметка, а не весь календарь", "[calendar 2038-01-15..2038-01-16 shown" in hist
       and "💼" not in hist, hist)
 
-m = FakeModel(call("show_calendar", date_from="2027-01-15", date_to="2027-01-16"),
+m = FakeModel(call("show_calendar", date_from="2038-01-15", date_to="2038-01-16"),
               say("Теперь всё создано, инструмент подтвердил каждую задачу:\n"
                   "- Thu 17.12: отменить подписку\n\nСводка на неделю ниже."))
 r = L.handle_agent_message("Сводка на эту неделю", CHAT, user_id=VOVA_TG, client=m)
 check("просили сводку — длинного текста модели нет, только календарь (15.12)",
       r.text.startswith("<b>Пт 15.01</b>") and "Теперь всё создано" not in r.text, r.text[:200])
-m = FakeModel(call("show_calendar", date_from="2027-01-15", date_to="2027-01-16"),
+m = FakeModel(call("show_calendar", date_from="2038-01-15", date_to="2038-01-16"),
               say("Сводка на неделю 14–20.12 ниже."))
 r = L.handle_agent_message("Сводка на эту неделю", CHAT, user_id=VOVA_TG, client=m)
 check("только смотрели — даже короткой строки нет (17.12)",
       r.text.startswith("<b>Пт 15.01</b>") and "Сводка на неделю" not in r.text, r.text[:120])
-m = FakeModel(call("create_task", title="ёлка", date="2027-01-15", hour=10, part_of_day="morning"),
-              call("show_calendar", date_from="2027-01-15", date_to="2027-01-16"),
+m = FakeModel(call("create_task", title="ёлка", date="2038-01-15", hour=10, part_of_day="morning"),
+              call("show_calendar", date_from="2038-01-15", date_to="2038-01-16"),
               say("Записал ёлку."))
 r = L.handle_agent_message("ёлка 15.01 в 10 утра и покажи календарь", CHAT, user_id=VOVA_TG, client=m)
 check("записал и показал — одна короткая строка остаётся",
@@ -326,14 +342,14 @@ check("короткая строка остаётся, длинная и мно�
       and L.short_line("а\nб") == "" and L.short_line("x" * 200) == "")
 
 print("\nЧто записано — в истории (15.12)")
-m = FakeModel(call("create_task", title="Christmas Party", member="Вова", date="2027-02-20",
+m = FakeModel(call("create_task", title="Christmas Party", member="Вова", date="2038-02-20",
                    hour=7, part_of_day="evening"), say("Записал."))
 L.handle_agent_message("Vova - Christmas Party 20.02 7pm", CHAT, user_id=VOVA_TG, client=m)
 hist = sql("SELECT content FROM agent_messages WHERE role = 'assistant' ORDER BY id DESC LIMIT 1")[0]["content"]
 check("в истории: дело сохранено в базе, с днём и временем",
-      "[saved in the database: create_task #" in hist and "«Christmas Party» 2027-02-20 19:00, Вова" in hist,
+      "[saved in the database: create_task #" in hist and "«Christmas Party» 2038-02-20 19:00, Вова" in hist,
       hist)
-m = FakeModel(call("create_task", title="Christmas Party", member="Вова", date="2027-02-20",
+m = FakeModel(call("create_task", title="Christmas Party", member="Вова", date="2038-02-20",
                    hour=7, part_of_day="evening"), say("Записал."))
 L.handle_agent_message("Vova - Christmas Party 20.02 7pm", CHAT, user_id=VOVA_TG, client=m)
 n = sql("SELECT count(*) AS n FROM tasks WHERE title = 'Christmas Party' AND status = 'pending'")[0]["n"]
@@ -341,9 +357,19 @@ hist = sql("SELECT content FROM agent_messages WHERE role = 'assistant' ORDER BY
 check("второй раз то же — одно дело, в истории «already existed»",
       n == 1 and "already existed #" in hist, (n, hist))
 
+print("\nRepeated look-ups after a change (review 17.12, item 4)")
+tid = T.create_task(T.Ctx.build(1, 1), "молоко купить")["task"]["id"]
+m = FakeModel(call("find_tasks", query="молоко"), call("complete_task", task_id=tid),
+              call("find_tasks", query="молоко"), say("Готово."))
+r = L.run_agent(T.Ctx.build(1, 1), "закрой молоко", client=m)
+second = json.loads(m.requests[3]["messages"][-1]["content"][0]["content"])
+check("find_tasks after complete_task runs again and sees no task",
+      [c["tool"] for c in r.calls] == ["find_tasks", "complete_task", "find_tasks"]
+      and not second["tasks"] and "repeated" not in second, second)
+
 print("\nОбещанная кнопка, которой нет")
-m = FakeModel(call("propose_shifts", member="Петя", shifts=[{"date": "2027-04-01", "start": "08:00", "end": "16:00"},
-                                                          {"date": "2027-04-02", "start": "08:00", "end": "16:00"}]),
+m = FakeModel(call("propose_shifts", member="Петя", shifts=[{"date": "2038-04-01", "start": "08:00", "end": "16:00"},
+                                                          {"date": "2038-04-02", "start": "08:00", "end": "16:00"}]),
               say("Нашёл 2 смены. Нажми ✅, чтобы добавить."),
               say("Нажми ✅, чтобы добавить."))      # и после напоминания — то же
 r = L.handle_agent_message("график апрель", CHAT, user_id=VOVA_TG, client=m, attachments=[("image/png", PNG)])
@@ -351,9 +377,9 @@ check("инструмент вернул ошибку — к ответу чес
       r.markup is None and L.t("no_button", True) in r.text, r.text)
 
 print("\nНапоминание модели, если она ничего не сделала")
-SH2 = [{"date": "2027-05-07", "start": "12:00", "end": "20:00"},
-       {"date": "2027-05-08", "start": "07:00", "end": "15:00"}]
-m = FakeModel(say("Смены Volodymyr S.: Fri 07/05 12–20, Sat 08/05 7–15. Год 2027."),
+SH2 = [{"date": "2038-05-07", "start": "12:00", "end": "20:00"},
+       {"date": "2038-05-08", "start": "07:00", "end": "15:00"}]
+m = FakeModel(say("Смены Volodymyr S.: Fri 07/05 12–20, Sat 08/05 7–15. Год 2038."),
               call("propose_shifts", member="Вова", shifts=SH2),
               say("Нашёл 2 смены. Добавить?"))
 r = L.handle_agent_message("график май", CHAT, user_id=VOVA_TG, client=m, attachments=[("image/png", PNG)])
@@ -373,8 +399,8 @@ print("\nМодель остановилась на лимите, но с выз
 cut = NS(content=[NS(type="tool_use", id="x1", name="remember",
                      input={"fact": "в графике Вова — Volodymyr S.", "member": "Вова"}),
                   NS(type="tool_use", id="x2", name="propose_shifts",
-                     input={"member": "Вова", "shifts": [{"date": "2027-06-04", "start": "12:00", "end": "20:00"},
-                                                         {"date": "2027-06-05", "start": "07:00", "end": "15:00"}]})],
+                     input={"member": "Вова", "shifts": [{"date": "2038-06-04", "start": "12:00", "end": "20:00"},
+                                                         {"date": "2038-06-05", "start": "07:00", "end": "15:00"}]})],
          stop_reason="max_tokens", usage=usage())
 m = FakeModel(cut, say("2 смены. Добавить?"))
 r = L.handle_agent_message("график июнь", CHAT, user_id=VOVA_TG, client=m, attachments=[("image/png", PNG)])
