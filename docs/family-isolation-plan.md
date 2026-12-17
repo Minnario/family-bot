@@ -119,4 +119,33 @@ Line numbers are from commit `e6dea5b` (branch `agent`), before any fix.
 
 ## 4. Decisions for Vova
 
-(filled in during the work, see below)
+1. **Default family for the `.env` chat.** At startup the `.env` group is
+   linked to `AGENT_FAMILY_ID`, or to family 1 if it is not set (logged as a
+   warning). Already linked chats are never moved. On the server the chat is
+   already linked (agent mode linked it), so nothing changes. Keep the
+   default, or require `AGENT_FAMILY_ID` and refuse to start without it?
+2. **Private chats.** A private chat with the bot (chat id = user id) belongs
+   to the family of the linked member. Unlinked private chats are refused.
+   OK, or should private chats be refused completely?
+3. **Legacy mode serves only a family with legacy members** (the old
+   `assignee` names, i.e. family 1). Any other family in `MODE=legacy` gets
+   «В старом режиме бот работает только для основной семьи.» Summaries still
+   work for it. OK?
+4. **Button rights.** Agent mode: every task/rule button (✅, ⏰ and its menu,
+   ✖, habit mark ☐, ⏸/▶️/🗑 of rules) needs a member of the chat's family who
+   is the owner or has `can_edit_tasks`. This includes marking a habit —
+   strictest reading of «Менять и удалять дела — только взрослые». A child
+   with a phone will not be able to tick their own habit. Legacy mode keeps
+   the old behaviour (anyone in the family chat), because the old bot never
+   linked Telegram users to members. OK, or relax habit marks?
+5. **`sync_owner()` trigger still falls back to the first family** when a row
+   comes with no `family_id` and no member (migration 004). All code now
+   passes `family_id` explicitly, so the fallback is not reached. Changing it
+   to an error needs migration 012 and would break the old `main` code if it
+   is ever deployed again for a rollback. Not done; do you want it?
+6. **Table `pauses` has no `family_id`.** A system-wide pause would pause
+   every family. Nothing writes this table today (legacy "pause" answers
+   «ещё не реализовано»). Not fixed; needs migration 012 when pauses are built.
+7. **Agent daypart pings** now go per family every minute inside 12:00–12:10
+   and 17:00–17:10 (family time zone), skipping the family's quiet hours.
+   Before: one job at exactly 12:00/17:00 Dublin. Same chat for family 1.
