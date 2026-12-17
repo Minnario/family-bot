@@ -169,3 +169,4 @@ with `can_use_app`; someone else's — only `can_edit_tasks` (done, `487e4c2`).
 5 and 6 — one migration 012 (done, `88c489d`). 7 — fine.
 8 — server checked: Вова and Саша linked, `can_edit_tasks = t`; children
 not linked.
+9 — the .env group plus private chats of members who picked themselves; all other chats refused. Already the behaviour; locked by a test.

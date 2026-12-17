@@ -644,8 +644,57 @@ async def group_habit_marks():
     reset()
 
 
+# ------------------------------------------------------------------
+# 7. Which chats are served (Vova, 18.12, answer 9): the .env group and a
+#    private chat of someone who already picked themselves in «Кто ты?».
+#    Every other chat is refused.
+# ------------------------------------------------------------------
+
+async def group_private_chats():
+    import router
+    from agent import loop as L
+    from agent import store
+    print("\nPrivate chats")
+    for mode in ("legacy", "agent"):
+        os.environ["MODE"] = mode
+        reset()
+        r = router.route_message("что сегодня", VOVA_TG, None, VOVA_TG)
+        check(f"{mode}: Вова's private chat — his family's summary",
+              "F1-today" in r.text and not leaks(r.text, 1), r.text[:200])
+        r = router.route_message("что сегодня", STRANGER_TG, None, STRANGER_TG)
+        check(f"{mode}: private chat of someone not picked — refused",
+              "F1-" not in r.text and "F2-" not in r.text, r.text[:200])
+        r = router.route_message("что сегодня", -7777, None, VOVA_TG)
+        check(f"{mode}: Вова in a group that is not linked — refused",
+              "F1-" not in r.text and "F2-" not in r.text, r.text[:200])
+        q = await press(f"done:{task_id('F1-today')}", VOVA_TG, VOVA_TG)
+        check(f"{mode}: ✅ in Вова's private chat closes his family's task",
+              status("F1-today") == "done", q.answers)
+        reset()
+        q = await press(f"done:{task_id('F1-today')}", STRANGER_TG, STRANGER_TG)
+        check(f"{mode}: ✅ in a private chat of someone not picked — nothing changed",
+              status("F1-today") == "pending", q.answers)
+
+    os.environ["MODE"] = "agent"
+    reset()
+    r = router.route_message("что сегодня", ANNA_TG, None, ANNA_TG)
+    check("agent: Anna's private chat — family 2 only",
+          "F2-today" in r.text and not leaks(r.text, 2), r.text[:200])
+    m = SpyModel()
+    r = L.handle_agent_message("привет", STRANGER_TG, None, STRANGER_TG, client=m)
+    check("agent: message in a private chat of someone not picked — refused, no «Кто ты?»",
+          not m.calls and r.markup is None, r.text)
+    aid = store.insert_pending(1, 1, "cancel_tasks",
+                               {"task_ids": [task_id("F1-today")]}, "cancel")
+    note, ok = L.on_confirm(VOVA_TG, VOVA_TG, aid, True, "x")
+    check("agent: ✅ confirmation in Вова's private chat works",
+          ok and status("F1-today") == "cancelled", note)
+    reset()
+
+
 GROUPS = [group_summaries, group_startup, group_buttons_family, group_legacy_messages,
-          group_button_rights, group_scheduler, group_agent_entry, group_habit_marks]
+          group_button_rights, group_scheduler, group_agent_entry, group_habit_marks,
+          group_private_chats]
 
 
 async def main():
