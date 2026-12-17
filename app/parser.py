@@ -223,7 +223,7 @@ if __name__ == "__main__":
         from db import list_open_tasks
 
     try:
-        open_tasks = list_open_tasks()
+        open_tasks = list_open_tasks(1)   # command line: family 1, named explicitly
     except Exception as exc:
         print(f"[!] база недоступна ({exc}), разбираем без контекста\n")
         open_tasks = []

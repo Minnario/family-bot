@@ -35,7 +35,7 @@ from db import (cancel_task, complete_task, delete_template,
                 marked_habits, pause_template, reschedule_task,
                 resume_template, toggle_habit_mark)
 from agent.config import AGENT, current_mode
-from handle import try_command
+from handle import NO_FAMILY, try_command
 from router import resolve_family, route_media, route_message
 from parser import TZ
 from scheduler import register_jobs
@@ -55,6 +55,9 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 log = logging.getLogger("familybot")
+
+# Buttons that read or change one family's tasks and rules.
+FAMILY_BUTTONS = ("done", "post", "pto", "cancel", "hmark", "tpl_off", "tpl_on", "tpl_del")
 
 
 # ------------------------------------------------------------------
@@ -480,16 +483,32 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             await _safe_edit(query.edit_message_text(note))
             return
 
+        if action not in FAMILY_BUTTONS:
+            await query.answer("Не понял кнопку")
+            return
+
+        # Family isolation: the family is the chat's, resolved once here.
+        # Every change below is filtered by it in SQL, so a task or rule
+        # id of another family finds nothing and changes nothing.
+        chat = query.message.chat_id
+        family_id = await asyncio.to_thread(resolve_family, chat, query.from_user.id)
+        if family_id is None:
+            await _answer(query, NO_FAMILY)
+            return
+
         if action == "done":
-            task = await asyncio.to_thread(complete_task, int(rest))
+            task = await asyncio.to_thread(complete_task, int(rest), family_id=family_id)
             await query.answer("Закрыто" if task else "Уже закрыто")
-            await _rerender(query, query.message.chat_id)
+            await _rerender(query, chat, family_id)
 
         elif action == "post":
             # Первый уровень: показываем варианты, текст не трогаем.
             # Задачу подтягиваем, чтобы меню назвало её: под месячной
             # сводкой иначе не видно, к чему относится «Завтра».
-            task = await asyncio.to_thread(get_task, int(rest))
+            task = await asyncio.to_thread(get_task, int(rest), family_id=family_id)
+            if task is None:
+                await query.answer("Задача не найдена")
+                return
             await _safe_edit(query.edit_message_reply_markup(
                 reply_markup=postpone_options(int(rest), task)))
             await query.answer()
@@ -500,23 +519,26 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 new_date = None      # убрать дату → отдельные дела
             else:
                 new_date = datetime.now(TZ).date() + timedelta(days=int(when))
-            task = await asyncio.to_thread(reschedule_task, int(tid), new_date)
+            task = await asyncio.to_thread(reschedule_task, int(tid), new_date,
+                                           family_id=family_id)
             await query.answer("Перенесено" if task else "Задача не найдена")
-            await _rerender(query, query.message.chat_id)
+            await _rerender(query, chat, family_id)
 
         elif action == "cancel":
-            task = await asyncio.to_thread(cancel_task, int(rest))
+            task = await asyncio.to_thread(cancel_task, int(rest), family_id=family_id)
             await query.answer("Отменено" if task else "Задача не найдена")
-            await _rerender(query, query.message.chat_id)
+            await _rerender(query, chat, family_id)
 
         elif action == "hmark":
             # Отметка привычки. Пишется в habit_marks и больше никуда:
             # статус привычки не меняется, напоминания и сводки её
             # не видят. Подробности в миграции 003.
             today = datetime.now(TZ).date()
-            family_id = await asyncio.to_thread(
-                resolve_family, query.message.chat_id, query.from_user.id)
-            on = await asyncio.to_thread(toggle_habit_mark, int(rest), today)
+            on = await asyncio.to_thread(toggle_habit_mark, int(rest), today,
+                                         family_id=family_id)
+            if on is None:
+                await _answer(query, "Привычка не найдена")
+                return
             marked = await asyncio.to_thread(marked_habits, today, family_id)
             text, kb = await asyncio.to_thread(build_daily, marked, family_id)
             await _safe_edit(query.edit_message_text(
@@ -533,32 +555,29 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         # история: «домашка была в среду и сделана» остаётся правдой,
         # даже если расписание потом отменили.
         elif action == "tpl_off":
-            tpl = await asyncio.to_thread(pause_template, int(rest))
+            tpl = await asyncio.to_thread(pause_template, int(rest), family_id=family_id)
             if tpl:
                 await asyncio.to_thread(drop_future_instances, int(rest),
-                                        datetime.now(TZ).date())
+                                        datetime.now(TZ).date(), family_id=family_id)
             await query.answer("На паузе" if tpl else "Уже на паузе")
-            await _rerender(query, query.message.chat_id)
+            await _rerender(query, chat, family_id)
 
         elif action == "tpl_on":
-            tpl = await asyncio.to_thread(resume_template, int(rest))
+            tpl = await asyncio.to_thread(resume_template, int(rest), family_id=family_id)
             # Задачи создаст развёртка при ближайшем прогоне; ждать
             # 03:30 незачем, человек только что вернул правило.
             if tpl:
                 await asyncio.to_thread(expand_templates,
                                         datetime.now(TZ).date())
             await query.answer("Вернул" if tpl else "Уже действует")
-            await _rerender(query, query.message.chat_id)
+            await _rerender(query, chat, family_id)
 
         elif action == "tpl_del":
             await asyncio.to_thread(drop_future_instances, int(rest),
-                                    datetime.now(TZ).date())
-            tpl = await asyncio.to_thread(delete_template, int(rest))
+                                    datetime.now(TZ).date(), family_id=family_id)
+            tpl = await asyncio.to_thread(delete_template, int(rest), family_id=family_id)
             await query.answer("Удалено" if tpl else "Правило не найдено")
-            await _rerender(query, query.message.chat_id)
-
-        else:
-            await query.answer("Не понял кнопку")
+            await _rerender(query, chat, family_id)
 
     except Exception:
         log.exception("сбой обработки кнопки")

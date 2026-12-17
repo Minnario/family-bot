@@ -100,6 +100,13 @@ Line numbers are from commit `e6dea5b` (branch `agent`), before any fix.
 6. **scheduler** — per family, own chat, own quiet hours, try/except per family.
 7. **startup** — the `.env` chat is linked in both modes; default family is explicit and logged.
 
-## 3. Decisions for Vova
+## 3. Notes from the work
+
+- Group 2, test "legacy task without a person goes to the chat's family"
+  passed before the fix. The test is right, the path was safe only by
+  luck: the `sync_owner()` trigger puts such a task into the FIRST family,
+  and family 1 is first. Now `family_id` is written explicitly.
+
+## 4. Decisions for Vova
 
 (filled in during the work, see below)

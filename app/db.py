@@ -72,6 +72,20 @@ def family_by_chat(chat_id: int) -> Optional[int]:
         return row["family_id"] if row else None
 
 
+def has_legacy_members(family_id: int) -> bool:
+    """
+    True if the family has members from the old assignee list (legacy_key).
+
+    The legacy parser knows only those names (seva, gleb, ...): it can
+    serve only that family. Another family in MODE=legacy is refused
+    instead of getting its tasks mixed with family 1's names.
+    """
+    with connect() as conn:
+        return conn.execute("SELECT EXISTS (SELECT 1 FROM members WHERE family_id = %s "
+                            "AND legacy_key IS NOT NULL) AS ok",
+                            (family_id,)).fetchone()["ok"]
+
+
 def family_by_user(tg_user_id: int) -> Optional[int]:
     """Family of the member linked to this Telegram user, or None."""
     with connect() as conn:
@@ -84,7 +98,7 @@ def family_by_user(tg_user_id: int) -> Optional[int]:
 # Запись
 # ------------------------------------------------------------------
 
-def create_task(task: Dict[str, Any]) -> int:
+def create_task(task: Dict[str, Any], *, family_id: int) -> int:
     """
     Записывает одну задачу. На вход — словарь ровно в том виде,
     в каком его возвращает парсер. Возвращает id созданной строки.
@@ -97,13 +111,13 @@ def create_task(task: Dict[str, Any]) -> int:
 
     sql = """
         INSERT INTO tasks (
-            title, assignee, list, template_id,
+            family_id, title, assignee, list, template_id,
             date, deadline,
             time_mode, time_start, time_end, daypart,
             reminder_lead, carry_over
         )
         VALUES (
-            %(title)s, %(assignee)s, %(list)s, %(template_id)s,
+            %(family_id)s, %(title)s, %(assignee)s, %(list)s, %(template_id)s,
             %(date)s, %(deadline)s,
             %(time_mode)s, %(time_start)s, %(time_end)s, %(daypart)s,
             %(reminder_lead)s, %(carry_over)s
@@ -116,6 +130,7 @@ def create_task(task: Dict[str, Any]) -> int:
     # апострофом в названии сломает запрос, а враждебный текст
     # выполнит чужие команды (SQL-инъекция).
     params = {
+        "family_id":     _need_family(family_id),
         "title":         task["title"],
         "assignee":      task.get("assignee"),
         "list":          task["list"],
@@ -136,7 +151,7 @@ def create_task(task: Dict[str, Any]) -> int:
             return cur.fetchone()["id"]
 
 
-def create_tasks(tasks: List[Dict[str, Any]]) -> List[int]:
+def create_tasks(tasks: List[Dict[str, Any]], *, family_id: int) -> List[int]:
     """
     Несколько задач одной транзакцией.
 
@@ -145,6 +160,9 @@ def create_tasks(tasks: List[Dict[str, Any]]) -> List[int]:
     первая тоже откатится. Иначе половина фразы попадёт в базу,
     а человек получит подтверждение как будто записалось всё.
     """
+    # Family is written explicitly. Without it the sync_owner() trigger
+    # put a task with no person into the FIRST family, whatever the chat.
+    fid = _need_family(family_id)
     ids = []
     with connect() as conn:
         with conn.cursor() as cur:
@@ -153,16 +171,17 @@ def create_tasks(tasks: List[Dict[str, Any]]) -> List[int]:
                 cur.execute(
                     """
                     INSERT INTO tasks (
-                        title, assignee, list, date, deadline,
+                        family_id, title, assignee, list, date, deadline,
                         time_mode, time_start, time_end, daypart,
                         reminder_lead, carry_over
                     ) VALUES (
-                        %(title)s, %(assignee)s, %(list)s, %(date)s, %(deadline)s,
+                        %(family_id)s, %(title)s, %(assignee)s, %(list)s, %(date)s, %(deadline)s,
                         %(time_mode)s, %(time_start)s, %(time_end)s, %(daypart)s,
                         %(reminder_lead)s, %(carry_over)s
                     ) RETURNING id
                     """,
                     {
+                        "family_id":     fid,
                         "title":         t["title"],
                         "assignee":      t.get("assignee"),
                         "list":          t["list"],
@@ -184,7 +203,7 @@ def create_tasks(tasks: List[Dict[str, Any]]) -> List[int]:
 # Чтение
 # ------------------------------------------------------------------
 
-def list_open_tasks(today: Optional[date] = None) -> List[Dict[str, Any]]:
+def list_open_tasks(family_id: int, today: Optional[date] = None) -> List[Dict[str, Any]]:
     """
     Незакрытые задачи. Уходит в промпт парсера, чтобы он мог
     сопоставить «купил цемент» с конкретной строкой в базе.
@@ -213,20 +232,22 @@ def list_open_tasks(today: Optional[date] = None) -> List[Dict[str, Any]]:
                        time_mode, time_start, time_end, daypart
                   FROM tasks
                  WHERE status = 'pending'
+                   AND family_id = %(fid)s
                    AND (carry_over
                         OR list = 'daily'
                         OR date IS NULL
                         OR date >= COALESCE(%(today)s::date, CURRENT_DATE))
                  ORDER BY date ASC NULLS LAST, time_start ASC NULLS LAST, id
-            """, {"today": today})
+            """, {"today": today, "fid": _need_family(family_id)})
             return cur.fetchall()
 
 
-def get_task(task_id: int) -> Optional[Dict[str, Any]]:
-    """Одна задача по номеру. None, если такой нет."""
+def get_task(task_id: int, *, family_id: int) -> Optional[Dict[str, Any]]:
+    """Одна задача семьи по номеру. None, если такой нет или она чужая."""
     with connect() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM tasks WHERE id = %s", (task_id,))
+            cur.execute("SELECT * FROM tasks WHERE id = %s AND family_id = %s",
+                        (task_id, _need_family(family_id)))
             return cur.fetchone()
 
 
@@ -544,7 +565,7 @@ def deadlines_soon(today: date, family_id: int, days: int = 1) -> List[Dict[str,
 # повторный запуск не создаёт дублей.
 
 
-def create_template(t: Dict[str, Any]) -> int:
+def create_template(t: Dict[str, Any], *, family_id: int) -> int:
     """
     Заводит правило недели и возвращает его id.
 
@@ -555,14 +576,15 @@ def create_template(t: Dict[str, Any]) -> int:
         with conn.cursor() as cur:
             cur.execute("""
                 INSERT INTO task_templates
-                    (title, assignee, weekdays, time_mode,
+                    (family_id, title, assignee, weekdays, time_mode,
                      time_start, time_end, daypart, reminder_lead)
                 VALUES
-                    (%(title)s, %(assignee)s, %(weekdays)s::SMALLINT[],
+                    (%(family_id)s, %(title)s, %(assignee)s, %(weekdays)s::SMALLINT[],
                      %(time_mode)s, %(time_start)s, %(time_end)s,
                      %(daypart)s, %(reminder_lead)s)
                 RETURNING id
             """, {
+                "family_id": _need_family(family_id),
                 "title": t["title"],
                 "assignee": t.get("assignee"),
                 "weekdays": sorted(set(t["weekdays"])),
@@ -590,8 +612,8 @@ def list_templates(family_id: int, active_only: bool = True) -> List[Dict[str, A
             return cur.fetchall()
 
 
-def find_active_template(title: str,
-                         assignee: Optional[str]) -> Optional[Dict[str, Any]]:
+def find_active_template(title: str, assignee: Optional[str], *,
+                         family_id: int) -> Optional[Dict[str, Any]]:
     """
     Действующее правило с тем же названием и человеком, или None.
 
@@ -610,15 +632,16 @@ def find_active_template(title: str,
                        time_start, time_end, daypart, reminder_lead
                   FROM task_templates
                  WHERE active
+                   AND family_id = %s
                    AND title = %s
                    AND assignee IS NOT DISTINCT FROM %s
                  ORDER BY id
                  LIMIT 1
-            """, (title, assignee))
+            """, (_need_family(family_id), title, assignee))
             return cur.fetchone()
 
 
-def update_template(template_id: int, t: Dict[str, Any]
+def update_template(template_id: int, t: Dict[str, Any], *, family_id: int
                     ) -> Optional[Dict[str, Any]]:
     """
     Меняет дни и время правила, не создавая новое.
@@ -636,10 +659,11 @@ def update_template(template_id: int, t: Dict[str, Any]
                        time_end = %(time_end)s,
                        daypart = %(daypart)s,
                        reminder_lead = %(reminder_lead)s
-                 WHERE id = %(id)s
+                 WHERE id = %(id)s AND family_id = %(fid)s
                 RETURNING id, title, assignee, weekdays
             """, {
                 "id": template_id,
+                "fid": _need_family(family_id),
                 "weekdays": sorted(set(t["weekdays"])),
                 "time_mode": t.get("time_mode", "allday"),
                 "time_start": t.get("time_start"),
@@ -650,7 +674,7 @@ def update_template(template_id: int, t: Dict[str, Any]
             return cur.fetchone()
 
 
-def drop_future_instances(template_id: int, since: date) -> int:
+def drop_future_instances(template_id: int, since: date, *, family_id: int) -> int:
     """
     Удаляет незакрытые экземпляры правила от даты `since` и дальше.
     Возвращает число удалённых.
@@ -666,13 +690,14 @@ def drop_future_instances(template_id: int, since: date) -> int:
             cur.execute("""
                 DELETE FROM tasks
                  WHERE template_id = %s
+                   AND family_id = %s
                    AND date >= %s
                    AND status = 'pending'
-            """, (template_id, since))
+            """, (template_id, _need_family(family_id), since))
             return cur.rowcount
 
 
-def resume_template(template_id: int) -> Optional[Dict[str, Any]]:
+def resume_template(template_id: int, *, family_id: int) -> Optional[Dict[str, Any]]:
     """
     Снимает правило с паузы. Экземпляры создаст следующая развёртка.
     """
@@ -680,13 +705,13 @@ def resume_template(template_id: int) -> Optional[Dict[str, Any]]:
         with conn.cursor() as cur:
             cur.execute("""
                 UPDATE task_templates SET active = TRUE
-                 WHERE id = %s AND NOT active
+                 WHERE id = %s AND family_id = %s AND NOT active
                 RETURNING id, title
-            """, (template_id,))
+            """, (template_id, _need_family(family_id)))
             return cur.fetchone()
 
 
-def pause_template(template_id: int) -> Optional[Dict[str, Any]]:
+def pause_template(template_id: int, *, family_id: int) -> Optional[Dict[str, Any]]:
     """
     Снимает правило с развёртки, не удаляя его.
 
@@ -699,13 +724,13 @@ def pause_template(template_id: int) -> Optional[Dict[str, Any]]:
         with conn.cursor() as cur:
             cur.execute("""
                 UPDATE task_templates SET active = FALSE
-                 WHERE id = %s AND active
+                 WHERE id = %s AND family_id = %s AND active
                 RETURNING id, title
-            """, (template_id,))
+            """, (template_id, _need_family(family_id)))
             return cur.fetchone()
 
 
-def delete_template(template_id: int) -> Optional[Dict[str, Any]]:
+def delete_template(template_id: int, *, family_id: int) -> Optional[Dict[str, Any]]:
     """
     Удаляет правило целиком.
 
@@ -716,9 +741,9 @@ def delete_template(template_id: int) -> Optional[Dict[str, Any]]:
     with connect() as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                DELETE FROM task_templates WHERE id = %s
+                DELETE FROM task_templates WHERE id = %s AND family_id = %s
                 RETURNING id, title, assignee, weekdays
-            """, (template_id,))
+            """, (template_id, _need_family(family_id)))
             return cur.fetchone()
 
 
@@ -842,7 +867,7 @@ def marked_habits(day: date, family_id: int) -> frozenset:
             return frozenset(r["task_id"] for r in cur.fetchall())
 
 
-def toggle_habit_mark(task_id: int, day: date) -> bool:
+def toggle_habit_mark(task_id: int, day: date, *, family_id: int) -> Optional[bool]:
     """
     Ставит или снимает отметку. Возвращает True, если отметка теперь
     стоит.
@@ -852,9 +877,15 @@ def toggle_habit_mark(task_id: int, day: date) -> bool:
 
     Два запроса в одной транзакции, а не ON CONFLICT: нам нужно знать,
     в какую сторону сработало, чтобы показать человеку правильный ответ.
+
+    None — the habit is not this family's daily task: nothing changes.
     """
     with connect() as conn:
         with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM tasks WHERE id = %s AND family_id = %s "
+                        "AND list = 'daily'", (task_id, _need_family(family_id)))
+            if cur.fetchone() is None:
+                return None
             cur.execute("""
                 DELETE FROM habit_marks
                  WHERE task_id = %s AND mark_date = %s
@@ -928,7 +959,7 @@ def record_reminder(task_id: int, chat_id: int, message_id: int,
 # Изменение состояния задач
 # ------------------------------------------------------------------
 
-def complete_task(task_id: int) -> Optional[Dict[str, Any]]:
+def complete_task(task_id: int, *, family_id: int) -> Optional[Dict[str, Any]]:
     """
     Закрывает задачу. Возвращает её или None, если такой нет
     либо она уже закрыта.
@@ -942,14 +973,14 @@ def complete_task(task_id: int) -> Optional[Dict[str, Any]]:
             cur.execute("""
                 UPDATE tasks
                    SET status = 'done', completed_at = NOW()
-                 WHERE id = %s AND status = 'pending'
+                 WHERE id = %s AND family_id = %s AND status = 'pending'
                 RETURNING id, title, assignee, date, list
-            """, (task_id,))
+            """, (task_id, _need_family(family_id)))
             return cur.fetchone()
 
 
 def reschedule_task(task_id: int, new_date: Optional[date],
-                    keep_time: bool = True) -> Optional[Dict[str, Any]]:
+                    keep_time: bool = True, *, family_id: int) -> Optional[Dict[str, Any]]:
     """
     Переносит задачу на другую дату.
 
@@ -960,6 +991,7 @@ def reschedule_task(task_id: int, new_date: Optional[date],
     postponed_count увеличивается всегда. Это единственный способ
     отличить «сдвинулось один раз» от «висит четвёртую неделю».
     """
+    fid = _need_family(family_id)
     with connect() as conn:
         with conn.cursor() as cur:
             if new_date is None:
@@ -972,19 +1004,19 @@ def reschedule_task(task_id: int, new_date: Optional[date],
                            time_end = NULL,
                            daypart = NULL,
                            postponed_count = postponed_count + 1
-                     WHERE id = %s AND status = 'pending'
+                     WHERE id = %s AND family_id = %s AND status = 'pending'
                     RETURNING id, title, assignee, date, postponed_count
-                """, (task_id,))
+                """, (task_id, fid))
             elif keep_time:
                 cur.execute("""
                     UPDATE tasks
                        SET date = %s,
                            list = 'scheduled',
                            postponed_count = postponed_count + 1
-                     WHERE id = %s AND status = 'pending'
+                     WHERE id = %s AND family_id = %s AND status = 'pending'
                     RETURNING id, title, assignee, date, time_start,
                               daypart, postponed_count
-                """, (new_date, task_id))
+                """, (new_date, task_id, fid))
             else:
                 # Время сбрасывается, дата остаётся: «перенеси на среду»
                 # без указания часа — задача на весь день.
@@ -997,13 +1029,13 @@ def reschedule_task(task_id: int, new_date: Optional[date],
                            time_end = NULL,
                            daypart = NULL,
                            postponed_count = postponed_count + 1
-                     WHERE id = %s AND status = 'pending'
+                     WHERE id = %s AND family_id = %s AND status = 'pending'
                     RETURNING id, title, assignee, date, postponed_count
-                """, (new_date, task_id))
+                """, (new_date, task_id, fid))
             return cur.fetchone()
 
 
-def cancel_task(task_id: int) -> Optional[Dict[str, Any]]:
+def cancel_task(task_id: int, *, family_id: int) -> Optional[Dict[str, Any]]:
     """
     Отменяет задачу. Не удаляет: строка остаётся в истории со статусом
     cancelled. Удаление стёрло бы факт, что дело вообще заводилось.
@@ -1013,9 +1045,9 @@ def cancel_task(task_id: int) -> Optional[Dict[str, Any]]:
             cur.execute("""
                 UPDATE tasks
                    SET status = 'cancelled', completed_at = NOW()
-                 WHERE id = %s AND status = 'pending'
+                 WHERE id = %s AND family_id = %s AND status = 'pending'
                 RETURNING id, title, assignee
-            """, (task_id,))
+            """, (task_id, _need_family(family_id)))
             return cur.fetchone()
 
 
@@ -1058,6 +1090,8 @@ def log_message(chat_id: int, raw_text: str, parsed: Optional[dict],
 # ------------------------------------------------------------------
 
 if __name__ == "__main__":
+    # Self-check writes into family 1, named explicitly.
+    FID = 1
     print("Подключение...", end=" ")
     with connect() as conn:
         with conn.cursor() as cur:
@@ -1077,7 +1111,7 @@ if __name__ == "__main__":
         "time_end": None,
         "daypart": None,
         "reminder_lead": 10,
-    })
+    }, family_id=FID)
     print(f"id={tid}")
 
     print("Запись двух задач одной транзакцией...", end=" ")
@@ -1086,7 +1120,7 @@ if __name__ == "__main__":
          "date": "2026-09-04", "time_mode": "daypart", "daypart": "morning"},
         {"title": "пилатес", "assignee": "vova", "list": "scheduled",
          "date": "2026-09-04", "time_mode": "daypart", "daypart": "morning"},
-    ])
+    ], family_id=FID)
     print(f"ids={ids}")
 
     print("Запись в бэклог...", end=" ")
@@ -1097,11 +1131,11 @@ if __name__ == "__main__":
         "date": None,
         "time_mode": "undated",
         "reminder_lead": 10,
-    })
+    }, family_id=FID)
     print(f"id={bid}")
 
     print("\nОткрытые задачи:")
-    for t in list_open_tasks():
+    for t in list_open_tasks(FID):
         when = t["date"] or "без даты"
         tm = t["time_start"] or t["daypart"] or ""
         who = t["assignee"] or "дом"
@@ -1114,7 +1148,7 @@ if __name__ == "__main__":
             "list": "scheduled",     # scheduled требует дату
             "date": None,            # а её нет
             "time_mode": "allday", "reminder_lead": 10,
-        })
+        }, family_id=FID)
         print("ПРОВАЛ — база приняла противоречивую строку!")
     except psycopg.errors.CheckViolation as e:
         # Имя ограничения берём из структурированной диагностики, а не
@@ -1142,10 +1176,10 @@ if __name__ == "__main__":
         "time_mode": "exact",
         "time_start": "17:00",
         "reminder_lead": 10,
-    })
+    }, family_id=FID)
     print(f"id={tpl}")
 
-    saved = [t for t in list_templates(1) if t["id"] == tpl][0]
+    saved = [t for t in list_templates(FID) if t["id"] == tpl][0]
     print(f"  дни в базе: {saved['weekdays']}  (ждали [0, 1, 2, 3])")
 
     monday = date(2026, 9, 14)
@@ -1164,38 +1198,38 @@ if __name__ == "__main__":
     print(f"создано {shifted}  (ждали 4: только новая неделя)")
 
     print("Пауза правила...", end=" ")
-    print("ок" if pause_template(tpl) else "ПРОВАЛ")
+    print("ок" if pause_template(tpl, family_id=FID) else "ПРОВАЛ")
 
     print("Развёртка после паузы...", end=" ")
     paused = expand_templates(monday + timedelta(days=21), 14)
     print(f"создано {paused}  (ждали 0)")
 
     print("Удаление правила...", end=" ")
-    print("ок" if delete_template(tpl) else "ПРОВАЛ")
+    print("ок" if delete_template(tpl, family_id=FID) else "ПРОВАЛ")
 
     # ---- Отметки привычек ----
     print("\nПривычка...", end=" ")
     habit = create_task({
         "title": "тестовая зарядка", "assignee": "vova", "list": "daily",
         "date": None, "time_mode": "exact", "time_start": "07:00",
-    })
+    }, family_id=FID)
     print(f"id={habit}")
 
     print("Отметка...", end=" ")
-    on = toggle_habit_mark(habit, date.today())
+    on = toggle_habit_mark(habit, date.today(), family_id=FID)
     print(f"поставлена={on}  (ждали True)")
     print(f"  отмечено сегодня: {sorted(marked_habits(date.today(), 1))}"
           f"  (ждали [{habit}])")
 
     print("Повторное нажатие...", end=" ")
-    off = toggle_habit_mark(habit, date.today())
+    off = toggle_habit_mark(habit, date.today(), family_id=FID)
     print(f"поставлена={off}  (ждали False)")
     print(f"  отмечено сегодня: {sorted(marked_habits(date.today(), 1))}"
           f"  (ждали [])")
 
     print("Отметка на вчера не мешает сегодняшней...", end=" ")
-    toggle_habit_mark(habit, date.today() - timedelta(days=1))
-    toggle_habit_mark(habit, date.today())
+    toggle_habit_mark(habit, date.today() - timedelta(days=1), family_id=FID)
+    toggle_habit_mark(habit, date.today(), family_id=FID)
     y = sorted(marked_habits(date.today() - timedelta(days=1), 1))
     t = sorted(marked_habits(date.today(), 1))
     print(f"вчера={y}, сегодня={t}  (ждали по одной в каждом дне)")

@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from db import (cancel_task, complete_task, create_tasks, create_template,
                 delete_template, drop_future_instances, expand_templates, find_active_template,
-                get_task, list_open_tasks, log_message, marked_habits,
+                get_task, has_legacy_members, list_open_tasks, log_message, marked_habits,
                 reschedule_task, update_template)
 from parser import ParseError, parse, TZ
 
@@ -244,6 +244,9 @@ def _normalize(text: str) -> str:
 # Reply for a chat that is not linked to any family. Same words as the
 # agent's no_family, so both modes refuse the same way.
 NO_FAMILY = "Этот чат не привязан к семье."
+
+# Legacy parser knows only the original family's names (assignee enum).
+NOT_LEGACY_FAMILY = "В старом режиме бот работает только для основной семьи."
 
 
 def try_command(text: str, family_id: Optional[int]) -> Optional[Reply]:
@@ -726,7 +729,7 @@ def _rule_subjects(tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def _create_rules(tasks: List[Dict[str, Any]], weekdays: List[int],
-                  today: date) -> "Reply":
+                  today: date, family_id: int) -> "Reply":
     """
     Заводит правила недели вместо разовых задач и сразу разворачивает
     их в задачи на ближайшие две недели.
@@ -762,19 +765,19 @@ def _create_rules(tasks: List[Dict[str, Any]], weekdays: List[int],
             # пошли бы двойные напоминания, а причину из чата не увидеть.
             # Заодно это единственный способ изменить правило словами —
             # «домашка теперь ПН ВТ СР» правит существующее.
-            found = find_active_template(t["title"], t.get("assignee"))
+            found = find_active_template(t["title"], t.get("assignee"), family_id=family_id)
             if found:
-                update_template(found["id"], fields)
+                update_template(found["id"], fields, family_id=family_id)
                 # Старые дни и время больше не действуют. Незакрытые
                 # экземпляры от сегодня убираем, развёртка создаст новые.
-                drop_future_instances(found["id"], today)
+                drop_future_instances(found["id"], today, family_id=family_id)
                 verbs.append("Обновил")
             else:
-                create_template(fields)
+                create_template(fields, family_id=family_id)
                 verbs.append("Принял")
         created = expand_templates(today)
         if plain:
-            create_tasks(plain)
+            create_tasks(plain, family_id=family_id)
     except Exception as exc:
         return Reply(f"Не смог записать: {exc}", None)
 
@@ -811,7 +814,15 @@ def handle_message(text: str,
     if command:
         return command
 
-    open_tasks = list_open_tasks(today)
+    # Family isolation: the parser sees and changes only this family's
+    # tasks, and only the family it was built for (legacy names).
+    if family_id is None:
+        return Reply(NO_FAMILY, None)
+    if not has_legacy_members(family_id):
+        log.warning("legacy mode refused for family %s: no legacy members", family_id)
+        return Reply(NOT_LEGACY_FAMILY, None)
+
+    open_tasks = list_open_tasks(family_id, today)
 
     # --- разбор ---
     try:
@@ -866,7 +877,7 @@ def handle_message(text: str,
         # Расписание или разовые дела? Подробности — в _rule_weekdays().
         rule_days = _rule_weekdays(text, tasks)
         if rule_days:
-            return _create_rules(tasks, rule_days, today)
+            return _create_rules(tasks, rule_days, today, family_id)
 
         # Несколько дней недели во фразе — задача на каждый из них.
         # Подробности — в _expand_weekdays().
@@ -876,7 +887,7 @@ def handle_message(text: str,
         # первая тоже откатится. Иначе человек получит подтверждение
         # на две задачи, а в базе окажется одна.
         try:
-            create_tasks(tasks)
+            create_tasks(tasks, family_id=family_id)
         except Exception as exc:
             return Reply(f"Не смог записать: {exc}", None)
 
@@ -893,7 +904,7 @@ def handle_message(text: str,
         tid = result.get("task_id")
         if not tid:
             return Reply("Не понял, какую задачу закрыть. Назови её точнее.", None)
-        task = complete_task(tid)
+        task = complete_task(tid, family_id=family_id)
         if not task:
             return Reply("Такой открытой задачи нет — возможно, уже закрыта.", None)
         return Reply(f"✅ Закрыл: {ASSIGNEE_RU.get(task['assignee']) or 'дом'} — {task['title']}", None)
@@ -916,7 +927,7 @@ def handle_message(text: str,
         new_date = _fix_weekday_date(text, new_date, today)
 
         d = datetime.strptime(new_date, "%Y-%m-%d").date() if new_date else None
-        task = reschedule_task(tid, d, keep_time)
+        task = reschedule_task(tid, d, keep_time, family_id=family_id)
         if not task:
             return Reply("Такой открытой задачи нет.", None)
 
@@ -934,8 +945,8 @@ def handle_message(text: str,
         tid = result.get("task_id")
         if not tid:
             return Reply("Не понял, что отменить.", None)
-        target = get_task(tid)
-        task = cancel_task(tid)
+        target = get_task(tid, family_id=family_id)
+        task = cancel_task(tid, family_id=family_id)
         if not task:
             return Reply("Такой открытой задачи нет.", None)
 
@@ -945,8 +956,8 @@ def handle_message(text: str,
             # убрать будущие экземпляры, потом само правило. Обратный
             # порядок не сработает — ON DELETE SET NULL отвяжет задачи,
             # и найти их по template_id будет уже нельзя.
-            dropped = drop_future_instances(tpl_id, today)
-            tpl = delete_template(tpl_id)
+            dropped = drop_future_instances(tpl_id, today, family_id=family_id)
+            tpl = delete_template(tpl_id, family_id=family_id)
             if tpl:
                 who = ASSIGNEE_RU.get(tpl.get("assignee"))
                 name = f"{who} — {tpl['title']}" if who else tpl["title"]

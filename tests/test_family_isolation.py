@@ -95,9 +95,17 @@ def leaks(text, fid):
     return [w for w in (text or "").replace("<", " ").split() if w.startswith(other + "-")]
 
 
-seed()
-from db import expand_templates  # noqa: E402
-expand_templates(TODAY)
+def reset():
+    """Same ids every time: a leaking press in one check must not hide the next one."""
+    from db import expand_templates
+    with connect() as c:
+        c.execute("TRUNCATE tasks, task_templates, habit_marks, blocks, family_chats, "
+                  "reminders, block_reminders, digest_log RESTART IDENTITY CASCADE")
+    seed()
+    expand_templates(TODAY)
+
+
+reset()
 
 
 # ------------------------------------------------------------------
@@ -191,7 +199,180 @@ def group_startup():
             os.environ["AGENT_FAMILY_ID"] = saved
 
 
-GROUPS = [group_summaries, group_startup]
+# ------------------------------------------------------------------
+# 2. Writes: legacy messages and buttons
+# ------------------------------------------------------------------
+
+class FakeQuery:
+    def __init__(self, data, chat_id, user_id, text="☀️ сводка"):
+        self.data = data
+        self.from_user = NS(id=user_id)
+        self.message = NS(chat_id=chat_id, message_id=1, text=text, text_html=text,
+                          reply_markup=None)
+        self.answers, self.edits = [], []
+
+    async def answer(self, text=""):
+        self.answers.append(text)
+
+    async def edit_message_text(self, text, **kw):
+        self.edits.append(NS(text=text, **kw))
+
+    async def edit_message_reply_markup(self, **kw):
+        self.edits.append(NS(text=None, **kw))
+
+
+async def press(data, chat_id, user_id, text="☀️ сводка"):
+    import bot
+    q = FakeQuery(data, chat_id, user_id, text)
+    await bot.on_callback(NS(callback_query=q), NS(bot=None, bot_data={}))
+    return q
+
+
+def rule(title):
+    with connect() as c:
+        return c.execute("SELECT * FROM task_templates WHERE title = %s", (title,)).fetchone()
+
+
+def snapshot():
+    with connect() as c:
+        return (c.execute("SELECT id, status, date, list, family_id, title FROM tasks "
+                          "ORDER BY id").fetchall(),
+                c.execute("SELECT id, active, weekdays, family_id FROM task_templates "
+                          "ORDER BY id").fetchall(),
+                c.execute("SELECT * FROM habit_marks ORDER BY task_id").fetchall())
+
+
+async def group_buttons_family():
+    for mode in ("legacy", "agent"):
+        os.environ["MODE"] = mode
+        print(f"\nButtons on the other family's items, MODE={mode}")
+        for fid, chat, user in ((2, CHAT2, ANNA_TG), (1, CHAT1, VOVA_TG)):
+            o = F[OTHER[fid]]
+            t_today, t_daily = task_id(f"{o}-today"), task_id(f"{o}-daily")
+            r = rule(f"{o}-rule")["id"]
+            for data in (f"done:{t_today}", f"pto:{t_today}:1", f"pto:{t_today}:x",
+                         f"cancel:{t_today}", f"hmark:{t_daily}", f"tpl_off:{r}",
+                         f"tpl_del:{r}"):
+                reset()
+                before = snapshot()
+                q = await press(data, chat, user, "🔁 x" if data.startswith("hmark") else "☀️ x")
+                check(f"family {fid} chat, «{data}» on family {OTHER[fid]} item: nothing changed",
+                      snapshot() == before, q.answers)
+            q = await press(f"post:{t_today}", chat, user)
+            shown = " ".join(b.text for e in q.edits if getattr(e, "reply_markup", None)
+                             for row in e.reply_markup.inline_keyboard for b in row)
+            check(f"family {fid} chat, «post» on family {OTHER[fid]} task: title not shown",
+                  f"{o}-today" not in shown, shown)
+            reset()
+            with connect() as c:
+                c.execute("UPDATE task_templates SET active = FALSE WHERE id = %s", (r,))
+            before = snapshot()
+            await press(f"tpl_on:{r}", chat, user)
+            check(f"family {fid} chat, «tpl_on» on family {OTHER[fid]} rule: nothing changed",
+                  snapshot() == before)
+        reset()
+
+        before = snapshot()
+        await press(f"done:{task_id('F1-today')}", STRANGER_CHAT, 4242)
+        check("unknown chat: «done» changes nothing", snapshot() == before)
+
+    os.environ["MODE"] = "agent"
+    print("\nButtons on own items still work")
+    q = await press(f"done:{task_id('F2-timed')}", CHAT2, ANNA_TG)
+    check("family 2 closes its own task", status("F2-timed") == "done", q.answers)
+    q = await press(f"done:{task_id('F1-timed')}", CHAT1, VOVA_TG)
+    check("family 1 closes its own task", status("F1-timed") == "done", q.answers)
+    os.environ["MODE"] = "legacy"
+    q = await press(f"hmark:{task_id('F1-daily')}", CHAT1, VOVA_TG, "🔁 x")
+    with connect() as c:
+        marked = c.execute("SELECT 1 FROM habit_marks WHERE task_id = %s",
+                           (task_id("F1-daily"),)).fetchone()
+    check("legacy: family 1 marks its habit", marked is not None, q.answers)
+
+
+class FakeParse:
+    """Stands in for the legacy LLM parser: returns a fixed result."""
+    def __init__(self, result):
+        self.result, self.calls = result, []
+
+    def __call__(self, text, open_tasks, today):
+        self.calls.append(open_tasks)
+        return dict(self.result, _usage={})
+
+
+def group_legacy_messages():
+    import handle
+    import router
+    os.environ["MODE"] = "legacy"
+    print("\nLegacy messages")
+    real = handle.parse
+    try:
+        for fid, chat in ((1, CHAT1), (2, CHAT2)):
+            o = OTHER[fid]
+            for action, extra in (("complete", {}), ("cancel", {}),
+                                  ("reschedule", {"new_date": None, "keep_time": True})):
+                reset()
+                handle.parse = FakeParse(dict({"action": action,
+                                               "task_id": task_id(f"{F[o]}-overdue")}, **extra))
+                before = snapshot()
+                router.route_message("закрой это", chat, None, None)
+                check(f"family {fid} chat: legacy {action} of family {o} task does nothing",
+                      snapshot() == before)
+            reset()
+            handle.parse = FakeParse({"action": "cancel", "task_id": task_id(f"{F[o]}-today")})
+            before = snapshot()
+            router.route_message("отмени все", chat, None, None)
+            check(f"family {fid} chat: legacy «отмени все» does not touch family {o}",
+                  snapshot() == before)
+
+        reset()
+        spy = FakeParse({"action": "clarify", "clarification": {"question": "?", "options": []}})
+        handle.parse = spy
+        router.route_message("что-то", CHAT1, None, None)
+        titles = [t["title"] for t in (spy.calls[0] if spy.calls else [])]
+        check("family 1 legacy parser sees only family 1 open tasks",
+              titles and all(t.startswith("F1-") for t in titles), titles)
+
+        handle.parse = FakeParse({"action": "create", "tasks": [{
+            "title": "купить хлеб", "assignee": None, "list": "backlog", "date": None,
+            "time_mode": "undated"}]})
+        router.route_message("купить хлеб", CHAT1, None, None)
+        with connect() as c:
+            row = c.execute("SELECT family_id FROM tasks WHERE title = 'купить хлеб'").fetchone()
+        check("legacy task without a person goes to the chat's family", row and row["family_id"] == 1,
+              row)
+
+        handle.parse = spy
+        spy.calls.clear()
+        before = snapshot()
+        r = router.route_message("купить молоко", CHAT2, None, None)
+        check("legacy mode in family 2 chat (no legacy members): refused, parser not called",
+              not spy.calls and snapshot() == before, r and r.text)
+        before = snapshot()
+        r = router.route_message("купить молоко", STRANGER_CHAT, None, 4242)
+        check("legacy mode in an unknown chat: refused, parser not called",
+              not spy.calls and snapshot() == before, r and r.text)
+
+        # Same rule title in both families: family 1 must create its own, not
+        # "update" family 2's (find_active_template had no family filter).
+        with connect() as c:
+            c.execute("""INSERT INTO task_templates (family_id, title, weekdays, time_mode)
+                         VALUES (2, 'домашка', '{4}', 'allday')""")
+        mon = TODAY + timedelta(days=(7 - TODAY.weekday()) % 7 or 7)
+        handle.parse = FakeParse({"action": "create", "tasks": [{
+            "title": "домашка", "assignee": None, "list": "scheduled", "date": mon.isoformat(),
+            "time_mode": "allday"}]})
+        router.route_message("домашка понедельник среда четверг", CHAT1, None, None)
+        with connect() as c:
+            rows = c.execute("SELECT family_id, weekdays FROM task_templates "
+                             "WHERE title = 'домашка' ORDER BY family_id").fetchall()
+        check("legacy rule: family 2's rule with the same title untouched, family 1 gets its own",
+              [(r["family_id"], r["weekdays"]) for r in rows] == [(1, [0, 2, 3]), (2, [4])], rows)
+    finally:
+        handle.parse = real
+
+
+GROUPS = [group_summaries, group_startup, group_buttons_family, group_legacy_messages]
 
 
 async def main():
