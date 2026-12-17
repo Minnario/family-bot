@@ -46,15 +46,19 @@ def unified() -> bool:
     return current_mode() == AGENT
 
 
-def blocks_for_range(d1: date, d2: date, family_id: Optional[int] = None
-                     ) -> List[Dict[str, Any]]:
-    """Смены, школа и прочая занятость (без сна) с именами людей."""
+def blocks_for_range(d1: date, d2: date, family_id: int) -> List[Dict[str, Any]]:
+    """Смены, школа и прочая занятость (без сна) с именами людей.
+
+    family_id is required: without it the week digest showed every
+    family's shifts (family isolation plan)."""
+    if family_id is None:
+        raise ValueError("family_id is required")
     with connect() as c:
         return c.execute("""
             SELECT b.*, m.name AS member
               FROM blocks b JOIN members m ON m.id = b.member_id
              WHERE b.kind <> 'sleep'
-               AND (%(fid)s::int IS NULL OR b.family_id = %(fid)s)
+               AND b.family_id = %(fid)s
                AND (b.date BETWEEN %(d1)s AND %(d2)s OR b.weekdays IS NOT NULL)
              ORDER BY b.time_start, m.sort_order
         """, {"fid": family_id, "d1": d1, "d2": d2}).fetchall()

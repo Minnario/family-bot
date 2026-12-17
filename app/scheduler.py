@@ -27,7 +27,7 @@ from dotenv import load_dotenv
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from db import (EXPAND_DAYS, expand_templates, record_reminder,
+from db import (EXPAND_DAYS, expand_templates, family_by_chat, record_reminder,
                 reminder_sent, tasks_daypart_now, tasks_timed_today)
 from ui import (DAYPART_HEADING, build_evening, build_morning, build_reminder,
                 name_prefix)
@@ -110,7 +110,11 @@ async def morning_digest(bot, chat_id: int, now: Optional[datetime] = None) -> N
     отдельным сообщением, группу отключат в первую же неделю.
     """
     now = now or datetime.now(TZ)
-    text, kb = build_morning(now.date())
+    fid = family_by_chat(chat_id)
+    if fid is None:
+        log.error("утренняя сводка: чат %s не привязан к семье — не отправлена", chat_id)
+        return
+    text, kb = build_morning(now.date(), fid)
     await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
     log.info("утренняя сводка отправлена")
 
@@ -121,7 +125,11 @@ async def evening_digest(bot, chat_id: int, now: Optional[datetime] = None) -> N
     вечером можно закрыть или перенести прямо отсюда.
     """
     now = now or datetime.now(TZ)
-    text, kb = build_evening(now.date())
+    fid = family_by_chat(chat_id)
+    if fid is None:
+        log.error("вечерняя сверка: чат %s не привязан к семье — не отправлена", chat_id)
+        return
+    text, kb = build_evening(now.date(), fid)
     await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
     log.info("вечерняя сверка отправлена")
 

@@ -241,7 +241,12 @@ def _normalize(text: str) -> str:
     return cleaned
 
 
-def try_command(text: str) -> Optional[Reply]:
+# Reply for a chat that is not linked to any family. Same words as the
+# agent's no_family, so both modes refuse the same way.
+NO_FAMILY = "Этот чат не привязан к семье."
+
+
+def try_command(text: str, family_id: Optional[int]) -> Optional[Reply]:
     """
     Готовый ответ, если текст — фиксированная команда. Иначе None.
 
@@ -249,34 +254,41 @@ def try_command(text: str) -> Optional[Reply]:
     нажимает вариант переспроса, вариант надо сначала проверить по
     таблице команд. Иначе «Посмотреть список дел» склеивается с
     исходной фразой, снова идёт в парсер и снова возвращает переспрос.
+
+    family_id — the family of the chat, resolved once at the entry point
+    (router.resolve_family). None = unknown chat: only the help text is
+    allowed, every summary is refused.
     """
     kind = COMMANDS.get(_normalize(text))
     if not kind:
         return None
-    return _run_command(kind, datetime.now(TZ).date())
+    if family_id is None and kind != "help":
+        log.warning("command %r refused: chat has no family", kind)
+        return Reply(NO_FAMILY, None)
+    return _run_command(kind, datetime.now(TZ).date(), family_id)
 
 
-def _run_command(kind: str, today: date) -> Reply:
+def _run_command(kind: str, today: date, family_id: Optional[int]) -> Reply:
     """Собирает нужную сводку. Текст и кнопки уже готовы в ui.py."""
-    if kind == "week":
-        text, kb = build_week(today)
+    if kind == "help":
+        text, kb = build_help()
+    elif kind == "week":
+        text, kb = build_week(today, family_id)
     elif kind == "month":
-        text, kb = build_month(today)
+        text, kb = build_month(today, family_id)
     elif kind == "all":
-        text, kb = build_all(today)
+        text, kb = build_all(today, family_id)
     elif kind == "rules":
-        text, kb = build_rules()
+        text, kb = build_rules(family_id)
     elif kind == "backlog":
-        text, kb = build_backlog(today)
+        text, kb = build_backlog(today, family_id)
     elif kind == "daily":
         # Отметки читаются из базы, а не берутся пустыми: иначе новый
         # вызов команды рисует чистые галочки, а нажатие на такую
         # кнопку снимает отметку, которая на самом деле стоит.
-        text, kb = build_daily(marked_habits(today))
-    elif kind == "help":
-        text, kb = build_help()
+        text, kb = build_daily(marked_habits(today, family_id), family_id)
     else:
-        text, kb = build_morning(today)
+        text, kb = build_morning(today, family_id)
     return Reply(text, None, kb, True)
 
 
@@ -781,7 +793,8 @@ def _create_rules(tasks: List[Dict[str, Any]], weekdays: List[int],
 
 def handle_message(text: str,
                    chat_id: int = CLI_CHAT_ID,
-                   message_id: Optional[int] = None) -> str:
+                   message_id: Optional[int] = None,
+                   family_id: Optional[int] = None) -> str:
     """
     Принимает фразу, возвращает текст ответа для чата.
 
@@ -794,7 +807,7 @@ def handle_message(text: str,
     # Команды чтения — до парсера и до запроса открытых задач.
     # В message_log не пишем: журнал существует ради разбора ошибок
     # парсера, а здесь парсер не участвует.
-    command = try_command(text)
+    command = try_command(text, family_id)
     if command:
         return command
 
@@ -829,7 +842,7 @@ def handle_message(text: str,
                 or _resolve_by_active_hours(text, result))
         if auto:
             return handle_message(f"{text}\n{CLARIFY_MARK} {auto}",
-                                  chat_id, message_id)
+                                  chat_id, message_id, family_id)
 
     # --- переспрос ---
     # Пока текстом. Когда появится Telegram, здесь будут кнопки.
@@ -971,4 +984,5 @@ if __name__ == "__main__":
 
     phrase = " ".join(sys.argv[1:])
     print(f"> {phrase}\n")
-    print(handle_message(phrase).text)
+    # Command line: family 1, named explicitly (dev tool, no chat to resolve).
+    print(handle_message(phrase, family_id=1).text)

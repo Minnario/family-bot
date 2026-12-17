@@ -74,15 +74,15 @@ check("кнопки ✅ у дел дня остались", kb is not None and a
     "аудиология" in b.text for row in kb.inline_keyboard for b in row), kb)
 
 print("\nРежим агента: неделя, месяц, всё")
-text, _ = ui.build_week(TODAY)
+text, _ = ui.build_week(TODAY, 1)
 check("неделя: смена завтра рядом с делом по времени",
       "16:00–23:00  💼 Вова — работа\n  16:00  Сева — теннис" in text, text)
 check("неделя: ежедневные в каждом дне", text.count("Вова — зарядка") == 7, text.count("зарядка"))
-text, _ = ui.build_month(TODAY)
+text, _ = ui.build_month(TODAY, 1)
 check("месяц: ежедневные одной строкой сверху, не в каждом дне",
       text.count("зарядка") == 1 and "Каждый день" in text, text[:400])
 check("месяц: смены видны", "💼 Вова — работа" in text)
-text, _ = ui.build_all(TODAY)
+text, _ = ui.build_all(TODAY, 1)
 check("«сводка вся»: смены в днях, отдельные дела — отдельно, без блока «Ежедневные»",
       "💼 Вова — работа" in text and "Отдельные дела" in text and "купить цемент" in text
       and "Ежедневные:" not in text, text)
@@ -90,12 +90,12 @@ with connect() as c:
     for i in range(12):
         c.execute("""INSERT INTO tasks (family_id, member_id, title, list, time_mode, time_start, carry_over)
                      VALUES (1, 2, %s, 'daily', 'exact', '09:00', FALSE)""", (f"привычка номер {i}",))
-text, _ = ui.build_month(TODAY)
+text, _ = ui.build_month(TODAY, 1)
 check(f"месяц с 15 ежедневными — в пределах Telegram ({len(text)} < 4096)", len(text) < 4096)
 
 print("\nСтарый режим — как раньше")
 os.environ["MODE"] = "legacy"
-text, _ = ui.build_morning(TODAY)
+text, _ = ui.build_morning(TODAY, 1)
 check("старая сводка: блок «Ежедневно», без смен", "Ежедневно" in text and "💼" not in text, text)
 
 print("\nАгент видит ежедневные в календаре")
@@ -169,7 +169,7 @@ check("ночная смена (22–06) видна весь день",
       cv.block_ahead({"time_start": __import__("datetime").time(22, 0),
                       "time_end": __import__("datetime").time(6, 0)}, 23 * 60), "")
 ui._now_min = lambda today: 12 * 60
-text, _ = ui.build_week(TODAY)
+text, _ = ui.build_week(TODAY, 1)
 today_part = text.split("</b>")[2] if text.count("</b>") > 2 else text
 check("сводка на неделю: сегодня без начавшегося, завтра — полностью",
       text.count("Вова — зарядка") == 6 and "11:00  аудиология" not in text, text[:500])
@@ -215,7 +215,7 @@ check("rule_tasks skips days that already have a task",
       not [r for r in rule_tasks(TODAY, TODAY + timedelta(days=EXPAND_DAYS - 1), 1)
            if r["template_id"] == tpl])
 ui._now_min = lambda today: None
-text, _ = ui.build_month(TODAY)
+text, _ = ui.build_month(TODAY, 1)
 check("month digest (buttons) uses the rule beyond the window too",
       text.count("корт") >= want - 2, text.count("корт"))
 ui._now_min = _real_now_min

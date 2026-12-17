@@ -17,6 +17,7 @@ import os
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Optional
 
 from dotenv import load_dotenv
 from html import escape
@@ -35,7 +36,7 @@ from db import (cancel_task, complete_task, delete_template,
                 resume_template, toggle_habit_mark)
 from agent.config import AGENT, current_mode
 from handle import try_command
-from router import route_media, route_message
+from router import resolve_family, route_media, route_message
 from parser import TZ
 from scheduler import register_jobs
 from ui import (build_all, build_backlog, build_daily, build_evening,
@@ -325,7 +326,7 @@ async def _answer(query, text: str = "") -> None:
         pass
 
 
-async def _rerender(query, chat_id: int) -> None:
+async def _rerender(query, chat_id: int, family_id: Optional[int] = None) -> None:
     """
     Перерисовывает сообщение, под которым нажали кнопку.
 
@@ -340,28 +341,30 @@ async def _rerender(query, chat_id: int) -> None:
     today = datetime.now(TZ).date()
     head = (query.message.text or "")[:2]
 
-    # В режиме агента сводка — только дела семьи этого чата.
-    family_id = None
-    if current_mode() == AGENT:
-        from agent import store
-        family_id = await asyncio.to_thread(store.family_by_chat, chat_id)
+    # Only the family of this chat, in both modes. Before the fix only
+    # the agent's morning/evening were filtered; the rest showed everyone.
+    if family_id is None:
+        family_id = await asyncio.to_thread(
+            resolve_family, chat_id, query.from_user.id if query.from_user else None)
+    if family_id is None:
+        return
 
     if head.startswith("🌙"):
         text, kb = build_evening(today, family_id)
     elif head.startswith("☀"):
         text, kb = build_morning(today, family_id)
     elif head.startswith("📅"):
-        text, kb = build_week(today)
+        text, kb = build_week(today, family_id)
     elif head.startswith("🗓"):
-        text, kb = build_month(today)
+        text, kb = build_month(today, family_id)
     elif head.startswith("🧾"):
-        text, kb = build_all(today)
+        text, kb = build_all(today, family_id)
     elif head.startswith("📌"):
-        text, kb = build_backlog(today)
+        text, kb = build_backlog(today, family_id)
     elif head.startswith("📋"):
-        text, kb = build_rules()
+        text, kb = build_rules(family_id)
     elif head.startswith("🔁"):
-        text, kb = build_daily(marked_habits(today))
+        text, kb = build_daily(marked_habits(today, family_id), family_id)
     else:
         # Точечное напоминание или пинг на часть дня: задача закрыта,
         # перерисовывать нечего — убираем кнопки и помечаем сообщение.
@@ -410,7 +413,9 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             # список дел» — это запрос на чтение, и склеивать его
             # с исходной фразой нельзя: парсер снова не поймёт и снова
             # предложит тот же переспрос.
-            reply = await asyncio.to_thread(try_command, choice)
+            family_id = await asyncio.to_thread(
+                resolve_family, query.message.chat_id, query.from_user.id)
+            reply = await asyncio.to_thread(try_command, choice, family_id)
 
             if reply is None and current_mode() == AGENT:
                 # Агент помнит разговор: ему достаточно самого ответа
@@ -427,7 +432,8 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 # «пилатес в 9 — 21:00» превращалось в 09:00–21:00.
                 combined = f"{pending['original']}\nУточнение: {choice}"
                 reply = await asyncio.to_thread(
-                    route_message, combined, query.message.chat_id)
+                    route_message, combined, query.message.chat_id, None,
+                    query.from_user.id)
 
             await _safe_edit(
                 query.edit_message_text(f"{query.message.text}\n\n→ {choice}"))
@@ -508,9 +514,11 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             # статус привычки не меняется, напоминания и сводки её
             # не видят. Подробности в миграции 003.
             today = datetime.now(TZ).date()
+            family_id = await asyncio.to_thread(
+                resolve_family, query.message.chat_id, query.from_user.id)
             on = await asyncio.to_thread(toggle_habit_mark, int(rest), today)
-            marked = await asyncio.to_thread(marked_habits, today)
-            text, kb = await asyncio.to_thread(build_daily, marked)
+            marked = await asyncio.to_thread(marked_habits, today, family_id)
+            text, kb = await asyncio.to_thread(build_daily, marked, family_id)
             await _safe_edit(query.edit_message_text(
                 text, parse_mode="HTML", reply_markup=kb))
             await _answer(query, "Отмечено" if on else "Снято")
@@ -561,6 +569,37 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 # ------------------------------------------------------------------
 
+def link_env_chat(chat_id: int) -> Optional[int]:
+    """
+    The group from .env is the main chat of one family. Returns that family.
+
+    Linked in BOTH modes now: legacy mode also finds the family by chat
+    (family isolation), and before the fix the link existed only in agent
+    mode. An already linked chat is never moved to another family.
+
+    Which family: AGENT_FAMILY_ID if set. Without it, family 1 — the only
+    family that existed before families were added (migration 004). This
+    default is explicit and logged, so family 1 keeps working after deploy
+    with no .env change; it is listed in docs/family-isolation-plan.md.
+    """
+    from agent import store
+    linked = store.family_by_chat(chat_id)
+    if linked is not None:
+        return linked
+    raw = os.environ.get("AGENT_FAMILY_ID")
+    if raw is None:
+        log.warning("chat %s is not linked to a family; AGENT_FAMILY_ID not set — "
+                    "linking it to family 1 (the original family)", chat_id)
+        raw = "1"
+    fid = int(raw)
+    if store.family(fid) is None:
+        log.error("family %s does not exist — chat %s left unlinked, it will be refused",
+                  fid, chat_id)
+        return None
+    store.link_chat(chat_id, fid, is_main=True)
+    return store.family_by_chat(chat_id)
+
+
 def main() -> None:
     prod = "--prod" in sys.argv
     var = "TELEGRAM_TOKEN_PROD" if prod else "TELEGRAM_TOKEN_DEV"
@@ -581,13 +620,8 @@ def main() -> None:
     # никто боту не пишет, и взять chat_id из входящего сообщения неоткуда.
     chat_var = "TELEGRAM_CHAT_ID_PROD" if prod else "TELEGRAM_CHAT_ID_DEV"
     chat_id = os.environ.get(chat_var)
-    if chat_id and current_mode() == AGENT:
-        # Группа из .env — основной чат семьи (AGENT_FAMILY_ID, по
-        # умолчанию 1): туда идут её сводки, и в ней «Кто ты?»
-        # показывает участников этой семьи. Уже привязанный не трогается.
-        from agent import store
-        store.link_chat(int(chat_id), int(os.environ.get("AGENT_FAMILY_ID", "1")),
-                        is_main=True)
+    if chat_id:
+        link_env_chat(int(chat_id))
     if chat_id:
         register_jobs(app, int(chat_id))
     else:

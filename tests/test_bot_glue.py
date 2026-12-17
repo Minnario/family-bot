@@ -127,6 +127,10 @@ async def press(data, user_id, b, text="", markup=None, ctx=None):
 async def main():
     b = FakeBot()
 
+    # The .env group is linked to family 1 at startup in both modes
+    # (bot.link_env_chat); without a link a chat sees nobody's data.
+    store.link_chat(CHAT, 1, is_main=True)
+
     print("\nСтарый режим (MODE=legacy)")
     os.environ["MODE"] = "legacy"
     replies, _ = await message("что сегодня", 555, b)
@@ -135,7 +139,6 @@ async def main():
 
     print("\nРежим агента (MODE=agent)")
     os.environ["MODE"] = "agent"
-    store.link_chat(CHAT, 1, is_main=True)
     replies, _ = await message("привет", 555, b)
     kb = replies[0].reply_markup
     check("незнакомый получает «Кто ты?» с кнопками", kb and kb.inline_keyboard[0][0].text == "Вова",

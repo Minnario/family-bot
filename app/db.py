@@ -53,6 +53,33 @@ def connect():
     return psycopg.connect(DSN, row_factory=dict_row)
 
 
+def _need_family(family_id: Optional[int]) -> int:
+    """
+    Every family-data query needs a family. None used to mean "all
+    families", which showed one family's tasks to another once a second
+    family was added. Now it is an error, not a silent fallback.
+    """
+    if family_id is None:
+        raise ValueError("family_id is required")
+    return family_id
+
+
+def family_by_chat(chat_id: int) -> Optional[int]:
+    """Family the Telegram chat is linked to (family_chats), or None."""
+    with connect() as conn:
+        row = conn.execute("SELECT family_id FROM family_chats WHERE chat_id = %s",
+                           (chat_id,)).fetchone()
+        return row["family_id"] if row else None
+
+
+def family_by_user(tg_user_id: int) -> Optional[int]:
+    """Family of the member linked to this Telegram user, or None."""
+    with connect() as conn:
+        row = conn.execute("SELECT family_id FROM members WHERE telegram_user_id = %s",
+                           (tg_user_id,)).fetchone()
+        return row["family_id"] if row else None
+
+
 # ------------------------------------------------------------------
 # Запись
 # ------------------------------------------------------------------
@@ -203,7 +230,7 @@ def get_task(task_id: int) -> Optional[Dict[str, Any]]:
             return cur.fetchone()
 
 
-def tasks_for_date(day: date, family_id: Optional[int] = None) -> List[Dict[str, Any]]:
+def tasks_for_date(day: date, family_id: int) -> List[Dict[str, Any]]:
     """
     Задачи на конкретный день. Основа утренней сводки и вечерней сверки.
 
@@ -225,7 +252,7 @@ def tasks_for_date(day: date, family_id: Optional[int] = None) -> List[Dict[str,
                        time_start, time_end, daypart
                   FROM tasks
                  WHERE date = %s AND status = 'pending'
-                   AND (%s::int IS NULL OR family_id = %s)
+                   AND family_id = %s
                  ORDER BY COALESCE(
                               time_start,
                               CASE daypart
@@ -235,11 +262,11 @@ def tasks_for_date(day: date, family_id: Optional[int] = None) -> List[Dict[str,
                               END
                           ) ASC NULLS LAST,
                           id
-            """, (day, family_id, family_id))
+            """, (day, _need_family(family_id)))
             return cur.fetchall()
 
 
-def tasks_beyond(after: date) -> List[Dict[str, Any]]:
+def tasks_beyond(after: date, family_id: int) -> List[Dict[str, Any]]:
     """
     Незакрытые задачи с датой позже `after`. Всё, что не попало
     в сводки из-за их горизонта.
@@ -260,13 +287,14 @@ def tasks_beyond(after: date) -> List[Dict[str, Any]]:
                   FROM tasks t
                  WHERE t.status = 'pending'
                    AND t.date > %s
+                   AND t.family_id = %s
                    AND {_NOT_PAUSED}
                  ORDER BY t.date, t.time_start NULLS LAST, t.id
-            """, (after,))
+            """, (after, _need_family(family_id)))
             return cur.fetchall()
 
 
-def tasks_for_range(start: date, end: date) -> List[Dict[str, Any]]:
+def tasks_for_range(start: date, end: date, family_id: int) -> List[Dict[str, Any]]:
     """
     Задачи за отрезок дней, включая обе границы. Основа сводок
     на неделю и на месяц.
@@ -285,6 +313,7 @@ def tasks_for_range(start: date, end: date) -> List[Dict[str, Any]]:
                        time_start, time_end, daypart
                   FROM tasks
                  WHERE date BETWEEN %s AND %s AND status = 'pending'
+                   AND family_id = %s
                  ORDER BY date ASC,
                           COALESCE(
                               time_start,
@@ -295,7 +324,7 @@ def tasks_for_range(start: date, end: date) -> List[Dict[str, Any]]:
                               END
                           ) ASC NULLS LAST,
                           id
-            """, (start, end))
+            """, (start, end, _need_family(family_id)))
             return cur.fetchall()
 
 
@@ -319,9 +348,9 @@ _NOT_PAUSED = """
 """
 
 
-# Сводки семьи в режиме агента. Без family_id (старый бот) — все дела,
-# как раньше: в базе пока одна семья.
-_FAMILY = "(%(fid)s::int IS NULL OR t.family_id = %(fid)s)"
+# Only this family's tasks. There used to be "family_id IS NULL = all
+# families": harmless with one family, a leak with two.
+_FAMILY = "t.family_id = %(fid)s"
 
 
 def tasks_timed_today(now: datetime) -> List[Dict[str, Any]]:
@@ -414,7 +443,7 @@ def tasks_daypart_now(now: datetime, daypart_name: str) -> List[Dict[str, Any]]:
             return cur.fetchall()
 
 
-def tasks_overdue(today: date, family_id: Optional[int] = None) -> List[Dict[str, Any]]:
+def tasks_overdue(today: date, family_id: int) -> List[Dict[str, Any]]:
     """
     Незакрытые задачи прошедших дней.
 
@@ -436,11 +465,11 @@ def tasks_overdue(today: date, family_id: Optional[int] = None) -> List[Dict[str
                    AND {_NOT_PAUSED}
                    AND {_FAMILY}
                  ORDER BY t.date, t.id
-            """, {"today": today, "fid": family_id})
+            """, {"today": today, "fid": _need_family(family_id)})
             return cur.fetchall()
 
 
-def tasks_backlog(today: date, family_id: Optional[int] = None) -> List[Dict[str, Any]]:
+def tasks_backlog(today: date, family_id: int) -> List[Dict[str, Any]]:
     """Отдельные дела. Дедлайны ближе к сроку идут первыми."""
     with connect() as conn:
         with conn.cursor() as cur:
@@ -452,11 +481,11 @@ def tasks_backlog(today: date, family_id: Optional[int] = None) -> List[Dict[str
                    AND {_NOT_PAUSED}
                    AND {_FAMILY}
                  ORDER BY t.deadline ASC NULLS LAST, t.id
-            """, {"fid": family_id})
+            """, {"fid": _need_family(family_id)})
             return cur.fetchall()
 
 
-def tasks_daily(family_id: Optional[int] = None) -> List[Dict[str, Any]]:
+def tasks_daily(family_id: int) -> List[Dict[str, Any]]:
     """
     Ежедневные дела — для сводок и списка привычек.
 
@@ -480,12 +509,11 @@ def tasks_daily(family_id: Optional[int] = None) -> List[Dict[str, Any]]:
                    AND {_NOT_PAUSED}
                    AND {_FAMILY}
                  ORDER BY t.time_start NULLS LAST, t.daypart NULLS LAST, t.id
-            """, {"fid": family_id})
+            """, {"fid": _need_family(family_id)})
             return cur.fetchall()
 
 
-def deadlines_soon(today: date, days: int = 1,
-                   family_id: Optional[int] = None) -> List[Dict[str, Any]]:
+def deadlines_soon(today: date, family_id: int, days: int = 1) -> List[Dict[str, Any]]:
     """Задачи с дедлайном сегодня или в ближайшие N дней."""
     with connect() as conn:
         with conn.cursor() as cur:
@@ -499,7 +527,7 @@ def deadlines_soon(today: date, days: int = 1,
                    AND {_FAMILY}
                  ORDER BY t.deadline, t.id
             """, {"today": today, "limit": today + timedelta(days=days),
-                  "fid": family_id})
+                  "fid": _need_family(family_id)})
             return cur.fetchall()
 
 
@@ -547,8 +575,8 @@ def create_template(t: Dict[str, Any]) -> int:
             return cur.fetchone()["id"]
 
 
-def list_templates(active_only: bool = True) -> List[Dict[str, Any]]:
-    """Правила недели. По умолчанию только действующие."""
+def list_templates(family_id: int, active_only: bool = True) -> List[Dict[str, Any]]:
+    """Правила недели семьи. По умолчанию только действующие."""
     with connect() as conn:
         with conn.cursor() as cur:
             cur.execute(f"""
@@ -556,9 +584,9 @@ def list_templates(active_only: bool = True) -> List[Dict[str, Any]]:
                        time_start, time_end, daypart, reminder_lead,
                        active, created_at
                   FROM task_templates
-                 {"WHERE active" if active_only else ""}
+                 WHERE family_id = %s {"AND active" if active_only else ""}
                  ORDER BY time_start NULLS LAST, id
-            """)
+            """, (_need_family(family_id),))
             return cur.fetchall()
 
 
@@ -746,7 +774,7 @@ def expand_templates(start: date, days: int = EXPAND_DAYS) -> int:
             return cur.rowcount
 
 
-def rule_tasks(d1: date, d2: date, family_id: Optional[int] = None,
+def rule_tasks(d1: date, d2: date, family_id: int,
                member_id: Optional[int] = None) -> List[Dict[str, Any]]:
     """
     Tasks from active weekly rules ("tennis Tue and Thu") on days where
@@ -774,17 +802,17 @@ def rule_tasks(d1: date, d2: date, family_id: Optional[int] = None,
                   LEFT JOIN members m ON m.id = tt.member_id
                  WHERE tt.active
                    AND (EXTRACT(ISODOW FROM d)::int - 1) = ANY(tt.weekdays)
-                   AND (%(fid)s::int IS NULL OR tt.family_id = %(fid)s)
+                   AND tt.family_id = %(fid)s
                    AND (%(mid)s::int IS NULL OR tt.member_id = %(mid)s)
                    AND NOT EXISTS (SELECT 1 FROM tasks t
                                     WHERE t.template_id = tt.id AND t.date = d::date)
                  ORDER BY d, tt.time_start NULLS LAST, tt.id
-            """, {"d1": d1, "d2": d2, "fid": family_id, "mid": member_id})
+            """, {"d1": d1, "d2": d2, "fid": _need_family(family_id), "mid": member_id})
             return cur.fetchall()
 
 
 def rule_tasks_after_window(d1: date, d2: date, today: date,
-                            family_id: Optional[int] = None,
+                            family_id: int,
                             member_id: Optional[int] = None) -> List[Dict[str, Any]]:
     """rule_tasks() beyond the expansion window only: inside it the tasks already exist."""
     start = max(d1, today + timedelta(days=EXPAND_DAYS))
@@ -802,12 +830,15 @@ def rule_tasks_after_window(d1: date, d2: date, today: date,
 # новой команде. Таблица нужна ровно для того, чтобы не терялась.
 
 
-def marked_habits(day: date) -> frozenset:
-    """Id привычек, отмеченных в этот день."""
+def marked_habits(day: date, family_id: int) -> frozenset:
+    """Id привычек семьи, отмеченных в этот день."""
     with connect() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT task_id FROM habit_marks WHERE mark_date = %s", (day,))
+            cur.execute("""
+                SELECT hm.task_id FROM habit_marks hm
+                  JOIN tasks t ON t.id = hm.task_id
+                 WHERE hm.mark_date = %s AND t.family_id = %s
+            """, (day, _need_family(family_id)))
             return frozenset(r["task_id"] for r in cur.fetchall())
 
 
@@ -1114,7 +1145,7 @@ if __name__ == "__main__":
     })
     print(f"id={tpl}")
 
-    saved = [t for t in list_templates() if t["id"] == tpl][0]
+    saved = [t for t in list_templates(1) if t["id"] == tpl][0]
     print(f"  дни в базе: {saved['weekdays']}  (ждали [0, 1, 2, 3])")
 
     monday = date(2026, 9, 14)
@@ -1153,20 +1184,20 @@ if __name__ == "__main__":
     print("Отметка...", end=" ")
     on = toggle_habit_mark(habit, date.today())
     print(f"поставлена={on}  (ждали True)")
-    print(f"  отмечено сегодня: {sorted(marked_habits(date.today()))}"
+    print(f"  отмечено сегодня: {sorted(marked_habits(date.today(), 1))}"
           f"  (ждали [{habit}])")
 
     print("Повторное нажатие...", end=" ")
     off = toggle_habit_mark(habit, date.today())
     print(f"поставлена={off}  (ждали False)")
-    print(f"  отмечено сегодня: {sorted(marked_habits(date.today()))}"
+    print(f"  отмечено сегодня: {sorted(marked_habits(date.today(), 1))}"
           f"  (ждали [])")
 
     print("Отметка на вчера не мешает сегодняшней...", end=" ")
     toggle_habit_mark(habit, date.today() - timedelta(days=1))
     toggle_habit_mark(habit, date.today())
-    y = sorted(marked_habits(date.today() - timedelta(days=1)))
-    t = sorted(marked_habits(date.today()))
+    y = sorted(marked_habits(date.today() - timedelta(days=1), 1))
+    t = sorted(marked_habits(date.today(), 1))
     print(f"вчера={y}, сегодня={t}  (ждали по одной в каждом дне)")
 
     print("Чистка старых отметок...", end=" ")

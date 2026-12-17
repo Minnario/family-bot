@@ -327,11 +327,12 @@ def daily_line(task: Dict[str, Any]) -> str:
             f"{name_prefix(task)}{escape(task['title'])}")
 
 
-def build_morning(today: date, family_id: Optional[int] = None
+def build_morning(today: date, family_id: int
                   ) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
     """Утренняя сводка. Возвращает готовый текст и кнопки.
 
-    family_id — только дела этой семьи (режим агента). Без него — все."""
+    family_id — only this family's tasks, in both modes. Every build_*
+    takes it: a summary without a family showed all families."""
     today_tasks = tasks_for_date(today, family_id)
     overdue = tasks_overdue(today, family_id)
     deadlines = deadlines_soon(today, days=1, family_id=family_id)
@@ -377,7 +378,7 @@ def build_morning(today: date, family_id: Optional[int] = None
                                          overdue_rows(overdue, today))
 
 
-def build_evening(today: date, family_id: Optional[int] = None
+def build_evening(today: date, family_id: int
                   ) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
     """Вечерняя сверка: что осталось незакрытым. family_id — как в build_morning."""
     left = tasks_for_date(today, family_id)
@@ -412,7 +413,7 @@ def build_evening(today: date, family_id: Optional[int] = None
     return "\n".join(lines), task_buttons(left)
 
 
-def _build_period(today: date, days: int, icon: str, heading: str
+def _build_period(today: date, days: int, icon: str, heading: str, family_id: int
                   ) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
     """
     Общая вёрстка для сводок на неделю и на месяц. Различаются только
@@ -428,16 +429,16 @@ def _build_period(today: date, days: int, icon: str, heading: str
     и ничего не сообщает.
     """
     last = today + timedelta(days=days - 1)
-    tasks = tasks_for_range(today, last)
+    tasks = tasks_for_range(today, last, family_id)
 
     head = (f"{icon} <b>{heading}: {today.day} {MONTHS_RU[today.month - 1]} — "
             f"{last.day} {MONTHS_RU[last.month - 1]}</b>")
 
     if cal.unified():
-        lines = [head] + _unified_days(today, last, tasks)
+        lines = [head] + _unified_days(today, last, tasks, family_id)
         if len(lines) == 1:
             return f"{head}\n\nНичего не запланировано.", None
-        beyond = len(tasks_beyond(last))
+        beyond = len(tasks_beyond(last, family_id))
         if beyond:
             lines += ["", f"<i>После {last.day} {MONTHS_RU[last.month - 1]} "
                           f"ещё {beyond} {plural_tasks(beyond)} — смотри «сводка вся».</i>"]
@@ -477,7 +478,7 @@ def _build_period(today: date, days: int, icon: str, heading: str
     #
     # Куда идти за подробностями, говорим прямо: угадывать команду
     # по намёку человек не обязан.
-    beyond = len(tasks_beyond(last))
+    beyond = len(tasks_beyond(last, family_id))
     if beyond:
         lines.append("")
         lines.append(f"<i>После {last.day} {MONTHS_RU[last.month - 1]} "
@@ -497,16 +498,17 @@ def _period_label(d: date, today: date) -> str:
     return f"{WEEKDAYS_SHORT[d.weekday()]} {dm}"
 
 
-def _unified_days(today: date, last: date, tasks: List[Dict[str, Any]]) -> List[str]:
+def _unified_days(today: date, last: date, tasks: List[Dict[str, Any]],
+                  family_id: int) -> List[str]:
     """
     Дни отрезка единым календарём (режим агента): смены, дела и
     ежедневные по времени. Ежедневные повторяются в каждом дне только
     на коротких отрезках, на длинных — одной строкой сверху.
     """
-    blocks = cal.blocks_for_range(today, last)
+    blocks = cal.blocks_for_range(today, last, family_id)
     # Weekly series beyond the expansion window too (owner, 17.12).
-    tasks = list(tasks) + rule_tasks_after_window(today, last, today)
-    dailies = tasks_daily()
+    tasks = list(tasks) + rule_tasks_after_window(today, last, today, family_id)
+    dailies = tasks_daily(family_id)
     per_day = (last - today).days + 1 <= cal.DAILY_PER_DAY_MAX_DAYS
     lines = [] if per_day else cal.daily_summary(dailies, task_line)
     d = today
@@ -520,29 +522,29 @@ def _unified_days(today: date, last: date, tasks: List[Dict[str, Any]]) -> List[
     return lines
 
 
-def build_week(today: date) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
+def build_week(today: date, family_id: int) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
     """Неделя вперёд, сгруппированная по дням."""
-    return _build_period(today, 7, "📅", "Неделя")
+    return _build_period(today, 7, "📅", "Неделя", family_id)
 
 
-def build_month(today: date) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
+def build_month(today: date, family_id: int) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
     """
     Месяц вперёд. Значок отличается от недельного намеренно: bot.py
     определяет по нему, какую сводку перерисовать после нажатия кнопки.
     Одинаковые значки означали бы, что месяц после галочки схлопнется
     в неделю.
     """
-    return _build_period(today, 30, "🗓", "Месяц")
+    return _build_period(today, 30, "🗓", "Месяц", family_id)
 
 
-def build_backlog(today: date) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
+def build_backlog(today: date, family_id: int) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
     """
     Отдельные дела — те, у которых нет даты.
 
     В сводки по дням они не попадают по определению, поэтому до сих пор
     их было видно только вечером в 21:00.
     """
-    backlog = tasks_backlog(today)
+    backlog = tasks_backlog(today, family_id)
 
     if not backlog:
         return "📌 <b>Отдельные дела</b>\n\nПусто.", None
@@ -559,7 +561,7 @@ def build_backlog(today: date) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
     return "\n".join(lines), task_buttons(backlog)
 
 
-def build_all(today: date) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
+def build_all(today: date, family_id: int) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
     """
     Всё сразу: месяц по дням, отдельные дела, ежедневные.
 
@@ -577,10 +579,10 @@ def build_all(today: date) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
     их больше негде. См. overdue_rows.
     """
     last = today + timedelta(days=29)
-    scheduled = tasks_for_range(today, last)
-    overdue = tasks_overdue(today)
-    backlog = tasks_backlog(today)
-    daily = tasks_daily()
+    scheduled = tasks_for_range(today, last, family_id)
+    overdue = tasks_overdue(today, family_id)
+    backlog = tasks_backlog(today, family_id)
+    daily = tasks_daily(family_id)
 
     lines = [f"🧾 <b>Всё сразу: {today.day} {MONTHS_RU[today.month - 1]} — "
              f"{last.day} {MONTHS_RU[last.month - 1]}</b>"]
@@ -591,7 +593,7 @@ def build_all(today: date) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
                   f"{escape(t['title'])}" for t in overdue]
 
     if cal.unified():
-        days = _unified_days(today, last, scheduled)
+        days = _unified_days(today, last, scheduled, family_id)
         lines += days or ["", "На ближайший месяц ничего не запланировано."]
     elif scheduled:
         current = None
@@ -612,7 +614,7 @@ def build_all(today: date) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
     # Дата собирается через day_label(): для дальних дат она уже даёт
     # «ЧТ 23.10», то есть день недели с числом — отдельная группировка
     # по месяцам не нужна.
-    beyond = tasks_beyond(last)
+    beyond = tasks_beyond(last, family_id)
     if beyond:
         lines += ["", "📆 <b>Дальше:</b>"]
         for t in beyond:
@@ -705,14 +707,14 @@ def rule_buttons(rules: List[Dict[str, Any]]
     return InlineKeyboardMarkup(rows)
 
 
-def build_rules() -> Tuple[str, Optional[InlineKeyboardMarkup]]:
+def build_rules(family_id: int) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
     """
     Список правил недели с кнопками управления.
 
     Показываются и приостановленные: иначе правило на паузе исчезает
     из вида, и вернуть его можно только через базу.
     """
-    rules = list_templates(active_only=False)
+    rules = list_templates(family_id, active_only=False)
     if not rules:
         return ("📋 <b>Правила недели</b>\n\n"
                 "Пока ни одного. Правило заводится фразой: назови три дня "
@@ -731,7 +733,7 @@ def build_rules() -> Tuple[str, Optional[InlineKeyboardMarkup]]:
     return "\n".join(lines), rule_buttons(active + paused)
 
 
-def build_daily(marked: frozenset
+def build_daily(marked: frozenset, family_id: int
                 ) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
     """
     Ежедневные дела с отметками «сделал сегодня».
@@ -747,7 +749,7 @@ def build_daily(marked: frozenset
     кнопку снимало отметку, которая на самом деле стояла. Забыть
     аргумент теперь нельзя, Python не даст.
     """
-    daily = tasks_daily()
+    daily = tasks_daily(family_id)
 
     if not daily:
         return ("🔁 <b>Ежедневные дела</b>\n\nПусто.\n"
