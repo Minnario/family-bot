@@ -173,6 +173,11 @@ text, _ = ui.build_week(TODAY)
 today_part = text.split("</b>")[2] if text.count("</b>") > 2 else text
 check("сводка на неделю: сегодня без начавшегося, завтра — полностью",
       text.count("Вова — зарядка") == 6 and "11:00  аудиология" not in text, text[:500])
+text, kb = ui.build_morning(TODAY, 1)
+btns = [r[0].text for r in kb.inline_keyboard] if kb else []
+check("morning digest late (12:00): shift still on, started tasks hidden, no buttons for them",
+      "07:00–13:00" in text and "зарядка" not in text and "аудиология" not in text
+      and not [x for x in btns if "аудиология" in x], (text, btns))
 ui._now_min = _real_now_min
 check("_now_min для другого дня — None", ui._now_min(TOM) is None)
 

@@ -342,8 +342,14 @@ def build_morning(today: date, family_id: Optional[int] = None
 
     if cal.unified():
         # Один календарь: смены, дела и ежедневные по времени (cal).
+        # One rule everywhere (owner, 17.12): what already started is not
+        # shown. Usually the digest comes before everything and hides
+        # nothing; it matters when it comes late. Buttons follow the text.
+        nm = _now_min(today)
         day = cal.day_lines(today, today_tasks, daily,
-                            cal.blocks_for_range(today, today, family_id), task_line)
+                            cal.blocks_for_range(today, today, family_id), task_line, nm)
+        if nm is not None:
+            today_tasks = [t for t in today_tasks if cal.task_ahead(t, nm)]
         lines += day or ["На сегодня ничего не запланировано."]
     elif today_tasks:
         lines += [f"  {task_line(t)}" for t in today_tasks]
