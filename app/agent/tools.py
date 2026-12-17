@@ -111,6 +111,36 @@ def _member(ctx: Ctx, name: Optional[str]) -> Optional[Dict]:
     raise ToolError(f"no family member '{name}'. Members: {names}")
 
 
+# Кого человек назвал сам. Боевой случай 15.12: на «отменить подписку
+# на Курсере» модель записала дело на Вову, хотя он не говорил «мне».
+# Правило Вовы: есть имя — дело этого человека, нет имени — общее.
+SELF_WORDS = re.compile(
+    r"(?<!\w)(я|мне|меня|мной|мой|моя|моё|мое|мои|моих|моим|моему|себе|себя|сам|сама"
+    r"|i|me|my|mine|myself)(?!\w)")
+ROLE_WORDS = {"father": r"пап\w{0,3}|dad\w{0,2}|father",
+              "mother": r"мам\w{0,3}|mom\w{0,2}|mum\w{0,2}|mother"}
+
+
+def _name_re(name: str) -> str:
+    """«Сева» → сев + до трёх букв: «Севе», «Севой», но не «севооборот»."""
+    n = name.strip().casefold()
+    stem = n[:-1] if len(n) > 3 and n[-1] in "аяыиоеуюьйaeiouy" else n
+    return r"(?<!\w)" + re.escape(stem) + r"\w{0,3}(?!\w)"
+
+
+def _named(ctx: Ctx, m: Dict[str, Any]) -> bool:
+    """Назвал ли человек этого участника (по имени, «мне», «папе»)."""
+    if ctx.said is None:
+        return True
+    text = ctx.said
+    if any(re.search(_name_re(n), text) for n in [m["name"], *(m.get("aliases") or [])]):
+        return True
+    role = ROLE_WORDS.get(m.get("role") or "")
+    if role and re.search(r"(?<!\w)(" + role + r")(?!\w)", text):
+        return True
+    return m["id"] == ctx.author["id"] and bool(SELF_WORDS.search(text))
+
+
 def _quiet(ctx: Ctx) -> List[Tuple[int, int]]:
     """Тихие часы семьи; если семья не задавала — как у старого бота."""
     q = [(to_min(r["time_start"]), to_min(r["time_end"]))
@@ -475,8 +505,19 @@ def create_task(ctx: Ctx, title: str, member: Optional[str] = None,
         raise ToolError("title is empty")
     m = _member(ctx, member)
     partner = _member(ctx, with_member)
+    notes = []
+    for who in (m, partner):
+        if who and not _named(ctx, who):
+            notes.append(f"{who['name']} was not named by the person, "
+                         f"so this is a family task (no member)")
+    if m and not _named(ctx, m):
+        m = None
+    if partner and not _named(ctx, partner):
+        partner = None
     if partner and m and partner["id"] == m["id"]:
         partner = None
+    if partner and not m:
+        m, partner = partner, None
     daily = bool(a.get("daily"))
     day = None if daily else _day(ctx, a)
     if day is not None and day < ctx.today:
@@ -496,8 +537,17 @@ def create_task(ctx: Ctx, title: str, member: Optional[str] = None,
            "partner_member_id": partner["id"] if partner else None,
            "list": lst, "date": day,
            "deadline": date.fromisoformat(deadline) if deadline else None, **fields}
+    same = store.same_task(ctx.family_id, title, lst, day, fields.get("time_start"),
+                           row["member_id"])
+    if same:
+        return {"ok": True, "existing": True,
+                "task": _task_out(store.get_task(ctx.family_id, same)),
+                "note": "This task already exists; nothing new was created. "
+                        "Do not create it again."}
     tid = store.insert_task(ctx.family_id, row)
     out: Dict[str, Any] = {"ok": True, "task": _task_out(store.get_task(ctx.family_id, tid))}
+    if notes:
+        out["note"] = "; ".join(notes)
     warnings = [warning] if warning else []
     if day and fields.get("time_start"):
         s = to_min(fields["time_start"])
@@ -519,6 +569,10 @@ def create_series(ctx: Ctx, title: str, weekdays: List[int],
     if not wds or not all(0 <= w <= 6 for w in wds):
         raise ToolError("weekdays: list of 0..6 (0 = Monday)")
     m = _member(ctx, member)
+    note = None
+    if m and not _named(ctx, m):
+        note = f"{m['name']} was not named by the person, so this is a family series"
+        m = None
     fields: Dict[str, Any] = {"time_mode": "allday"}
     if a.get("hour") is not None:
         c = _clock(ctx, a["hour"], a.get("minute") or 0, a.get("part_of_day"))
@@ -530,10 +584,13 @@ def create_series(ctx: Ctx, title: str, weekdays: List[int],
                                                 "weekdays": wds, **fields})
     import db                                   # развёртка — общая со старым ботом
     db.expand_templates(ctx.today)
-    return {"ok": True, "series_id": tpl, "title": title.strip(),
-            "member": m["name"] if m else "Family",
-            "weekdays": [WEEKDAYS_EN[w] for w in wds],
-            "time": fields["time_start"].strftime("%H:%M") if "time_start" in fields else None}
+    out = {"ok": True, "series_id": tpl, "title": title.strip(),
+           "member": m["name"] if m else "Family",
+           "weekdays": [WEEKDAYS_EN[w] for w in wds],
+           "time": fields["time_start"].strftime("%H:%M") if "time_start" in fields else None}
+    if note:
+        out["note"] = note
+    return out
 
 
 def update_task(ctx: Ctx, task_id: int, title: Optional[str] = None,

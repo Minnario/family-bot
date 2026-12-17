@@ -9,11 +9,12 @@
 Работает в режиме агента (MODE=agent). В старом режиме сводки прежние:
 у старого бота смен нет, и поведение не меняется.
 
-Строки дня сортируются по времени начала:
+Строки дня сортируются по времени начала, дела без точного времени — в конце:
     07:00–13:00  💼 Вова — работа
     07:00  Вова — зарядка
     11:00  аудиология
     13:00  Камилла — дневной сон
+    20:00  младших детей ложить спать
     вечером  чистить зубы
 Сон (ночной) не показывается — он каждый день и только мешает читать.
 """
@@ -27,10 +28,13 @@ from db import connect
 
 BLOCK_LABEL = {"work": ("💼", "работа"), "school": ("🏫", "школа"), "other": ("⏳", "занят")}
 
-# Куда в дне встаёт дело без точного времени, но с «утром / днём / вечером»:
-# после дел, начинающихся в это же время, но до следующего часа.
-DAYPART_MIN = {"morning": 9 * 60, "afternoon": 13 * 60, "evening": 19 * 60}
+# Дела без точного времени — в конце дня, после всех дел со временем
+# (Вова, 15.12: «вечером чистить зубы» стояло между 19:00 и 20:00).
+# Между собой: утром < днём < вечером < без всего.
+DAYPART_ORDER = {"morning": 0, "afternoon": 1, "evening": 2}
 NO_TIME = 24 * 60
+# До какой минуты дня часть дня ещё «не прошла» (для сегодняшнего дня).
+DAYPART_END = {"morning": 12 * 60, "afternoon": 17 * 60}
 
 # Сколько ежедневных дел повторять в каждом дне. В неделе — всегда,
 # в месяце (30 дней × 5 привычек = 150 строк) сообщение перевалило бы
@@ -66,9 +70,33 @@ def blocks_on(day: date, blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 def _minutes(t: Dict[str, Any]) -> float:
     if t.get("time_start"):
         return t["time_start"].hour * 60 + t["time_start"].minute
-    if t.get("daypart") in DAYPART_MIN:
-        return DAYPART_MIN[t["daypart"]] + 0.5
-    return NO_TIME
+    return NO_TIME + DAYPART_ORDER.get(t.get("daypart") or "", 3)
+
+
+def _m(x) -> int:
+    return x.hour * 60 + x.minute
+
+
+def task_ahead(t: Dict[str, Any], now_min: int) -> bool:
+    """
+    Сегодняшнее дело ещё впереди? Начавшееся — уже нет (Вова, 15.12:
+    «выдавать только те задачи, которые не наступили»). Дело с концом
+    видно, пока не кончилось; «утром» — до полудня, «днём» — до 17:00.
+    """
+    if t.get("time_start"):
+        s = _m(t["time_start"])
+        if t.get("time_end"):
+            e = _m(t["time_end"])
+            return e <= s or e > now_min
+        return s >= now_min
+    end = DAYPART_END.get(t.get("daypart") or "")
+    return end is None or now_min < end
+
+
+def block_ahead(b: Dict[str, Any], now_min: int) -> bool:
+    """Смена видна, пока не закончилась; ночная (конец < начала) — весь день."""
+    s, e = _m(b["time_start"]), _m(b["time_end"])
+    return e <= s or e > now_min
 
 
 def block_line(b: Dict[str, Any]) -> str:
@@ -79,19 +107,21 @@ def block_line(b: Dict[str, Any]) -> str:
 
 
 def day_lines(day: date, tasks: List[Dict[str, Any]], dailies: List[Dict[str, Any]],
-              blocks: List[Dict[str, Any]], task_line) -> List[str]:
+              blocks: List[Dict[str, Any]], task_line,
+              now_min: Optional[int] = None) -> List[str]:
     """
     Строки одного дня по времени. task_line — та же функция, что в
     остальных сводках (ui.task_line), чтобы дела выглядели одинаково.
     Блок идёт перед делом с тем же временем: смена с 07:00 — фон дня.
+    now_min — для сегодняшнего дня: прошедшее не показываем.
     """
     items: List[Tuple[float, int, str]] = []
     for b in blocks_on(day, blocks):
-        items.append((b["time_start"].hour * 60 + b["time_start"].minute, 0, block_line(b)))
-    for t in tasks:
-        items.append((_minutes(t), 1, task_line(t)))
-    for t in dailies:
-        items.append((_minutes(t), 1, task_line(t)))
+        if now_min is None or block_ahead(b, now_min):
+            items.append((_m(b["time_start"]), 0, block_line(b)))
+    for t in list(tasks) + list(dailies):
+        if now_min is None or task_ahead(t, now_min):
+            items.append((_minutes(t), 1, task_line(t)))
     items.sort(key=lambda x: (x[0], x[1]))
     return [f"  {line}" for _, _, line in items]
 
@@ -150,14 +180,22 @@ def _block_row(b: Dict[str, Any], ru: bool) -> str:
 
 
 def render_range(family_id: int, d1: date, d2: date, today: date, ru: bool = True,
-                 member_id: Optional[int] = None, undated: bool = True) -> str:
+                 member_id: Optional[int] = None, undated: bool = True,
+                 now_min: Optional[int] = None) -> str:
     """
     Календарь семьи за период: дни по порядку, в каждом — смены, дела
     и ежедневные по времени; внизу — дела без даты. Пустые дни
     пропускаются. HTML для Telegram (теги только <b> и <i>).
+
+    Прошедшие дни не показываются, а сегодня (если задан now_min) —
+    только то, что ещё не началось, и смены, которые ещё идут.
     """
     from datetime import timedelta
     from agent import store
+
+    d1 = max(d1, today)
+    if d2 < d1:
+        d2 = d1
 
     tasks = store.tasks_between(family_id, d1, d2, member_id)
     undated_rows = store.undated_tasks(family_id, member_id)
@@ -175,11 +213,14 @@ def render_range(family_id: int, d1: date, d2: date, today: date, ru: bool = Tru
     d = d1
     while d <= d2:
         items: List[Tuple[float, int, str]] = []
+        cut = now_min if (d == today and now_min is not None) else None
         for b in blocks_on(d, blocks):
-            items.append((b["time_start"].hour * 60 + b["time_start"].minute, 0, _block_row(b, ru)))
+            if cut is None or block_ahead(b, cut):
+                items.append((_m(b["time_start"]), 0, _block_row(b, ru)))
         day_tasks = [t for t in tasks if t["date"] == d] + (dailies if per_day else [])
         for t in day_tasks:
-            items.append((_minutes(t), 1, _row_line(t, ru)))
+            if cut is None or task_ahead(t, cut):
+                items.append((_minutes(t), 1, _row_line(t, ru)))
         if items:
             items.sort(key=lambda x: (x[0], x[1]))
             delta = (d - today).days

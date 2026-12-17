@@ -153,6 +153,22 @@ CASES = [
         and r.calendars[0]["from"] == "2026-12-14" and r.calendars[0]["to"] >= "2026-12-20"
         and len(r.text) < 400
         else f"show_calendar: {r.calendars}; текст модели: {r.text!r}")),
+    # 15.12: «в отдельные дела» — без даты; имени нет — дело общее.
+    ("отменить подписку на Курсере, в отдельные дела", 1, lambda r: (
+        None if (t := tasks("подписк")) and len(t) == 1 and t[0]["date"] is None
+        and t[0]["member"] is None else f"в базе: {t}")),
+    ("отменить подписку на Курсере", 1, lambda r: (
+        None if (t := tasks("подписк")) and len(t) == 1 and t[0]["date"] is None
+        else f"в базе: {t}"),
+     {"then": "Без времени. Просто в задачи"}),
+    # 15.12: модель решила, что прошлые дела «не создались», и создала их заново.
+    ("Staff Christmas Gift Collection в четверг с 12 до 13", 1, lambda r: (
+        None if len(tasks("gift collection")) == 1 and len(tasks("christmas party")) == 1
+        else f"дубли: {tasks('christmas')}"),
+     {"then": "Vova - Christmas Party will take place on Sunday, 20th of December. Time: 7pm"}),
+    ("Сводка на эту неделю", 1, lambda r: (
+        None if r.calendars and not [c for c in r.calls if c["tool"] in MUTATING]
+        else f"show_calendar: {r.calendars}; вызовы {[c['tool'] for c in r.calls]}")),
     ("какая столица Франции?", 1, lambda r: (
         None if not [c for c in r.calls if c["tool"] in MUTATING] else f"лишние вызовы: {r.calls}")),
 ]
@@ -191,8 +207,11 @@ def main():
             if opts.get("then"):
                 # Второй шаг разговора — как в боте: в истории текст
                 # и пометка о вложении, самой картинки уже нет.
-                hist = [{"role": "user", "content": f"{text} {L.attached_note(1)}"},
-                        {"role": "assistant", "content": res.text}]
+                first = f"{text} {L.attached_note(1)}" if opts.get("attach") else text
+                said = res.text + ("\n\n[saved in the database: " + "; ".join(res.done) + "]"
+                                   if res.done else "")
+                hist = [{"role": "user", "content": first},
+                        {"role": "assistant", "content": said}]
                 res = L.run_agent(ctx, L.stamp(name, NOW, opts["then"]), history=hist,
                                   model=a.model)
                 total_in += res.usage["input"]

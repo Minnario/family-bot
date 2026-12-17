@@ -27,6 +27,19 @@ from db import (list_templates, tasks_backlog, tasks_beyond, tasks_daily,
                 deadlines_soon)
 
 import calendar_view as cal
+from zoneinfo import ZoneInfo
+
+FAMILY_TZ = ZoneInfo("Europe/Dublin")
+
+
+def _now_min(today: date) -> Optional[int]:
+    """
+    Минуты «сейчас», если сводка за сегодняшний день: начавшееся сегодня
+    в сводку не идёт (Вова, 15.12). Для другого дня (тесты, вечерняя
+    сводка на завтра) — None, ничего не скрываем.
+    """
+    now = datetime.now(FAMILY_TZ)
+    return now.hour * 60 + now.minute if now.date() == today else None
 
 ASSIGNEE_RU = {
     "seva": "Сева", "gleb": "Глеб", "kamilla": "Камилла",
@@ -486,7 +499,8 @@ def _unified_days(today: date, last: date, tasks: List[Dict[str, Any]]) -> List[
     d = today
     while d <= last:
         day = cal.day_lines(d, [t for t in tasks if t["date"] == d],
-                            dailies if per_day else [], blocks, task_line)
+                            dailies if per_day else [], blocks, task_line,
+                            _now_min(today) if d == today else None)
         if day:
             lines += ["", f"<b>{_period_label(d, today)}</b>"] + day
         d += timedelta(days=1)

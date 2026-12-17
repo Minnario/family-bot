@@ -241,6 +241,44 @@ check("кривой формат — понятная ошибка", r.get("ok")
 r = run(seva, "propose_shifts", member="Сева", shifts=week)
 check("без права менять дела — отказ", r.get("ok") is False, r)
 
+print("\nЧьё дело и дубли (15.12)")
+from dataclasses import replace  # noqa: E402
+said = replace(vova, said="отменить подписку на курсере в четверг")
+r = run(said, "create_task", title="отменить подписку на Курсере", member="Вова", weekday=3)
+check("имя не сказано — дело общее, модель предупреждена",
+      r.get("task", {}).get("member") == "Family" and "not named" in r.get("note", ""), r)
+for text, who in [("мне надо отменить подписку", "Вова"), ("Vova - Christmas Party 20th", "Вова"),
+                  ("Севе тренировку в среду", "Сева"), ("с Глебом погулять", "Глеб"),
+                  ("папе позвонить в банк", "Вова"), ("my dentist on Friday", "Вова")]:
+    r = run(replace(vova, said=text.lower()), "create_task", title=f"дело {text}",
+            member=who, weekday=4)
+    check(f"«{text}» → {who}", r.get("task", {}).get("member") == who, r)
+r = run(replace(vova, said="сделать вовремя отчёт"), "create_task", title="отчёт", member="Вова")
+check("«вовремя» — это не «Вова»", r.get("task", {}).get("member") == "Family", r)
+r = run(replace(vova, said="погулять с севой"), "create_task", title="погулять",
+        member="Вова", with_member="Сева", weekday=5)
+check("сказан только Сева — дело Севы, без Вовы",
+      r.get("task", {}).get("member") == "Сева" and "with" not in r["task"], r)
+
+r1 = run(vova, "create_task", title="Staff Christmas Gift Collection", member="Вова",
+         weekday=3, hour=12, part_of_day="afternoon", end_hour=13)
+r2 = run(vova, "create_task", title="staff christmas gift collection ", member="Вова",
+         weekday=3, hour=12, part_of_day="afternoon", end_hour=13)
+check("то же дело второй раз — не создаётся, возвращается старое",
+      r2.get("existing") and r2["task"]["id"] == r1["task"]["id"]
+      and "already exists" in r2["note"], (r1, r2))
+r3 = run(vova, "create_task", title="Staff Christmas Gift Collection", member="Вова",
+         weekday=4, hour=12, part_of_day="afternoon")
+check("в другой день — отдельное дело", r3.get("ok") and not r3.get("existing")
+      and r3["task"]["id"] != r1["task"]["id"], r3)
+r4 = run(vova, "create_task", title="Staff Christmas Gift Collection", member="Сева",
+         weekday=3, hour=12, part_of_day="afternoon")
+check("у другого человека — отдельное дело", r4.get("ok") and not r4.get("existing"), r4)
+b1 = run(vova, "create_task", title="косить траву")
+b2 = run(vova, "create_task", title="Косить траву")
+check("дело без даты второй раз — тоже не дублируется",
+      b2.get("existing") and b2["task"]["id"] == b1["task"]["id"], b2)
+
 print()
 if failures:
     print(f"ПРОВАЛЕНО: {len(failures)}")

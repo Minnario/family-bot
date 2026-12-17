@@ -33,6 +33,10 @@ def check(name, cond, detail=""):
 
 TODAY = date.today()
 TOM = TODAY + timedelta(days=1)
+# «Сейчас» в сводках подставляем сами: иначе проверки зависят от того,
+# в котором часу их запустили.
+_real_now_min = ui._now_min
+ui._now_min = lambda today: None
 
 with connect() as c:
     for q in (
@@ -61,7 +65,7 @@ os.environ["MODE"] = "agent"
 text, kb = ui.build_morning(TODAY, 1)
 body = [line.strip() for line in text.split("\n")[2:] if line.strip()]
 expected = ["07:00–13:00  💼 Вова — работа", "07:00  Вова — зарядка", "11:00  аудиология",
-            "вечером  чистить зубы", "20:00  младших детей ложить спать"]
+            "20:00  младших детей ложить спать", "вечером  чистить зубы"]
 check("смена, дела и ежедневные — одним списком по времени", body[:5] == expected, body)
 check("отдельного блока «Ежедневно» нет", "Ежедневно" not in text, text)
 check("чужая семья не видна", "чужое" not in text and "08:00–16:00" not in text, text)
@@ -125,6 +129,52 @@ check("месяц: ежедневные одной строкой сверху",
 html = cv.render_range(1, TODAY, TODAY + timedelta(days=1), TODAY, ru=False, member_id=1)
 check("по-английски и только Вова", "Mon" in html or "Tue" in html or "today" in html)
 check("только Вова: нет тенниса Севы и дневного сна", "теннис" not in html and "work" in html, html)
+
+print("\nДела без точного времени — в конце дня (15.12)")
+with connect() as c:
+    c.execute("""INSERT INTO tasks (family_id, title, list, date, time_mode)
+                 VALUES (1, 'без времени', 'scheduled', %(t)s, 'allday')""", {"t": TOM})
+    c.execute("""INSERT INTO tasks (family_id, title, list, date, time_mode, daypart)
+                 VALUES (1, 'утром дело', 'scheduled', %(t)s, 'daypart', 'morning')""", {"t": TOM})
+    c.execute("""INSERT INTO tasks (family_id, title, list, date, time_mode, time_start)
+                 VALUES (1, 'поздно', 'scheduled', %(t)s, 'exact', '22:00')""", {"t": TOM})
+html = cv.render_range(1, TOM, TOM, TODAY, ru=True)
+rows = [x.strip() for x in html.split("📌")[0].split("\n")[1:] if x.strip()]
+tail = [r for r in rows if r.endswith(("утром дело", "чистить зубы", "без времени"))]
+check("после 22:00 идут «утром», «вечером», без времени — именно в таком порядке",
+      rows[-3:] == tail and tail[0].endswith("утром дело") and tail[1].endswith("чистить зубы")
+      and tail[2].endswith("без времени") and rows.index("22:00  поздно") < rows.index(tail[0]), rows)
+
+print("\nПрошедшее не показывается (15.12)")
+past = TODAY - timedelta(days=3)
+with connect() as c:
+    c.execute("""INSERT INTO tasks (family_id, title, list, date, time_mode, time_start)
+                 VALUES (1, 'старое дело', 'scheduled', %(p)s, 'exact', '10:00')""", {"p": past})
+html = cv.render_range(1, past, TODAY + timedelta(days=6), TODAY, ru=True)
+check("прошлые дни не показаны, первый день — сегодня",
+      "старое дело" not in html and past.strftime("%d.%m") not in html
+      and html.split("\n")[0].endswith("· сегодня</b>"), html[:200])
+html = cv.render_range(1, TODAY, TODAY, TODAY, ru=True, now_min=12 * 60)
+check("в 12:00: идущая смена 07–13 видна, начавшиеся дела 07:00 и 11:00 — нет",
+      "07:00–13:00" in html and "зарядка" not in html and "аудиология" not in html, html)
+check("в 12:00: вечер и 20:00 впереди", "чистить зубы" in html and "20:00" in html, html)
+html = cv.render_range(1, TODAY, TODAY, TODAY, ru=True, now_min=13 * 60)
+check("в 13:00 смена 07–13 закончилась", "07:00–13:00" not in html, html)
+check("дело «утром» после полудня уже прошло",
+      not cv.task_ahead({"daypart": "morning"}, 12 * 60)
+      and cv.task_ahead({"daypart": "evening"}, 22 * 60), "")
+check("дело ровно в эту минуту ещё показывается",
+      cv.task_ahead({"time_start": __import__("datetime").time(7, 0)}, 7 * 60), "")
+check("ночная смена (22–06) видна весь день",
+      cv.block_ahead({"time_start": __import__("datetime").time(22, 0),
+                      "time_end": __import__("datetime").time(6, 0)}, 23 * 60), "")
+ui._now_min = lambda today: 12 * 60
+text, _ = ui.build_week(TODAY)
+today_part = text.split("</b>")[2] if text.count("</b>") > 2 else text
+check("сводка на неделю: сегодня без начавшегося, завтра — полностью",
+      text.count("Вова — зарядка") == 6 and "11:00  аудиология" not in text, text[:500])
+ui._now_min = _real_now_min
+check("_now_min для другого дня — None", ui._now_min(TOM) is None)
 
 print("\nДлинные сообщения")
 import bot  # noqa: E402

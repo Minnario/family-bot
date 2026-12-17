@@ -212,6 +212,28 @@ def insert_task(fid: int, t: Dict[str, Any]) -> int:
         """, {"fid": fid, **row}).fetchone()["id"]
 
 
+def same_task(fid: int, title: str, lst: str, day: Optional[date],
+              time_start: Any, member_id: Optional[int]) -> Optional[int]:
+    """
+    Открытое дело с тем же названием, днём, временем и человеком.
+    Боевой случай 15.12: модель решила, что прошлые дела «не создались»,
+    и создала их ещё 2–3 раза — в сводке по четыре одинаковые строки.
+    """
+    with connect() as c:
+        row = c.execute("""
+            SELECT id FROM tasks
+             WHERE family_id = %(fid)s AND status = 'pending'
+               AND lower(btrim(title)) = lower(btrim(%(title)s))
+               AND list = %(list)s
+               AND date IS NOT DISTINCT FROM %(day)s
+               AND time_start IS NOT DISTINCT FROM %(ts)s
+               AND member_id IS NOT DISTINCT FROM %(mid)s
+             ORDER BY id LIMIT 1
+        """, {"fid": fid, "title": title, "list": lst, "day": day,
+              "ts": time_start, "mid": member_id}).fetchone()
+    return row["id"] if row else None
+
+
 _UPDATABLE = {"title", "member_id", "partner_member_id", "list", "date",
               "deadline", "time_mode", "time_start", "time_end", "daypart"}
 

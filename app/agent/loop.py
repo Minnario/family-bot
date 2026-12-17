@@ -122,6 +122,27 @@ WEEKDAYS_RU = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 WEEKDAYS_EN = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 
+def done_note(tool: str, out: Dict[str, Any]) -> str:
+    """Короткая запись о созданном / изменённом деле для истории."""
+    task = out.get("task")
+    if not out.get("ok") or not isinstance(task, dict):
+        return ""
+    when = " ".join(x for x in (task.get("date") or "no date", task.get("time") or "") if x)
+    tag = "already existed" if out.get("existing") else tool
+    return f"{tag} #{task['id']} «{task['title']}» {when}, {task.get('member', 'Family')}"
+
+
+SHORT_LINE_MAX = 150
+
+
+def short_line(text: str) -> str:
+    """Текст рядом с календарём: одна короткая строка или ничего."""
+    text = (text or "").strip()
+    if not text or "\n" in text or len(text) > SHORT_LINE_MAX:
+        return ""
+    return text
+
+
 def shifts_text(proposals: List[Dict[str, Any]], ru: bool) -> str:
     """
     Список предложенных смен — его пишет код (agent_eval 13.12: модель
@@ -359,6 +380,10 @@ class AgentResult:
     proposals: List[Dict[str, Any]] = field(default_factory=list)
     # Календари, которые попросили показать: рисует код под ответом.
     calendars: List[Dict[str, Any]] = field(default_factory=list)
+    # Что реально записано в базу — в историю, чтобы в следующем ходе
+    # модель видела, что дело уже есть (15.12: модель решила, что прошлые
+    # дела «не создались», и создала их ещё дважды).
+    done: List[str] = field(default_factory=list)
 
 
 NUDGE_ATTACHMENT = (
@@ -487,6 +512,9 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
                               "error": out.get("error")})
             if out.get("calendar"):
                 res.calendars.append(out["calendar"])
+            note = done_note(b.name, out)
+            if note:
+                res.done.append(note)
             if out.get("needs_confirmation"):
                 res.actions.append((out["action_id"], out["summary"]))
                 if out.get("shifts"):
@@ -617,6 +645,8 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
     # Сам календарь в историю не кладём (длинный и устареет) — только отметку.
     for c in res.calendars:
         saved_reply += f"\n\n[calendar {c['from']}..{c['to']} shown to the person]"
+    if res.done:
+        saved_reply += "\n\n[saved in the database: " + "; ".join(res.done) + "]"
     store.save_turn(ctx.family_id, chat_id, member["id"], saved_text, saved_reply)
     db.log_message(
         chat_id, text,
@@ -631,19 +661,25 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
              res.rounds, [c["tool"] for c in res.calls], res.usage)
 
     markup = confirm_markup(res.actions, ru)
+    # Просили сводку — даём сводку (Вова, 15.12: перед календарём шли
+    # абзацы «теперь всё создано…»). Остаётся одна короткая строка, а
+    # длинный текст уходит, если нет вопроса с кнопками.
+    if res.calendars and not res.actions and not res.proposals:
+        reply = short_line(reply)
     # Модель обещает кнопку ✅, а подтверждения нет (инструмент вернул
     # ошибку) — говорим честно, иначе человек ищет несуществующую кнопку
     # (agent_eval 14.12, №17).
     if not res.actions and "✅" in reply:
         reply = f"{reply}\n\n{t('no_button', ru)}"
-    html = to_html(reply)
+    html = to_html(reply) if reply else ""
     if res.proposals:
         html = f"{html}\n\n{shifts_text(res.proposals, ru)}"
     for c in res.calendars:
         import calendar_view
         cal_html = calendar_view.render_range(
             ctx.family_id, datetime.fromisoformat(c["from"]).date(),
-            datetime.fromisoformat(c["to"]).date(), ctx.today, ru, c["member_id"])
+            datetime.fromisoformat(c["to"]).date(), ctx.today, ru, c["member_id"],
+            now_min=ctx.now_min)
         html = f"{html}\n\n{cal_html}" if html.strip() else cal_html
     return Reply(html, None if markup else (options or None), markup, True)
 

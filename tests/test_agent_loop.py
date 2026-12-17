@@ -304,6 +304,32 @@ hist = sql("SELECT content FROM agent_messages WHERE role = 'assistant' ORDER BY
 check("в истории — отметка, а не весь календарь", "[calendar 2027-01-15..2027-01-16 shown" in hist
       and "💼" not in hist, hist)
 
+m = FakeModel(call("show_calendar", date_from="2027-01-15", date_to="2027-01-16"),
+              say("Теперь всё создано, инструмент подтвердил каждую задачу:\n"
+                  "- Thu 17.12: отменить подписку\n\nСводка на неделю ниже."))
+r = L.handle_agent_message("Сводка на эту неделю", CHAT, user_id=VOVA_TG, client=m)
+check("просили сводку — длинного текста модели нет, только календарь (15.12)",
+      r.text.startswith("<b>Пт 15.01</b>") and "Теперь всё создано" not in r.text, r.text[:200])
+check("короткая строка остаётся, длинная и многострочная — нет",
+      L.short_line("В четверг пересечение.") == "В четверг пересечение."
+      and L.short_line("а\nб") == "" and L.short_line("x" * 200) == "")
+
+print("\nЧто записано — в истории (15.12)")
+m = FakeModel(call("create_task", title="Christmas Party", member="Вова", date="2027-02-20",
+                   hour=7, part_of_day="evening"), say("Записал."))
+L.handle_agent_message("Vova - Christmas Party 20.02 7pm", CHAT, user_id=VOVA_TG, client=m)
+hist = sql("SELECT content FROM agent_messages WHERE role = 'assistant' ORDER BY id DESC LIMIT 1")[0]["content"]
+check("в истории: дело сохранено в базе, с днём и временем",
+      "[saved in the database: create_task #" in hist and "«Christmas Party» 2027-02-20 19:00, Вова" in hist,
+      hist)
+m = FakeModel(call("create_task", title="Christmas Party", member="Вова", date="2027-02-20",
+                   hour=7, part_of_day="evening"), say("Записал."))
+L.handle_agent_message("Vova - Christmas Party 20.02 7pm", CHAT, user_id=VOVA_TG, client=m)
+n = sql("SELECT count(*) AS n FROM tasks WHERE title = 'Christmas Party' AND status = 'pending'")[0]["n"]
+hist = sql("SELECT content FROM agent_messages WHERE role = 'assistant' ORDER BY id DESC LIMIT 1")[0]["content"]
+check("второй раз то же — одно дело, в истории «already existed»",
+      n == 1 and "already existed #" in hist, (n, hist))
+
 print("\nОбещанная кнопка, которой нет")
 m = FakeModel(call("propose_shifts", member="Петя", shifts=[{"date": "2027-04-01", "start": "08:00", "end": "16:00"},
                                                           {"date": "2027-04-02", "start": "08:00", "end": "16:00"}]),
