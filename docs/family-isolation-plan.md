@@ -161,3 +161,11 @@ Line numbers are from commit `e6dea5b` (branch `agent`), before any fix.
 
 Review 🟡3 (default logged on every start) and 🟡4 (clarify memory keyed by
 message only, harmless: family is checked after) — left as they are.
+
+## 5. Answers (Vova, 18.12)
+
+1 — keep. 2 — yes. 3 — yes. 4 — relax: own and family habits — any member
+with `can_use_app`; someone else's — only `can_edit_tasks` (done, `487e4c2`).
+5 and 6 — one migration 012 (done, `88c489d`). 7 — fine.
+8 — server checked: Вова and Саша linked, `can_edit_tasks = t`; children
+not linked.
