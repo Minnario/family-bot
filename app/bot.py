@@ -380,7 +380,8 @@ async def _rerender(query, chat_id: int, family_id: Optional[int] = None) -> Non
         query.edit_message_text(text, parse_mode="HTML", reply_markup=kb))
 
 
-def _edit_refusal(family_id: int, user_id: Optional[int]) -> Optional[str]:
+def _edit_refusal(family_id: int, user_id: Optional[int],
+                  habit_id: Optional[int] = None) -> Optional[str]:
     """
     Why this person may not press a task/rule button here, or None if they may.
 
@@ -388,6 +389,10 @@ def _edit_refusal(family_id: int, user_id: Optional[int]) -> Optional[str]:
     via «Кто ты?») and be the owner or have can_edit_tasks — spec, «Семья»:
     «Менять и удалять дела — только взрослые». Before the fix anyone who
     could see a summary could close, move or delete anything.
+
+    Habit marks (habit_id given) are softer (Vova, 18.12): your own habit
+    and a family habit (no person) — any member with can_use_app; someone
+    else's habit — only with can_edit_tasks, like every other change.
 
     Legacy mode keeps the old behaviour: the old bot never linked
     Telegram users to members, so there is nobody to check. The family
@@ -401,9 +406,17 @@ def _edit_refusal(family_id: int, user_id: Optional[int]) -> Optional[str]:
         return "Сначала напиши что-нибудь боту и выбери себя"
     if member["family_id"] != family_id:
         return "Эти кнопки — для участников этой семьи"
-    if not (member["is_owner"] or member["can_edit_tasks"]):
-        return "Менять дела тебе пока нельзя — попроси владельца семьи."
-    return None
+    if member["is_owner"] or member["can_edit_tasks"]:
+        return None
+    if habit_id is not None:
+        habit = get_task(habit_id, family_id=family_id)
+        if habit is None:
+            return "Привычка не найдена"
+        if habit["member_id"] in (None, member["id"]):
+            return None if member["can_use_app"] else \
+                "Отмечать привычки тебе пока нельзя — попроси владельца семьи."
+        return "Чужую привычку отмечает только тот, кому можно менять дела."
+    return "Менять дела тебе пока нельзя — попроси владельца семьи."
 
 
 async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -521,7 +534,9 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         if family_id is None:
             await _answer(query, NO_FAMILY)
             return
-        refusal = await asyncio.to_thread(_edit_refusal, family_id, query.from_user.id)
+        refusal = await asyncio.to_thread(
+            _edit_refusal, family_id, query.from_user.id,
+            int(rest) if action == "hmark" else None)
         if refusal:
             await _answer(query, refusal)
             return

@@ -604,8 +604,48 @@ def group_agent_entry():
               ok and status(f"{F[fid]}-today") == "cancelled", note)
 
 
+# ------------------------------------------------------------------
+# 6. Habit marks (Vova, 18.12): own and family habits — any member with
+#    can_use_app; someone else's habit — only with can_edit_tasks.
+# ------------------------------------------------------------------
+
+def marked(title):
+    with connect() as c:
+        return c.execute("SELECT 1 FROM habit_marks hm JOIN tasks t ON t.id = hm.task_id "
+                         "WHERE t.title = %s", (title,)).fetchone() is not None
+
+
+async def group_habit_marks():
+    os.environ["MODE"] = "agent"
+    print("\nHabit marks")
+    SASHA_TG = 9004
+
+    def setup(seva_app=True):
+        reset()
+        with connect() as c:
+            c.execute("UPDATE members SET telegram_user_id = %s, can_use_app = %s, "
+                      "can_edit_tasks = FALSE WHERE name = 'Сева'", (SEVA_TG, seva_app))
+            c.execute("UPDATE members SET telegram_user_id = %s WHERE name = 'Саша'", (SASHA_TG,))
+            c.execute("""INSERT INTO tasks (family_id, member_id, title, list, time_mode, carry_over)
+                         VALUES (1, 3, 'F1-seva-habit', 'daily', 'allday', FALSE),
+                                (1, NULL, 'F1-home-habit', 'daily', 'allday', FALSE)""")
+
+    cases = [("Сева (app, no edit) marks his own habit", True, SEVA_TG, "F1-seva-habit", True),
+             ("Сева marks a family habit", True, SEVA_TG, "F1-home-habit", True),
+             ("Сева marks Вова's habit", True, SEVA_TG, "F1-daily", False),
+             ("Сева without can_use_app marks his own habit", False, SEVA_TG, "F1-seva-habit", False),
+             ("Саша (can_edit_tasks) marks Вова's habit", True, SASHA_TG, "F1-daily", True),
+             ("owner Вова marks Сева's habit", True, VOVA_TG, "F1-seva-habit", True),
+             ("Anna (family 2) marks family 1's family habit", True, ANNA_TG, "F1-home-habit", False)]
+    for name, app, user, title, allowed in cases:
+        setup(app)
+        q = await press(f"hmark:{task_id(title)}", CHAT1, user, "🔁 x")
+        check(f"{name}: {'marked' if allowed else 'refused'}", marked(title) == allowed, q.answers)
+    reset()
+
+
 GROUPS = [group_summaries, group_startup, group_buttons_family, group_legacy_messages,
-          group_button_rights, group_scheduler, group_agent_entry]
+          group_button_rights, group_scheduler, group_agent_entry, group_habit_marks]
 
 
 async def main():
