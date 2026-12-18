@@ -52,6 +52,9 @@ EFFORT = os.environ.get("AGENT_EFFORT", "medium")
 # «Найти → отменить → проверить календарь» — три; восемь с запасом,
 # и зациклившаяся модель не съест бюджет.
 MAX_TOOL_ROUNDS = 8
+# Anthropic client limits: seconds per request and retries before giving up.
+API_TIMEOUT_S = 90
+API_RETRIES = 2
 
 # Реплик истории в запросе. Больше — дороже каждое сообщение,
 # меньше — агент теряет нить («а перенеси её на завтра»).
@@ -85,6 +88,8 @@ def is_ru(text: str) -> bool:
 
 
 TEXTS = {
+    "timeout": ("Не получилось ответить: ассистент не ответил вовремя. Повтори, пожалуйста.",
+                "That didn't work: the assistant took too long to answer. Please try again."),
     "unavailable": ("Ассистент временно недоступен. Кнопки, сводки и напоминания работают.",
                     "Assistant is temporarily unavailable. Buttons, summaries and reminders still work."),
     "no_family": ("Этот чат не привязан к семье.",
@@ -452,7 +457,9 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
     client — подменяется в тестах поддельной моделью. Ошибки API
     (нет сети, кончился баланс) не ловятся здесь: решает вызывающий.
     """
-    client = client or anthropic.Anthropic()
+    # 18.12: a local agent_eval hung 40 minutes on one API call; without a
+    # timeout the person would wait forever. 90 s per request, 2 retries.
+    client = client or anthropic.Anthropic(timeout=API_TIMEOUT_S, max_retries=API_RETRIES)
     messages = list(history or []) + [{"role": "user", "content": user_text}]
     # Что человек сказал сам: это и две прошлые его реплики. По этому
     # тексту инструменты проверяют «утром/вечером» от модели.
@@ -659,6 +666,13 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
 
     try:
         res = run_agent(ctx, content, _history(chat_id), client=client)
+    except anthropic.APITimeoutError as exc:
+        # The API did not answer in time (after retries): say so and ask to
+        # repeat — a retry usually works, unlike "unavailable".
+        log.error("модель не ответила вовремя: %s", exc)
+        db.log_message(chat_id, text, {"agent": True, "error": "timeout"},
+                       parse_ok=False, model=MODEL, message_id=message_id)
+        return Reply(t("timeout", ru))
     except anthropic.APIError as exc:
         # Нет сети, кончился баланс, перегрузка — человеку коротко,
         # в лог подробно. Кнопки и сводки работают без модели.

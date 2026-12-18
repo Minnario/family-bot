@@ -439,6 +439,30 @@ check("API недоступен — понятный ответ", r.text == L.t(
 check("сбой записан в журнал", sql("SELECT parse_ok FROM message_log ORDER BY id DESC LIMIT 1")[0]["parse_ok"] is False)
 r = L.handle_agent_message("Gleb football", CHAT, user_id=VOVA_TG, client=FakeModel(err))
 check("по-английски — по-английски", r.text == L.t("unavailable", False), r)
+# 18.12: a local agent_eval hung 40 minutes on one API call. The client now
+# has a timeout; when it fires, the person gets a short "try again".
+tmo = anthropic.APITimeoutError(request=httpx.Request("POST", "https://api.anthropic.com"))
+r = L.handle_agent_message("Глебу футбол", CHAT, user_id=VOVA_TG, client=FakeModel(tmo))
+check("API не ответил вовремя — коротко, просим повторить",
+      r.text == L.t("timeout", True) and "Повтори" in r.text, r)
+check("таймаут записан в журнал", sql("SELECT parse_ok FROM message_log ORDER BY id DESC LIMIT 1")[0]["parse_ok"] is False)
+r = L.handle_agent_message("Gleb football", CHAT, user_id=VOVA_TG, client=FakeModel(tmo))
+check("timeout in English — English", r.text == L.t("timeout", False), r)
+made = {}
+real_client = L.anthropic.Anthropic
+
+
+class Capture:
+    def __init__(self, **kw):
+        made.update(kw)
+        raise tmo
+try:
+    L.anthropic.Anthropic = Capture
+    r = L.handle_agent_message("Глебу футбол", CHAT, user_id=VOVA_TG)
+finally:
+    L.anthropic.Anthropic = real_client
+check("клиент создаётся с timeout=90 и max_retries=2",
+      made == {"timeout": 90, "max_retries": 2} and r.text == L.t("timeout", True), (made, r))
 fm = Forever()
 r = L.handle_agent_message("сделай что-нибудь", CHAT, user_id=VOVA_TG, client=fm)
 check(f"зациклившаяся модель остановлена ({L.MAX_TOOL_ROUNDS} вызовов)",
