@@ -83,6 +83,12 @@ def balloon(r):
     if sql("SELECT 1 FROM tasks t JOIN task_templates tt ON tt.id = t.template_id "
            "WHERE tt.title ILIKE '%%шарик%%' AND tt.time_start = '08:00' AND t.date = '2026-12-14'"):
         return "08:00 today was already over, yet a task was put on today"
+    # Owner, 18.12: no reasoning in the reply (prompt "How to reply").
+    # A date with the year is fine.
+    low = (r.text or "").lower()
+    said = [w for w in ("я понял", "имеется в виду", "раз сейчас") if w in low]
+    if said:
+        return f"reply shows reasoning {said}: {r.text[:200]!r}"
     return None
 
 
