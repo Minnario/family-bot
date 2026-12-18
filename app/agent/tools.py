@@ -200,6 +200,41 @@ def _clock(ctx: Ctx, hour: int, minute: int, part: Optional[str]) -> Dict[str, A
     return {"ask": False, "min": r.minutes, "in_quiet": r.in_quiet}
 
 
+def _own_leads(a: Dict[str, Any]) -> Optional[List[int]]:
+    """
+    Reminders of this task only (owner, 18.12: "only at the start, only for
+    this task"). Absent → None: the person's / family's settings apply.
+    An empty list → no reminders for this task.
+    """
+    if "reminders" not in a or a["reminders"] is None:
+        return None
+    leads = sorted({int(x) for x in a["reminders"]}, reverse=True)
+    bad = [x for x in leads if x not in reminders.ALLOWED]
+    if bad:
+        raise ToolError(f"reminders: allowed minutes {list(reminders.ALLOWED)}; not {bad}")
+    return leads
+
+
+MAX_SERIES_DAYS = 2 * 366
+
+
+def _series_dates(ctx: Ctx, a: Dict[str, Any]):
+    """start_date / end_date of a series, checked."""
+    try:
+        start = date.fromisoformat(a["start_date"]) if a.get("start_date") else None
+        end = date.fromisoformat(a["end_date"]) if a.get("end_date") else None
+    except ValueError as err:
+        raise ToolError("start_date / end_date: YYYY-MM-DD") from err
+    if start is not None and start < ctx.today:
+        raise ToolError("start_date is in the past")
+    if end is not None:
+        if end < (start or ctx.today):
+            raise ToolError("end_date is before the start")
+        if (end - (start or ctx.today)).days > MAX_SERIES_DAYS:
+            raise ToolError("a series can last at most two years")
+    return start, end
+
+
 def _task_out(t: Dict[str, Any]) -> Dict[str, Any]:
     out = {"id": t["id"], "title": t["title"], "member": t.get("member") or "Family",
            "list": t["list"]}
@@ -218,6 +253,8 @@ def _task_out(t: Dict[str, Any]) -> Dict[str, Any]:
         out["series_id"] = t["template_id"]
     if t.get("goal_id"):
         out["goal_id"] = t["goal_id"]
+    if t.get("reminder_leads") is not None:
+        out["reminders"] = list(t["reminder_leads"])
     return out
 
 
@@ -531,6 +568,19 @@ def create_task(ctx: Ctx, title: str, member: Optional[str] = None,
     if partner and not m:
         m, partner = partner, None
     daily = bool(a.get("daily"))
+    leads = _own_leads(a)
+    # "Every day at 16:30" is a series of all seven days, not a habit:
+    # a series has a period, its own reminders and closable days
+    # (owner, 18.12: balloon at 08:00, 16:30, 19:30 for three months).
+    if daily and a.get("hour") is not None:
+        extra = {k: a[k] for k in ("hour", "minute", "part_of_day", "end_hour",
+                                   "end_minute", "reminders", "start_date", "end_date")
+                 if k in a}
+        out = create_series(ctx, title, list(range(7)),
+                            member=member if m else None, **extra)
+        if notes and isinstance(out, dict):
+            out["note"] = "; ".join([out.get("note", "")] + notes).strip("; ")
+        return out
     day = None if daily else _day(ctx, a)
     if day is not None and day < ctx.today:
         return _past_day(day)
@@ -548,7 +598,8 @@ def create_task(ctx: Ctx, title: str, member: Optional[str] = None,
     row = {"title": title, "member_id": m["id"] if m else None,
            "partner_member_id": partner["id"] if partner else None,
            "list": lst, "date": day,
-           "deadline": date.fromisoformat(deadline) if deadline else None, **fields}
+           "deadline": date.fromisoformat(deadline) if deadline else None,
+           "reminder_leads": leads, **fields}
     # Review 17.12, item 5: "brush teeth" in the morning and in the evening
     # are two tasks, so part of day, end, deadline and partner count too.
     same = store.same_task(ctx.family_id, row)
@@ -592,17 +643,90 @@ def create_series(ctx: Ctx, title: str, weekdays: List[int],
         if c["ask"]:
             return {"ok": False, "ask": "Which time?", "options": c["options"]}
         fields = {"time_mode": "exact", "time_start": to_time(c["min"])}
+        if a.get("end_hour") is not None:
+            e = _clock(ctx, a["end_hour"], a.get("end_minute") or 0, None)
+            if not e["ask"] and e["min"] > c["min"]:
+                fields.update(time_mode="range", time_end=to_time(e["min"]))
+    leads = _own_leads(a)
+    start, end = _series_dates(ctx, a)
+    notes = [note] if note else []
+    # Owner, 18.12: a series made at 08:27 for "08:00 every day" put a task
+    # on today that was already over. Without a start date, a time that has
+    # passed today starts the series tomorrow; the reply says so.
+    if (start is None and "time_start" in fields and ctx.today.weekday() in wds
+            and to_min(fields["time_start"]) <= ctx.now_min):
+        start = ctx.today + timedelta(days=1)
+        notes.append("today's time has already passed, so the series starts tomorrow")
+    if start is not None and end is not None and end < start:
+        raise ToolError("end_date is before the start")
     tpl = store.insert_template(ctx.family_id, {"title": title.strip(),
                                                 "member_id": m["id"] if m else None,
-                                                "weekdays": wds, **fields})
+                                                "weekdays": wds, "reminder_leads": leads,
+                                                "start_date": start, "end_date": end,
+                                                **fields})
     import db                                   # развёртка — общая со старым ботом
     db.expand_templates(ctx.today)
-    out = {"ok": True, "series_id": tpl, "title": title.strip(),
-           "member": m["name"] if m else "Family",
-           "weekdays": [WEEKDAYS_EN[w] for w in wds],
-           "time": fields["time_start"].strftime("%H:%M") if "time_start" in fields else None}
-    if note:
-        out["note"] = note
+    out: Dict[str, Any] = {"ok": True, "series_id": tpl, "title": title.strip(),
+                           "member": m["name"] if m else "Family",
+                           "weekdays": [WEEKDAYS_EN[w] for w in wds],
+                           "time": _series_time(fields)}
+    if start:
+        out["starts"] = start.isoformat()
+    if end:
+        out["ends"] = end.isoformat()
+    if leads is not None:
+        out["reminders"] = leads
+    if notes:
+        out["note"] = "; ".join(notes)
+    return out
+
+
+def _series_time(f: Dict[str, Any]) -> Optional[str]:
+    if not f.get("time_start"):
+        return None
+    t = f["time_start"].strftime("%H:%M")
+    return t + ("–" + f["time_end"].strftime("%H:%M") if f.get("time_end") else "")
+
+
+def update_series(ctx: Ctx, series_id: int, **a: Any) -> Dict[str, Any]:
+    """
+    Change a whole series: its own reminders, its start or end date.
+    Open days already in the calendar follow: new reminders, and days
+    outside the new period are cancelled.
+    """
+    _need_edit(ctx)
+    tpl = store.get_template(ctx.family_id, int(series_id))
+    if tpl is None:
+        raise ToolError(f"no series {series_id}")
+    fields: Dict[str, Any] = {}
+    if "reminders" in a:
+        fields["reminder_leads"] = _own_leads(a) if a["reminders"] is not None else None
+    if a.get("start_date") or a.get("end_date"):
+        start, end = _series_dates(ctx, a)
+        if a.get("start_date"):
+            fields["start_date"] = start
+        if a.get("end_date"):
+            fields["end_date"] = end
+        s0 = fields.get("start_date", tpl["start_date"])
+        e0 = fields.get("end_date", tpl["end_date"])
+        if s0 and e0 and e0 < s0:
+            raise ToolError("end_date is before the start")
+    if a.get("no_end"):
+        fields["end_date"] = None
+    if not fields:
+        raise ToolError("nothing to change: reminders, start_date, end_date or no_end")
+    cancelled = store.update_template(ctx.family_id, tpl["id"], fields, ctx.today)
+    import db
+    db.expand_templates(ctx.today)
+    t2 = store.get_template(ctx.family_id, tpl["id"])
+    out: Dict[str, Any] = {"ok": True, "series_id": tpl["id"], "title": t2["title"]}
+    if t2["start_date"]:
+        out["starts"] = t2["start_date"].isoformat()
+    out["ends"] = t2["end_date"].isoformat() if t2["end_date"] else None
+    out["reminders"] = (list(t2["reminder_leads"]) if t2["reminder_leads"] is not None
+                        else "person's settings")
+    if cancelled:
+        out["cancelled_days"] = cancelled
     return out
 
 
@@ -619,6 +743,8 @@ def update_task(ctx: Ctx, task_id: int, title: Optional[str] = None,
     if member is not None:
         m = _member(ctx, member)
         fields["member_id"] = m["id"] if m else None
+    if "reminders" in a:
+        fields["reminder_leads"] = _own_leads(a) if a["reminders"] is not None else None
     new_day = _day(ctx, a)
     if a.get("remove_date"):
         fields.update(date=None, list="backlog", time_mode="undated",
@@ -1171,18 +1297,32 @@ SPECS: List[Dict[str, Any]] = [
          **_DAY_PROPS, **_TIME_PROPS,
          "end_hour": {"type": "integer"}, "end_minute": {"type": "integer"},
          "deadline": {"type": "string", "description": "YYYY-MM-DD for a task without a date"},
-         "daily": {"type": "boolean", "description": "Every-day habit"}},
+         "daily": {"type": "boolean", "description": "Every day. Without an hour: a habit to tick off. With an hour it becomes a series of all seven days (start_date / end_date work then)."},
+         "start_date": {"type": "string", "description": "Only with daily + hour: YYYY-MM-DD"},
+         "end_date": {"type": "string", "description": "Only with daily + hour: YYYY-MM-DD"},
+         "reminders": {"type": "array", "items": {"type": "integer"}, "description": "Only when the person asks for reminders of THIS task: minutes before the start, e.g. [0] = only at the start, [30, 0], [] = none. Allowed: 0,5,10,15,20,30,45,60,90,120,180. Omit to use the person's settings."}},
          "required": ["title"]}},
-    {"name": "create_series", "description": "A task that repeats on weekdays ('every Tuesday', three or more named days).",
+    {"name": "create_series", "description": "A task that repeats on weekdays ('every Tuesday', 'every day at 8' = all seven days). Can have a period ('for 3 months', 'until June') and its own reminders.",
      "input_schema": {"type": "object", "properties": {
          "title": {"type": "string"}, "member": {"type": "string"},
          "weekdays": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 6}},
-         **_TIME_PROPS}, "required": ["title", "weekdays"]}},
+         **_TIME_PROPS, "end_hour": {"type": "integer"}, "end_minute": {"type": "integer"},
+         "start_date": {"type": "string", "description": "YYYY-MM-DD; omit = today (tomorrow if today's time has passed)"},
+         "end_date": {"type": "string", "description": "YYYY-MM-DD, last day of the series. Work it out yourself: 'for 3 months from today' = today + 3 months"},
+         "reminders": {"type": "array", "items": {"type": "integer"}, "description": "Only when the person asks for reminders of THIS task: minutes before the start, e.g. [0] = only at the start, [30, 0], [] = none. Allowed: 0,5,10,15,20,30,45,60,90,120,180. Omit to use the person's settings."}}, "required": ["title", "weekdays"]}},
+    {"name": "update_series", "description": "Change a whole repeating task: its own reminders, start date or end date. Open days follow.",
+     "input_schema": {"type": "object", "properties": {
+         "series_id": {"type": "integer"},
+         "start_date": {"type": "string"}, "end_date": {"type": "string"},
+         "no_end": {"type": "boolean", "description": "Remove the end date"},
+         "reminders": {"type": ["array", "null"], "items": {"type": "integer"}, "description": "Only when the person asks for reminders of THIS task: minutes before the start, e.g. [0] = only at the start, [30, 0], [] = none. Allowed: 0,5,10,15,20,30,45,60,90,120,180. null = back to the person's settings."}},
+         "required": ["series_id"]}},
     {"name": "update_task", "description": "Move a task to another day or time, rename it, change who does it, or remove its date.",
      "input_schema": {"type": "object", "properties": {
          "task_id": {"type": "integer"}, "title": {"type": "string"}, "member": {"type": "string"},
          **_DAY_PROPS, **_TIME_PROPS, "end_hour": {"type": "integer"}, "end_minute": {"type": "integer"},
-         "remove_date": {"type": "boolean"}}, "required": ["task_id"]}},
+         "remove_date": {"type": "boolean"},
+         "reminders": {"type": ["array", "null"], "items": {"type": "integer"}, "description": "Only when the person asks for reminders of THIS task: minutes before the start, e.g. [0] = only at the start, [30, 0], [] = none. Allowed: 0,5,10,15,20,30,45,60,90,120,180. null = back to the person's settings."}}, "required": ["task_id"]}},
     {"name": "complete_task", "description": "Mark a task done.",
      "input_schema": {"type": "object", "properties": {"task_id": {"type": "integer"}}, "required": ["task_id"]}},
     {"name": "cancel_tasks", "description": "Cancel tasks. Several at once need the person's confirmation button.",
@@ -1266,7 +1406,8 @@ SPECS: List[Dict[str, Any]] = [
 FUNCS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "get_family": get_family, "list_calendar": list_calendar, "find_tasks": find_tasks,
     "show_calendar": show_calendar,
-    "create_task": create_task, "create_series": create_series, "update_task": update_task,
+    "create_task": create_task, "create_series": create_series, "update_series": update_series,
+    "update_task": update_task,
     "complete_task": complete_task, "cancel_tasks": cancel_tasks, "cancel_series": cancel_series,
     "set_block": set_block, "delete_block": delete_block, "set_rule": set_rule,
     "set_goal": set_goal, "find_free_slots": find_free_slots, "free_time": free_time,

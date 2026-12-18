@@ -118,11 +118,15 @@ check("второе нажатие ничего не делает", c2.get("ok")
 r = run(vova, "create_series", title="тренировка гейлик", member="Глеб", weekdays=[2], hour=6, minute=30)
 check("серия по средам, «в 6.30» → 18:30", r.get("ok") and r["time"] == "18:30", r)
 series = r["series_id"]
-before = len(run(vova, "find_tasks", query="гейлик")["tasks"])
+# find_tasks shows one row per series (18.12), so count the days in the DB.
+before = sql("SELECT count(*) AS n FROM tasks WHERE template_id = %s AND status = 'pending'",
+             series)[0]["n"]
 r = run(vova, "cancel_series", series_id=series)
 check("удаление серии ждёт кнопки", r.get("needs_confirmation") and "Глеб" in r["summary"], r)
 d = T.decline_action(vova, r["action_id"])
-check("«Нет» — серия жива", d["ok"] and len(run(vova, "find_tasks", query="гейлик")["tasks"]) == before)
+check("«Нет» — серия жива", d["ok"] and sql(
+    "SELECT count(*) AS n FROM tasks WHERE template_id = %s AND status = 'pending'",
+    series)[0]["n"] == before)
 r = run(vova, "cancel_series", series_id=series)
 c = T.confirm_action(vova, r["action_id"])
 check(f"«Да» — удалены все {before} будущих и правило",
@@ -343,6 +347,54 @@ again = T.confirm_action(vova, aid)
 n = sql("SELECT count(*) AS n FROM blocks WHERE kind='work' AND date IN ('2026-12-28','2026-12-29')")[0]["n"]
 check("second ✅ finishes the job, no duplicates", failed and again.get("ok") and n == 2, (again, n))
 check("third ✅ is 'already answered'", T.confirm_action(vova, aid).get("ok") is False)
+
+print("\nOwn reminders and series period (owner, 18.12)")
+from agent import reminders as R  # noqa: E402
+r = run(vova, "create_series", title="надувать шарик", member="Глеб", weekdays=list(range(7)),
+        hour=8, part_of_day="morning", end_date="2027-03-14", reminders=[0])
+check("08:00 every day made at 15:37: starts tomorrow, ends 14.03, own reminders [0]",
+      r.get("ok") and r.get("starts") == "2026-12-15" and r.get("ends") == "2027-03-14"
+      and r.get("reminders") == [0] and "tomorrow" in r.get("note", ""), r)
+s8 = r["series_id"]
+rows = sql("SELECT date, reminder_leads FROM tasks WHERE template_id = %s ORDER BY date", s8)
+check("no day today, every day has reminder_leads {0}",
+      rows and rows[0]["date"].isoformat() == "2026-12-15"
+      and all(list(x["reminder_leads"]) == [0] for x in rows), rows[:3])
+r = run(vova, "create_task", title="надувать шарик", member="Глеб", daily=True, hour=4,
+        minute=30, part_of_day="afternoon", reminders=[0])
+check("daily + hour → a series of seven days, today included (16:30 not passed)",
+      r.get("ok") and r.get("series_id") and r.get("time") == "16:30" and "starts" not in r, r)
+s16 = r["series_id"]
+check("today's 16:30 exists", sql("SELECT 1 FROM tasks WHERE template_id = %s AND date = '2026-12-14'", s16))
+f = run(vova, "find_tasks", query="шарик")
+check("find_tasks: one row per series, both series found",
+      sorted(t.get("series_id") for t in f["tasks"]) == sorted([s8, s16]), f)
+r = run(vova, "update_series", series_id=s8, end_date="2026-12-20")
+left = sql("SELECT count(*) AS n FROM tasks WHERE template_id = %s AND status = 'pending'", s8)[0]["n"]
+check("shorter period cancels the later days (15..20 = 6 days left)",
+      r.get("ok") and r.get("ends") == "2026-12-20" and left == 6 and r.get("cancelled_days"), (r, left))
+r = run(vova, "update_series", series_id=s8, reminders=None)
+check("reminders null → back to the person's settings, days follow",
+      r.get("reminders") == "person's settings" and not sql(
+          "SELECT 1 FROM tasks WHERE template_id = %s AND status = 'pending' AND reminder_leads IS NOT NULL", s8), r)
+t1 = run(vova, "create_task", title="позвонить в школу", day="tomorrow", hour=11,
+         part_of_day="morning", reminders=[30, 0])
+check("one task with its own reminders", t1.get("task", {}).get("reminders") == [30, 0], t1)
+u = run(vova, "update_task", task_id=t1["task"]["id"], reminders=[])
+check("update_task: [] = no reminders for it", u.get("task", {}).get("reminders") == [], u)
+bad = run(vova, "create_task", title="x", day="tomorrow", hour=11, part_of_day="morning", reminders=[7])
+check("7 minutes is not allowed", bad.get("ok") is False and "allowed" in bad.get("error", ""), bad)
+bad = run(vova, "create_series", title="y", weekdays=[0], end_date="2026-12-01")
+check("end before start is refused", bad.get("ok") is False, bad)
+check("leads_for_task: own list wins, [] = none, None = defaults",
+      R.leads_for_task([], {"reminder_leads": [0], "member_id": 1}) == [0]
+      and R.leads_for_task([], {"reminder_leads": [], "member_id": 1}) == []
+      and R.leads_for_task([], {"reminder_leads": None, "member_id": 1, "time_end": None})
+      == [60, 10, 0])
+import db as DB  # noqa: E402
+far = DB.rule_tasks(date(2027, 3, 1), date(2027, 3, 31), 1)
+check("beyond the end date the calendar shows no virtual days of the series",
+      not [x for x in far if x["template_id"] == s8], len(far))
 
 print()
 if failures:

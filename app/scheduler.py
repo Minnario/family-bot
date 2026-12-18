@@ -239,7 +239,7 @@ async def _family_reminders_one(bot, fam: Dict[str, Any], now_utc: Optional[date
     prefs = store.reminder_prefs(fam["id"])
     chat = fam["chat_id"]
     for t in await asyncio.to_thread(tasks_timed_on, day, fam["id"]):
-        leads = R.leads_for(prefs, t["member_id"], R.applies_to(t["time_end"]))
+        leads = R.leads_for_task(prefs, t)
         lead = R.due_lead(to_min(t["time_start"]) - minute, leads)
         if lead is None:
             continue

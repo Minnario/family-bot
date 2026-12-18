@@ -734,3 +734,13 @@ CREATE TABLE block_reminders (
 
     PRIMARY KEY (block_id, kind, sent_date)
 );
+
+-- Reminders of one task or series; start and end of a series (migration 013).
+-- reminder_leads: minutes before the start; NULL = person/family/default,
+-- '{}' = no reminders. Series instances copy it.
+ALTER TABLE tasks          ADD COLUMN reminder_leads SMALLINT[];
+ALTER TABLE task_templates ADD COLUMN reminder_leads SMALLINT[];
+ALTER TABLE task_templates ADD COLUMN start_date DATE;
+ALTER TABLE task_templates ADD COLUMN end_date DATE;
+ALTER TABLE task_templates ADD CONSTRAINT series_period_valid
+    CHECK (start_date IS NULL OR end_date IS NULL OR end_date >= start_date);

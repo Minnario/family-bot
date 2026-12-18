@@ -428,7 +428,7 @@ def tasks_timed_on(day: date, family_id: int) -> List[Dict[str, Any]]:
         with conn.cursor() as cur:
             cur.execute(f"""
                 SELECT t.id, t.title, t.assignee, t.member_id, t.list, t.time_mode,
-                       t.time_start, t.time_end, t.daypart, t.date
+                       t.time_start, t.time_end, t.daypart, t.date, t.reminder_leads
                   FROM tasks t
                  WHERE t.status = 'pending'
                    AND t.time_mode IN ('exact', 'range')
@@ -787,17 +787,20 @@ def expand_templates(start: date, days: int = EXPAND_DAYS) -> int:
                     (title, assignee, family_id, member_id, list,
                      template_id, date,
                      time_mode, time_start, time_end, daypart,
-                     reminder_lead, carry_over)
+                     reminder_lead, reminder_leads, carry_over)
                 SELECT tt.title, tt.assignee, tt.family_id, tt.member_id,
                        'scheduled', tt.id, d::date,
                        tt.time_mode, tt.time_start, tt.time_end, tt.daypart,
-                       tt.reminder_lead, FALSE
+                       tt.reminder_lead, tt.reminder_leads, FALSE
                   FROM task_templates tt
                   CROSS JOIN generate_series(%(start)s::date,
                                              %(until)s::date,
                                              INTERVAL '1 day') AS d
                  WHERE tt.active
                    AND (EXTRACT(ISODOW FROM d)::int - 1) = ANY(tt.weekdays)
+                   -- a series with a period (migration 013) stays inside it
+                   AND (tt.start_date IS NULL OR d::date >= tt.start_date)
+                   AND (tt.end_date IS NULL OR d::date <= tt.end_date)
                 ON CONFLICT (template_id, date) DO NOTHING
             """, {"start": start, "until": until})
             return cur.rowcount
@@ -831,6 +834,8 @@ def rule_tasks(d1: date, d2: date, family_id: int,
                   LEFT JOIN members m ON m.id = tt.member_id
                  WHERE tt.active
                    AND (EXTRACT(ISODOW FROM d)::int - 1) = ANY(tt.weekdays)
+                   AND (tt.start_date IS NULL OR d::date >= tt.start_date)
+                   AND (tt.end_date IS NULL OR d::date <= tt.end_date)
                    AND tt.family_id = %(fid)s
                    AND (%(mid)s::int IS NULL OR tt.member_id = %(mid)s)
                    AND NOT EXISTS (SELECT 1 FROM tasks t

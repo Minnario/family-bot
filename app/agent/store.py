@@ -134,7 +134,8 @@ def delete_block(fid: int, bid: int) -> Optional[Row]:
 _TASK_COLS = """
     t.id, t.title, t.list, t.date, t.deadline, t.time_mode, t.time_start,
     t.time_end, t.daypart, t.status, t.template_id, t.goal_id,
-    t.member_id, t.partner_member_id, m.name AS member, p.name AS partner
+    t.member_id, t.partner_member_id, m.name AS member, p.name AS partner,
+    t.reminder_leads
 """
 _TASK_FROM = """
     FROM tasks t
@@ -176,13 +177,22 @@ def find_tasks(fid: int, query: str, today: date, limit: int = 10) -> List[Row]:
     отменить?» предлагал даты из прошлого.
     """
     with connect() as c:
+        # One row per series: its next open day (owner, 18.12: 14 days of an
+        # 08:00 series filled the 10-row limit and hid the 16:30 and 19:30
+        # every-day tasks, so the bot said they were not there).
         return c.execute(f"""
-            SELECT {_TASK_COLS} {_TASK_FROM}
-             WHERE t.family_id = %(fid)s AND t.status = 'pending'
-               AND t.title ILIKE %(q)s
-               AND (t.carry_over OR t.list = 'daily' OR t.date IS NULL
-                    OR t.date >= %(today)s)
-             ORDER BY t.date NULLS LAST, t.time_start NULLS LAST, t.id
+            SELECT * FROM (
+                SELECT {_TASK_COLS},
+                       row_number() OVER (
+                           PARTITION BY COALESCE(t.template_id, -t.id)
+                           ORDER BY t.date NULLS FIRST, t.time_start NULLS LAST, t.id) AS rn
+                  {_TASK_FROM}
+                 WHERE t.family_id = %(fid)s AND t.status = 'pending'
+                   AND t.title ILIKE %(q)s
+                   AND (t.carry_over OR t.list = 'daily' OR t.date IS NULL
+                        OR t.date >= %(today)s)
+            ) x WHERE rn = 1
+             ORDER BY date NULLS LAST, time_start NULLS LAST, id
              LIMIT %(limit)s
         """, {"fid": fid, "q": f"%{query}%", "today": today, "limit": limit}).fetchall()
 
@@ -197,17 +207,18 @@ def get_task(fid: int, tid: int) -> Optional[Row]:
 def insert_task(fid: int, t: Dict[str, Any]) -> int:
     row = {"member_id": None, "partner_member_id": None, "date": None,
            "deadline": None, "time_start": None, "time_end": None,
-           "daypart": None, "goal_id": None, **t}
+           "daypart": None, "goal_id": None, "reminder_leads": None, **t}
     row["carry_over"] = row["list"] != "daily"
     with connect() as c:
         return c.execute("""
             INSERT INTO tasks
                 (family_id, member_id, partner_member_id, title, list, date,
-                 deadline, time_mode, time_start, time_end, daypart, goal_id, carry_over)
+                 deadline, time_mode, time_start, time_end, daypart, goal_id, carry_over,
+                 reminder_leads)
             VALUES (%(fid)s, %(member_id)s, %(partner_member_id)s, %(title)s,
                     %(list)s, %(date)s, %(deadline)s, %(time_mode)s,
                     %(time_start)s, %(time_end)s, %(daypart)s, %(goal_id)s,
-                    %(carry_over)s)
+                    %(carry_over)s, %(reminder_leads)s::SMALLINT[])
             RETURNING id
         """, {"fid": fid, **row}).fetchone()["id"]
 
@@ -240,13 +251,14 @@ def same_task(fid: int, row: Dict[str, Any]) -> Optional[int]:
 
 
 _UPDATABLE = {"title", "member_id", "partner_member_id", "list", "date",
-              "deadline", "time_mode", "time_start", "time_end", "daypart"}
+              "deadline", "time_mode", "time_start", "time_end", "daypart",
+              "reminder_leads"}
 
 
 def update_task(fid: int, tid: int, fields: Dict[str, Any],
                 postponed: bool = False) -> Optional[int]:
     sets = {k: v for k, v in fields.items() if k in _UPDATABLE}
-    parts = [f"{k} = %({k})s" for k in sets]
+    parts = [f"{k} = %({k})s" + ("::SMALLINT[]" if k == "reminder_leads" else "") for k in sets]
     if postponed:
         parts.append("postponed_count = postponed_count + 1")
     if not parts:
@@ -288,11 +300,53 @@ def insert_template(fid: int, t: Dict[str, Any]) -> int:
         return c.execute("""
             INSERT INTO task_templates
                 (family_id, member_id, title, weekdays, time_mode,
-                 time_start, time_end, daypart)
+                 time_start, time_end, daypart, reminder_leads, start_date, end_date)
             VALUES (%(fid)s, %(member_id)s, %(title)s, %(weekdays)s::SMALLINT[],
-                    %(time_mode)s, %(time_start)s, %(time_end)s, %(daypart)s)
+                    %(time_mode)s, %(time_start)s, %(time_end)s, %(daypart)s,
+                    %(reminder_leads)s::SMALLINT[], %(start_date)s, %(end_date)s)
             RETURNING id
-        """, {"fid": fid, "time_end": None, "daypart": None, **t}).fetchone()["id"]
+        """, {"fid": fid, "time_end": None, "daypart": None, "reminder_leads": None,
+              "start_date": None, "end_date": None, **t}).fetchone()["id"]
+
+
+_TPL_UPDATABLE = {"reminder_leads", "start_date", "end_date"}
+
+
+def update_template(fid: int, tpl_id: int, fields: Dict[str, Any], today: date) -> int:
+    """
+    Change a series and bring its open days from today on in line: they get
+    the new reminders; days outside the new period are cancelled. One
+    transaction. Returns how many days were cancelled.
+    """
+    bad = set(fields) - _TPL_UPDATABLE
+    if bad:
+        raise ValueError(f"not updatable: {bad}")
+    sets = ", ".join(f"{k} = %({k})s" + ("::SMALLINT[]" if k == "reminder_leads" else "")
+                     for k in fields)
+    args = {"fid": fid, "id": tpl_id, "today": today, **fields}
+    with connect() as c:
+        tpl = c.execute(f"""
+            UPDATE task_templates SET {sets}
+             WHERE id = %(id)s AND family_id = %(fid)s
+            RETURNING start_date, end_date, reminder_leads
+        """, args).fetchone()
+        if tpl is None:
+            return 0
+        if "reminder_leads" in fields:
+            c.execute("""
+                UPDATE tasks SET reminder_leads = %(r)s::SMALLINT[]
+                 WHERE template_id = %(id)s AND family_id = %(fid)s
+                   AND status = 'pending' AND date >= %(today)s
+            """, {"r": tpl["reminder_leads"], "id": tpl_id, "fid": fid, "today": today})
+        n = c.execute("""
+            UPDATE tasks SET status = 'cancelled', completed_at = NOW()
+             WHERE template_id = %(id)s AND family_id = %(fid)s
+               AND status = 'pending' AND date >= %(today)s
+               AND ((%(s)s::date IS NOT NULL AND date < %(s)s::date)
+                    OR (%(e)s::date IS NOT NULL AND date > %(e)s::date))
+        """, {"id": tpl_id, "fid": fid, "today": today,
+              "s": tpl["start_date"], "e": tpl["end_date"]}).rowcount
+    return n
 
 
 def future_instances(fid: int, tpl_id: int, since: date) -> int:

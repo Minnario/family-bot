@@ -125,6 +125,18 @@ WEEKDAYS_EN = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 def done_note(tool: str, out: Dict[str, Any]) -> str:
     """Короткая запись о созданном / изменённом деле для истории."""
     task = out.get("task")
+    if out.get("ok") and out.get("series_id") and not isinstance(task, dict):
+        # A series is saved too (18.12): without this note the model
+        # believed the 08:00 series did not exist and asked again.
+        bits = [f"series #{out['series_id']} «{out.get('title', '')}»",
+                out.get("time") or "", out.get("member") or ""]
+        if out.get("starts"):
+            bits.append(f"from {out['starts']}")
+        if out.get("ends"):
+            bits.append(f"until {out['ends']}")
+        if out.get("reminders") is not None:
+            bits.append(f"reminders {out['reminders']}")
+        return f"{tool} " + ", ".join(b for b in bits if b)
     if not out.get("ok") or not isinstance(task, dict):
         return ""
     when = " ".join(x for x in (task.get("date") or "no date", task.get("time") or "") if x)

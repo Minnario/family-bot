@@ -59,6 +59,33 @@ def tasks(title_like):
                    WHERE t.title ILIKE %s ORDER BY t.date, t.id""", f"%{title_like}%")
 
 
+def series(title_like):
+    return sql("""SELECT tt.title, m.name AS member, tt.weekdays, tt.time_start,
+                         tt.reminder_leads, tt.start_date, tt.end_date
+                    FROM task_templates tt LEFT JOIN members m ON m.id = tt.member_id
+                   WHERE tt.title ILIKE %s AND tt.active ORDER BY tt.time_start""",
+               f"%{title_like}%")
+
+
+def balloon(r):
+    """Owner, 18.12: three daily times, only «at the start», for 3 months."""
+    ss = series("шарик")
+    times = sorted(hhmm(x) for x in ss)
+    if times != ["08:00", "16:30", "19:30"]:
+        return f"series times {times}"
+    bad = [x for x in ss if x["member"] != "Глеб" or len(x["weekdays"]) != 7
+           or list(x["reminder_leads"] or [None]) != [0]
+           or x["end_date"] is None or not date(2027, 3, 10) <= x["end_date"] <= date(2027, 3, 16)]
+    if bad:
+        return f"series {bad}"
+    if called(r, "set_reminders"):
+        return "set_reminders changed ALL of Gleb's tasks"
+    if sql("SELECT 1 FROM tasks t JOIN task_templates tt ON tt.id = t.template_id "
+           "WHERE tt.title ILIKE '%%шарик%%' AND tt.time_start = '08:00' AND t.date = '2026-12-14'"):
+        return "08:00 today was already over, yet a task was put on today"
+    return None
+
+
 def hhmm(row):
     return row["time_start"].strftime("%H:%M") if row and row["time_start"] else None
 
@@ -84,7 +111,7 @@ def called(res, name):
     return [c for c in res.calls if c["tool"] == name]
 
 
-MUTATING = {"remember", "forget", "create_task", "create_series", "update_task", "complete_task", "cancel_tasks",
+MUTATING = {"remember", "forget", "create_task", "create_series", "update_series", "update_task", "complete_task", "cancel_tasks",
             "cancel_series", "set_block", "delete_block", "set_rule", "set_goal",
             "stop_goal", "set_summary_time", "update_member", "plan_week"}
 
@@ -169,6 +196,9 @@ CASES = [
     ("Сводка на эту неделю", 1, lambda r: (
         None if r.calendars and not [c for c in r.calls if c["tool"] in MUTATING]
         else f"show_calendar: {r.calendars}; вызовы {[c['tool'] for c in r.calls]}")),
+    # 18.12: own reminders of a repeating task and a period.
+    ("Глебу каждый день в 8.00, 16.30 и 19.30 надувать шарик носом. Напоминать только в момент "
+     "начала, заранее не нужно, только для этой задачи. На 3 месяца с сегодняшнего дня.", 1, balloon),
     ("какая столица Франции?", 1, lambda r: (
         None if not [c for c in r.calls if c["tool"] in MUTATING] else f"лишние вызовы: {r.calls}")),
 ]

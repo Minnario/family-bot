@@ -136,6 +136,20 @@ fam = T.get_family(vova)["reminders"]
 check("агент видит умолчание и настройки людей", fam["default"]["single_time"] == [60, 10, 0]
       and any(p["who"] == "Сева" for p in fam["set_by_people"]), fam)
 
+print("\nOwn reminders of one task (owner, 18.12)")
+with connect() as c:
+    c.execute("""INSERT INTO tasks (family_id, member_id, title, list, date, time_mode,
+                                    time_start, reminder_leads)
+                 VALUES (1, 4, 'надувать шарик', 'scheduled', '2026-12-17', 'exact',
+                         '21:30', '{0}')""")
+n, txt = run(bot, 20, 30)
+check("20:30 — no «in 1 hour» for the balloon: it has only «at the start»",
+      not [t for t in txt if "шарик" in t], txt)
+n, txt = run(bot, 21, 20)
+check("21:20 — no «in 10 minutes» either", not [t for t in txt if "шарик" in t], txt)
+n, txt = run(bot, 21, 30)
+check("21:30 — «now: Глеб — надувать шарик»", n == 1 and "сейчас" in txt[0] and "шарик" in txt[0], txt)
+
 print()
 if failures:
     print(f"ПРОВАЛЕНО: {len(failures)}")

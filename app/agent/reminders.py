@@ -43,6 +43,18 @@ def leads_for(prefs: Iterable[Dict], member_id: Optional[int], kind: str) -> Lis
     return sorted(chosen["leads"], reverse=True) if chosen else list(DEFAULT_LEADS[kind])
 
 
+def leads_for_task(prefs: Iterable[Dict], task: Dict) -> List[int]:
+    """
+    Reminders of one task: its own list wins (migration 013: "only at the
+    start for the balloon task"), else the person's, family's or default.
+    An empty own list means no reminders at all.
+    """
+    own = task.get("reminder_leads")
+    if own is not None:
+        return sorted({int(x) for x in own}, reverse=True)
+    return leads_for(prefs, task.get("member_id"), applies_to(task.get("time_end")))
+
+
 def due_lead(left_min: float, leads: Sequence[int]) -> Optional[int]:
     """
     Какая ступень наступила при таком остатке до начала.
