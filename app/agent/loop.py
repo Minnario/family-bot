@@ -528,7 +528,10 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
             out = tools.run_tool(ctx, b.name, dict(b.input or {}))
             done_calls[key] = out
             res.calls.append({"tool": b.name, "input": b.input, "ok": bool(out.get("ok")),
-                              "error": out.get("error")})
+                              "error": out.get("error"),
+                              # A question back is not an error (agent_eval №24
+                              # printed "ОШИБКА: None" for «08:00 или 20:00?»).
+                              "ask": out.get("options") if out.get("ask") else None})
             if out.get("calendar"):
                 res.calendars.append(out["calendar"])
             note = done_note(b.name, out)

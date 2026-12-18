@@ -396,6 +396,50 @@ far = DB.rule_tasks(date(2027, 3, 1), date(2027, 3, 31), 1)
 check("beyond the end date the calendar shows no virtual days of the series",
       not [x for x in far if x["template_id"] == s8], len(far))
 
+print("\n24-hour times in one phrase (agent_eval №24, 18.12)")
+
+
+def clock(said, hour, minute=0, who=None):
+    # Family 2 by default: family 1 has quiet hours 23–09 set above, which
+    # alone would pick 20:00 for "8" and hide whether the rule asks.
+    return T._clock(replace(who or anna, said=said), hour, minute, None)
+
+
+phrase = "глебу каждый день в 8.00, 16.30 и 19.30 надувать шарик носом"
+r = clock(phrase, 8)
+check("(family 2) same phrase → 08:00", r.get("ask") is False and r.get("min") == 8 * 60, r)
+r = clock(phrase, 8, who=vova)
+check("(family 1, quiet 23–09) «8.00, 16.30 и 19.30» → 08:00, not 20:00",
+      r.get("ask") is False and r.get("min") == 8 * 60, r)
+r = run(replace(vova, said=phrase), "create_series", title="надувать шарик носом",
+        weekdays=[0, 1, 2, 3, 4, 5, 6], member="Глеб", hour=8, minute=0)
+check("create_series at 8.00 from that phrase is created at 08:00",
+      r.get("ok") and "08:00" in str(r), r)
+check("«8:00 и 17:30» with colons → 08:00",
+      clock("тренировка в 8:00 и 17:30", 8).get("min") == 8 * 60)
+check("«в 8 и 16.30» — 8 said without minutes → still asks",
+      clock("в 8 и 16.30", 8).get("ask") is True)
+check("«в 8.00» alone, no 13–23 time → still asks",
+      clock("зарядка в 8.00", 8).get("ask") is True)
+check("«8.00 … 18.12» — 18.12 is a date, not a time → still asks",
+      clock("зарядка в 8.00 с 18.12", 8).get("ask") is True)
+check("«8.30, 17.00» — 17.00 is a time (minutes 00) → 08:30",
+      clock("в 8.30 и 17.00", 8, 30).get("min") == 8 * 60 + 30)
+check("hour said differently from the call (8.30 said, 8:00 asked) → still asks",
+      clock("в 8.30 и 16.30", 8, 0).get("ask") is True)
+r = run(replace(vova, said="глебу каждый день в 8.00 и 16.30 сопли, с сегодняшнего дня"),
+        "create_series", title="сопли", weekdays=[0, 1, 2, 3, 4, 5, 6], member="Глеб",
+        hour=8, minute=0, start_date="2026-12-14")
+check("start_date = today, 08:00 already over (15:37) → series starts tomorrow, nothing today",
+      r.get("ok") and r.get("starts") == "2026-12-15" and not sql(
+          "SELECT 1 FROM tasks WHERE template_id = %s AND date = '2026-12-14'", r.get("series_id")), r)
+r = run(replace(vova, said="глебу каждый день в 16.30 и 19.30 сопли2, с сегодняшнего дня"),
+        "create_series", title="сопли2", weekdays=[0, 1, 2, 3, 4, 5, 6], member="Глеб",
+        hour=16, minute=30, start_date="2026-12-14")
+check("start_date = today, 16:30 still ahead → starts today",
+      r.get("ok") and r.get("starts") == "2026-12-14" and sql(
+          "SELECT 1 FROM tasks WHERE template_id = %s AND date = '2026-12-14'", r.get("series_id")), r)
+
 print()
 if failures:
     print(f"ПРОВАЛЕНО: {len(failures)}")

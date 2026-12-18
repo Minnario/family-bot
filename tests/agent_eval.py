@@ -266,7 +266,8 @@ def main():
             if not why:
                 continue
             for c in r.calls:
-                mark = "ok" if c["ok"] else f"ОШИБКА: {c.get('error')}"
+                mark = ("ok" if c["ok"] else
+                        f"ask: {c['ask']}" if c.get("ask") else f"ОШИБКА: {c.get('error')}")
                 print(f"        · {c['tool']}({json.dumps(c['input'], ensure_ascii=False)[:300]}) → {mark}")
             print(f"        · подтверждений: {len(r.actions)}; ответ: {r.text[:300]!r}")
             break

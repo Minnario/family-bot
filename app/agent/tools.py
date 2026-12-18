@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 
 from agent import planner, reminders, store
 from agent.timecalc import (DAY, DEFAULT_QUIET, block_minutes_on, fmt,
-                            free_runs, intersect, parse_hhmm, resolve_clock,
+                            free_runs, inside, intersect, parse_hhmm, resolve_clock,
                             resolve_day, to_min, to_time)
 
 log = logging.getLogger("agent.tools")
@@ -189,9 +189,51 @@ def _part_said(ctx: Ctx, hour: int, minute: int, part: str) -> bool:
     return r.status == "ok" and fmt(r.minutes) in text
 
 
+# "8.00", "16:30" — an hour with minutes. Digits around are excluded so
+# "14.12.2026" or "1.30.5" are not read as times.
+CLOCK_RE = re.compile(r"(?<![\d.:])(\d{1,2})([.:])(\d{2})(?![\d.:]|\d)")
+
+
+def _times_said(text: str) -> List[Tuple[int, int]]:
+    """
+    Times written with minutes in the text, as (hour, minute).
+
+    "18.12" is far more often a date than 18:12 in this family's messages,
+    so with a dot it counts as a time only when it cannot be a date:
+    minutes 00 ("17.00") or above 12 ("16.30"). With a colon — always.
+    """
+    out = []
+    for h, sep, m in CLOCK_RE.findall(text or ""):
+        hh, mm = int(h), int(m)
+        if hh > 23 or mm > 59:
+            continue
+        if sep == "." and 1 <= mm <= 12:
+            continue
+        out.append((hh, mm))
+    return out
+
+
+def _said_24h(ctx: Ctx, hour: int, minute: int) -> bool:
+    """
+    The person writes in 24-hour format, so "8.00" means 08:00, not a
+    question. agent_eval №24 (18.12): «в 8.00, 16.30 и 19.30» got
+    «08:00 или 20:00?» — and with quiet hours 23–09 it silently became
+    20:00. Rule: the text has a time 13–23 with minutes, and this hour
+    (1–12) is written in it with the same minutes.
+    """
+    if ctx.said is None or not 1 <= hour <= 12:
+        return False
+    times = _times_said(ctx.said)
+    return any(13 <= h <= 23 for h, _ in times) and (hour, minute) in times
+
+
 def _clock(ctx: Ctx, hour: int, minute: int, part: Optional[str]) -> Dict[str, Any]:
     if part and not _part_said(ctx, hour, minute, part):
         part = None
+    if part is None and _said_24h(ctx, int(hour), int(minute or 0)):
+        m = int(hour) * 60 + int(minute or 0)
+        return {"ask": False, "min": m,
+                "in_quiet": any(inside(m, s, e) for s, e in _quiet(ctx))}
     r = resolve_clock(int(hour), int(minute or 0), part, _quiet(ctx))
     if r.status == "invalid":
         raise ToolError(r.reason)
@@ -653,8 +695,10 @@ def create_series(ctx: Ctx, title: str, weekdays: List[int],
     # Owner, 18.12: a series made at 08:27 for "08:00 every day" put a task
     # on today that was already over. Without a start date, a time that has
     # passed today starts the series tomorrow; the reply says so.
-    if (start is None and "time_start" in fields and ctx.today.weekday() in wds
-            and to_min(fields["time_start"]) <= ctx.now_min):
+    # Same when the start date is today: "с сегодняшнего дня" made the model
+    # pass start_date = today and skip this rule (agent_eval №24, 18.12).
+    if ((start is None or start == ctx.today) and "time_start" in fields
+            and ctx.today.weekday() in wds and to_min(fields["time_start"]) <= ctx.now_min):
         start = ctx.today + timedelta(days=1)
         notes.append("today's time has already passed, so the series starts tomorrow")
     if start is not None and end is not None and end < start:
