@@ -670,6 +670,10 @@ CREATE TABLE digest_log (
     kind        TEXT        NOT NULL,
     sent_date   DATE        NOT NULL,
     sent_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    -- Migration 014: the digest message, to edit its keyboard later.
+    chat_id     BIGINT,
+    message_id  BIGINT,
+    markup      JSONB,
 
     PRIMARY KEY (family_id, kind, sent_date),
     CONSTRAINT digest_kind_known CHECK (kind IN ('morning', 'evening'))

@@ -38,10 +38,10 @@ from agent.config import AGENT, current_mode
 from handle import NO_FAMILY, try_command
 from router import resolve_family, route_media, route_message
 from parser import TZ
-from scheduler import register_jobs
+from scheduler import refresh_digests, register_jobs
 from ui import (build_all, build_backlog, build_daily, build_evening,
                 build_help, build_month, build_morning, build_rules,
-                build_week, clarify_buttons, postpone_options)
+                build_week, clarify_buttons, markup_rows, postpone_options)
 
 ROOT = Path(__file__).parent.parent
 load_dotenv(ROOT / ".env")
@@ -142,6 +142,25 @@ async def send_long(send, text: str, reply_markup=None, parse_mode=None):
     return await send(chunks[-1], reply_markup=reply_markup, parse_mode=parse_mode)
 
 
+async def _refresh(bot, chat_id: int, user_id: Optional[int],
+                   family_id: Optional[int] = None) -> None:
+    """
+    Prune today's digests after a message or button (refresh_digests).
+
+    Runs after every routed message, not only after complete_task /
+    update_task / cancel_tasks: the database says what changed, so a
+    phrase of the old parser or a typed «да» is covered too. Never lets
+    an error reach the person: the reply is already sent.
+    """
+    try:
+        if family_id is None:
+            family_id = await asyncio.to_thread(resolve_family, chat_id, user_id)
+        if family_id is not None:
+            await refresh_digests(bot, family_id)
+    except Exception:
+        log.exception("сводки не обновлены")
+
+
 async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
     if not msg or not msg.text:
@@ -171,6 +190,8 @@ async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         # внутреннюю ошибку в семейном чате бессмысленно.
         log.exception("сбой обработки")
         await msg.reply_text("Что-то сломалось. Попробуй ещё раз.")
+        # The agent may have changed a task before failing.
+        await _refresh(ctx.bot, msg.chat_id, msg.from_user.id if msg.from_user else None)
         return
 
     log.info("ответ: %r", reply.text.replace("\n", " | "))
@@ -193,6 +214,7 @@ async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             "original": text,
             "options": reply.options,
         }
+    await _refresh(ctx.bot, msg.chat_id, msg.from_user.id if msg.from_user else None)
 
 
 async def on_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -233,6 +255,7 @@ async def on_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception:
         log.exception("сбой обработки вложения")
         await msg.reply_text("Что-то сломалось. Попробуй ещё раз.")
+        await _refresh(ctx.bot, msg.chat_id, msg.from_user.id if msg.from_user else None)
         return
     if reply is None:
         return
@@ -244,6 +267,7 @@ async def on_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if reply.options:
         ctx.bot_data.setdefault("clarify", {})[sent.message_id] = {
             "original": caption, "options": reply.options}
+    await _refresh(ctx.bot, msg.chat_id, msg.from_user.id if msg.from_user else None)
 
 
 async def on_edited(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -272,6 +296,7 @@ async def on_edited(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await send_long(msg.reply_text, reply.text, reply_markup=reply.markup or (
             clarify_buttons(reply.options) if reply.options else None),
             parse_mode="HTML" if reply.html else None)
+        await _refresh(ctx.bot, msg.chat_id, msg.from_user.id if msg.from_user else None)
         return
     await msg.reply_text(
         "Правку я не вижу — Telegram присылает её отдельно от сообщения.\n"
@@ -378,6 +403,18 @@ async def _rerender(query, chat_id: int, family_id: Optional[int] = None) -> Non
 
     await _safe_edit(
         query.edit_message_text(text, parse_mode="HTML", reply_markup=kb))
+    if head.startswith(("☀", "🌙")):
+        # A scheduled digest redrawn here: its stored keyboard must match,
+        # or refresh_digests would later put back rows from the old copy.
+        # No row for a «что сегодня» reply — the update changes nothing.
+        # The message is already redrawn: a failure here must not turn
+        # the press into «Что-то сломалось».
+        from agent import store
+        try:
+            await asyncio.to_thread(store.set_digest_markup, family_id, chat_id,
+                                    query.message.message_id, markup_rows(kb))
+        except Exception:
+            log.exception("сводка: сохранённая клавиатура не обновлена")
 
 
 def _edit_refusal(family_id: int, user_id: Optional[int],
@@ -491,6 +528,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             if again:
                 ctx.bot_data.setdefault("clarify", {})[sent.message_id] = {
                     "original": choice, "options": again}
+            await _refresh(ctx.bot, chat, query.from_user.id)
             return
 
         if action == "act":
@@ -510,6 +548,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             await _safe_edit(query.edit_message_text(
                 f"{query.message.text_html}\n\n{escape(note)}", parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup(rows) if rows else None))
+            await _refresh(ctx.bot, query.message.chat_id, query.from_user.id)
             return
 
         if action == "iam":
@@ -545,6 +584,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             task = await asyncio.to_thread(complete_task, int(rest), family_id=family_id)
             await query.answer("Закрыто" if task else "Уже закрыто")
             await _rerender(query, chat, family_id)
+            await _refresh(ctx.bot, chat, query.from_user.id, family_id)
 
         elif action == "post":
             # Первый уровень: показываем варианты, текст не трогаем.
@@ -568,11 +608,13 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
                                            family_id=family_id)
             await query.answer("Перенесено" if task else "Задача не найдена")
             await _rerender(query, chat, family_id)
+            await _refresh(ctx.bot, chat, query.from_user.id, family_id)
 
         elif action == "cancel":
             task = await asyncio.to_thread(cancel_task, int(rest), family_id=family_id)
             await query.answer("Отменено" if task else "Задача не найдена")
             await _rerender(query, chat, family_id)
+            await _refresh(ctx.bot, chat, query.from_user.id, family_id)
 
         elif action == "hmark":
             # Отметка привычки. Пишется в habit_marks и больше никуда:
@@ -629,6 +671,9 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         # answer() обязателен: без него у человека висит «часики» на кнопке
         # до таймаута, и кажется, что бот завис.
         await _answer(query, "Что-то сломалось")
+        # The task may have changed before the failure (e.g. in _rerender).
+        await _refresh(ctx.bot, query.message.chat_id,
+                       query.from_user.id if query.from_user else None)
 
 
 # ------------------------------------------------------------------

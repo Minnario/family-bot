@@ -41,6 +41,8 @@ class FakeBot:
     def __init__(self):
         self.sent = []
         self._next = 1000
+        self.edits = []
+        self.refuse = None      # an exception to raise on edit, like Telegram does
 
     async def send_chat_action(self, *a, **k):
         pass
@@ -49,6 +51,11 @@ class FakeBot:
         self._next += 1
         self.sent.append(NS(chat_id=chat_id, text=text, **kw))
         return NS(message_id=self._next)
+
+    async def edit_message_reply_markup(self, chat_id, message_id, reply_markup=None):
+        if self.refuse:
+            raise self.refuse
+        self.edits.append(NS(chat_id=chat_id, message_id=message_id, reply_markup=reply_markup))
 
 
 class FakeMessage:
@@ -118,8 +125,8 @@ async def message(text, user_id, b, ctx=None):
     return replies, ctx
 
 
-async def press(data, user_id, b, text="", markup=None, ctx=None):
-    q = FakeQuery(data, user_id, text, markup)
+async def press(data, user_id, b, text="", markup=None, ctx=None, message_id=2001):
+    q = FakeQuery(data, user_id, text, markup, message_id)
     await bot.on_callback(NS(callback_query=q), ctx or ctx_obj(b))
     return q
 
@@ -249,6 +256,101 @@ async def main():
     check("в старом режиме — прежний ответ", replies and "Правку я не вижу" in replies[0].text)
     os.environ["MODE"] = "agent"
     L.anthropic.Anthropic = Script
+
+    await digest_buttons(b)
+
+
+def task_rows(kb_or_rows):
+    """Task ids of the ✅/⏰ rows of a keyboard or of stored rows."""
+    from ui import markup_rows, row_task_id
+    rows = kb_or_rows if isinstance(kb_or_rows, list) else markup_rows(kb_or_rows)
+    return [row_task_id(r) for r in rows]
+
+
+async def digest_buttons(b):
+    import scheduler
+    from telegram.error import BadRequest
+
+    print("\nКнопки в сводке дня (миграция 014)")
+    today = scheduler.family_today(1)
+    with connect() as c:
+        ids = [c.execute("""
+            INSERT INTO tasks (family_id, member_id, title, list, date, time_mode)
+            VALUES (1, 1, %s, 'scheduled', %s, 'allday') RETURNING id
+        """, (title, today)).fetchone()["id"] for title in ("аптека", "химчистка", "почта")]
+    pharmacy, cleaning, post = ids
+    b.edits = []
+    await scheduler.morning_digest(b, CHAT)
+    digest = b.sent[-1]
+    rows = store.digest_messages(1, today)
+    check("утренняя сводка сохранена: чат, message_id и кнопки",
+          len(rows) == 1 and rows[0]["message_id"] == b._next and rows[0]["chat_id"] == CHAT
+          and {pharmacy, cleaning, post} <= set(task_rows(digest.reply_markup)), rows)
+
+    q = await press(f"done:{pharmacy}", 555, b, text="⏰ через 10 минут: аптека")
+    with connect() as c:
+        st = c.execute("SELECT status, completed_at FROM tasks WHERE id = %s",
+                       (pharmacy,)).fetchone()
+    edit = b.edits[-1] if b.edits else None
+    check("закрыли из напоминания → в сводке её ряда нет, остальные на месте",
+          st["status"] == "done" and edit and edit.message_id == rows[0]["message_id"]
+          and pharmacy not in task_rows(edit.reply_markup)
+          and {cleaning, post} <= set(task_rows(edit.reply_markup)), (st, b.edits))
+
+    n = len(b.edits)
+    q = await press(f"done:{pharmacy}", 555, b, text="⏰ через 10 минут: аптека",
+                    message_id=777)
+    with connect() as c:
+        st2 = c.execute("SELECT status, completed_at FROM tasks WHERE id = %s",
+                        (pharmacy,)).fetchone()
+    check("повторное ✅ не меняет статус и время закрытия",
+          q.answers == ["Уже закрыто"] and st2 == st and len(b.edits) == n, (q.answers, st2))
+
+    Script.queue = [call("complete_task", task_id=cleaning), say("Закрыл химчистку.")]
+    await message("химчистку сделал", 555, b)
+    kb = b.edits[-1].reply_markup if len(b.edits) > n else None
+    check("агент закрыл задачу → её ряд убран из сводки",
+          kb is not None and cleaning not in task_rows(kb) and post in task_rows(kb), b.edits)
+
+    print("  (сводка удалена — Telegram не даёт править)")
+    from telegram.error import TimedOut
+    b.refuse = TimedOut()
+    with connect() as c:
+        c.execute("UPDATE tasks SET date = date + 1 WHERE id = %s", (post,))
+    await scheduler.refresh_digests(b, 1)
+    check("Telegram не ответил — копия не тронута, следующий раз повторим",
+          post in task_rows(store.digest_messages(1, today)[0]["markup"]))
+    b.refuse = BadRequest("Message to edit not found")
+    try:
+        edited = await scheduler.refresh_digests(b, 1)
+        ok = edited == 0
+    except Exception as exc:       # noqa: BLE001
+        ok, edited = False, exc
+    b.refuse = None
+    check("Telegram отказал — тихо пропущено, без ошибки", ok, edited)
+    check("перенос на завтра тоже убирает ряд (в сохранённой копии)",
+          post not in task_rows(store.digest_messages(1, today)[0]["markup"]),
+          store.digest_messages(1, today))
+
+    m = store.digest_messages(1, today)[0]
+    store.set_digest_markup(1, m["chat_id"], m["message_id"], [], expected=[["stale"]])
+    check("устаревшая копия не перезаписывает новую (два нажатия разом)",
+          store.digest_messages(1, today)[0]["markup"] == m["markup"])
+
+    with connect() as c:
+        dentist = c.execute("""
+            INSERT INTO tasks (family_id, member_id, title, list, date, time_mode)
+            VALUES (1, 1, 'зубной', 'scheduled', %s, 'allday') RETURNING id
+        """, (today,)).fetchone()["id"]
+    await scheduler.evening_digest(b, CHAT)
+    evening = b.sent[-1]
+    q = await press(f"done:{dentist}", 555, b, text=evening.text,
+                    message_id=b._next)
+    stored = [m for m in store.digest_messages(1, today) if m["kind"] == "evening"][0]
+    check("✅ в самой сводке: сообщение перерисовано, сохранённая копия совпадает",
+          q.edits and dentist not in task_rows(q.edits[-1].reply_markup)
+          and task_rows(stored["markup"]) == task_rows(q.edits[-1].reply_markup),
+          (q.edits, stored))
 
 
 asyncio.run(main())

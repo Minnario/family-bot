@@ -231,6 +231,56 @@ def _with_rows(kb: Optional[InlineKeyboardMarkup],
     return InlineKeyboardMarkup(rows) if rows else None
 
 
+# --- digest keyboards kept in digest_log (migration 014) ---
+#
+# Owner, 20.12: a task closed from a reminder or by the agent kept its
+# ✅/⏰ row in the morning digest. The Bot API cannot read a message back,
+# so the keyboard is stored as plain rows and pruned from that copy.
+
+def markup_rows(kb: Optional[InlineKeyboardMarkup]) -> List[List[Dict[str, str]]]:
+    """Keyboard → JSON-friendly rows of {text, callback_data}."""
+    if kb is None:
+        return []
+    return [[{"text": b.text, "callback_data": b.callback_data or ""} for b in row]
+            for row in kb.inline_keyboard]
+
+
+def rows_markup(rows: List[List[Dict[str, str]]]) -> Optional[InlineKeyboardMarkup]:
+    """Rows back to a keyboard. No rows — no keyboard."""
+    if not rows:
+        return None
+    return InlineKeyboardMarkup([[InlineKeyboardButton(b["text"], callback_data=b["callback_data"])
+                                  for b in row] for row in rows])
+
+
+def row_task_id(row: List[Dict[str, str]]) -> Optional[int]:
+    """The task a ✅/⏰ row belongs to, or None for any other row."""
+    for b in row:
+        action, _, rest = (b.get("callback_data") or "").partition(":")
+        if action in ("done", "post") and rest.isdigit():
+            return int(rest)
+    return None
+
+
+def prune_task_rows(rows: List[List[Dict[str, str]]], states: Dict[int, Dict[str, Any]],
+                    day: date) -> List[List[Dict[str, str]]]:
+    """
+    Drop rows of tasks that no longer belong in the day's digest.
+
+    A row stays while its task is open and dated on or before the digest
+    day (overdue rows are from earlier days). Closed, cancelled, moved to
+    a later day, made undated or gone — the row goes.
+    """
+    def keep(row: List[Dict[str, str]]) -> bool:
+        tid = row_task_id(row)
+        if tid is None:
+            return True
+        t = states.get(tid)
+        return (t is not None and t["status"] == "pending"
+                and t["date"] is not None and t["date"] <= day)
+    return [row for row in rows if keep(row)]
+
+
 def daily_buttons(tasks: List[Dict[str, Any]],
                   marked: frozenset = frozenset()
                   ) -> Optional[InlineKeyboardMarkup]:

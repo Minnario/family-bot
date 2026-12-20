@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from db import (EXPAND_DAYS, expand_templates, family_by_chat, record_reminder,
                 reminder_sent, tasks_daypart_now, tasks_timed_today)
 from ui import (DAYPART_HEADING, build_evening, build_morning, build_reminder,
-                name_prefix)
+                markup_rows, name_prefix, prune_task_rows, row_task_id, rows_markup)
 from parser import TZ
 
 ROOT = Path(__file__).parent.parent
@@ -115,7 +115,8 @@ async def morning_digest(bot, chat_id: int, now: Optional[datetime] = None) -> N
         log.error("утренняя сводка: чат %s не привязан к семье — не отправлена", chat_id)
         return
     text, kb = build_morning(now.date(), fid)
-    await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
+    msg = await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
+    _remember_digest(fid, "morning", now.date(), chat_id, msg, kb)
     log.info("утренняя сводка отправлена")
 
 
@@ -130,7 +131,8 @@ async def evening_digest(bot, chat_id: int, now: Optional[datetime] = None) -> N
         log.error("вечерняя сверка: чат %s не привязан к семье — не отправлена", chat_id)
         return
     text, kb = build_evening(now.date(), fid)
-    await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
+    msg = await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
+    _remember_digest(fid, "evening", now.date(), chat_id, msg, kb)
     log.info("вечерняя сверка отправлена")
 
 
@@ -180,10 +182,80 @@ async def _family_digest(bot, fam: Dict[str, Any], now_utc: Optional[datetime]) 
         if not store.claim_digest(fam["id"], kind, now.date()):
             continue
         text, kb = build(now.date(), fam["id"])
-        await bot.send_message(fam["chat_id"], text, parse_mode="HTML", reply_markup=kb)
+        msg = await bot.send_message(fam["chat_id"], text, parse_mode="HTML", reply_markup=kb)
+        _remember_digest(fam["id"], kind, now.date(), fam["chat_id"], msg, kb)
         log.info("сводка %s семье %s отправлена", kind, fam["id"])
         sent += 1
     return sent
+
+
+def _remember_digest(fid: int, kind: str, day: date, chat_id: int, msg, kb) -> None:
+    """
+    Keep the digest's message id and keyboard for refresh_digests.
+
+    The digest is already sent: a failure here must not look like a
+    failed send, so it is only logged.
+    """
+    from agent import store
+    try:
+        store.save_digest_message(fid, kind, day, chat_id, msg.message_id, markup_rows(kb))
+    except Exception:
+        log.exception("сводка %s семьи %s: не сохранён message_id", kind, fid)
+
+
+def family_today(fid: int) -> date:
+    """Today in the family's own timezone (TZ if it has none)."""
+    from zoneinfo import ZoneInfo
+    from agent import store
+    fam = store.family(fid)
+    tz = ZoneInfo(fam["timezone"]) if fam and fam.get("timezone") else TZ
+    return datetime.now(tz).date()
+
+
+async def refresh_digests(bot, family_id: int, day: Optional[date] = None) -> int:
+    """
+    Remove rows of changed tasks from today's morning/evening digests.
+
+    Owner, 20.12: ✅/⏰ redrew only the message where they were pressed;
+    a task closed from a reminder or by the agent kept its buttons in the
+    digest, and a second press said "Уже закрыто". Called after every
+    button and every routed message: the task state in the database is
+    the truth, whichever path changed it.
+
+    Only reply_markup changes: the digest text stays as sent. A message
+    Telegram will not edit (deleted, older than 48 h) is skipped quietly.
+    Returns how many digests got a new keyboard.
+    """
+    from telegram.error import BadRequest, Forbidden, TelegramError
+    from agent import store
+
+    day = day or await asyncio.to_thread(family_today, family_id)
+    msgs = await asyncio.to_thread(store.digest_messages, family_id, day)
+    ids = sorted({tid for m in msgs for row in m["markup"]
+                  for tid in [row_task_id(row)] if tid is not None})
+    if not ids:
+        return 0
+    states = await asyncio.to_thread(store.task_states, family_id, ids)
+    edited = 0
+    for m in msgs:
+        rows = prune_task_rows(m["markup"], states, day)
+        if rows == m["markup"]:
+            continue
+        try:
+            await bot.edit_message_reply_markup(chat_id=m["chat_id"], message_id=m["message_id"],
+                                                reply_markup=rows_markup(rows))
+            edited += 1
+        except (BadRequest, Forbidden) as exc:
+            # Permanent: deleted, too old, bot removed. Nothing to retry.
+            log.info("сводка %s семьи %s не обновлена: %s", m["kind"], family_id, exc)
+        except TelegramError as exc:
+            # Timeout, network, flood limit: keep the old copy, so the
+            # next refresh sees the difference and tries again.
+            log.warning("сводка %s семьи %s: Telegram не ответил: %s", m["kind"], family_id, exc)
+            continue
+        await asyncio.to_thread(store.set_digest_markup, family_id,
+                                m["chat_id"], m["message_id"], rows, m["markup"])
+    return edited
 
 
 async def family_reminders(bot, now_utc: Optional[datetime] = None) -> int:

@@ -564,6 +564,65 @@ def claim_digest(fid: int, kind: str, day: date) -> bool:
         """, (fid, kind, day)).rowcount == 1
 
 
+def save_digest_message(fid: int, kind: str, day: date, chat_id: int,
+                        message_id: int, rows: List[List[Dict[str, str]]]) -> None:
+    """
+    Remember the sent digest and its keyboard (migration 014).
+
+    Upsert: the agent's digests already have a row from claim_digest;
+    legacy digests (fixed jobs, no claim) get one here.
+    """
+    with connect() as c:
+        c.execute("""
+            INSERT INTO digest_log (family_id, kind, sent_date, chat_id, message_id, markup)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (family_id, kind, sent_date) DO UPDATE
+               SET chat_id = EXCLUDED.chat_id, message_id = EXCLUDED.message_id,
+                   markup = EXCLUDED.markup
+        """, (fid, kind, day, chat_id, message_id, json.dumps(rows, ensure_ascii=False)))
+
+
+def digest_messages(fid: int, day: date) -> List[Row]:
+    """This family's digests of the day that can still be edited."""
+    with connect() as c:
+        return c.execute("""
+            SELECT kind, chat_id, message_id, markup FROM digest_log
+             WHERE family_id = %s AND sent_date = %s
+               AND message_id IS NOT NULL AND markup IS NOT NULL
+        """, (fid, day)).fetchall()
+
+
+def set_digest_markup(fid: int, chat_id: int, message_id: int,
+                      rows: List[List[Dict[str, str]]],
+                      expected: Optional[List[List[Dict[str, str]]]] = None) -> None:
+    """
+    Store the keyboard now shown under a digest message.
+
+    expected — save only if the stored copy is still this one. Two presses
+    at once (✅ in the digest, ✅ on a reminder) must not let the older
+    copy overwrite the newer one.
+    """
+    with connect() as c:
+        c.execute("""
+            UPDATE digest_log SET markup = %s
+             WHERE family_id = %s AND chat_id = %s AND message_id = %s
+               AND (%s::jsonb IS NULL OR markup = %s::jsonb)
+        """, (json.dumps(rows, ensure_ascii=False), fid, chat_id, message_id,
+              None if expected is None else json.dumps(expected, ensure_ascii=False),
+              None if expected is None else json.dumps(expected, ensure_ascii=False)))
+
+
+def task_states(fid: int, ids: List[int]) -> Dict[int, Row]:
+    """id → status and date, only this family's tasks."""
+    if not ids:
+        return {}
+    with connect() as c:
+        rows = c.execute("""
+            SELECT id, status, date FROM tasks WHERE family_id = %s AND id = ANY(%s)
+        """, (fid, list(ids))).fetchall()
+    return {r["id"]: r for r in rows}
+
+
 # ------------------------------------------------------------------
 # Память семьи
 # ------------------------------------------------------------------
