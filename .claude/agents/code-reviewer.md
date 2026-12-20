@@ -1,6 +1,6 @@
 ---
 name: code-reviewer
-description: Independent read-only reviewer for the Family Assistant bot. Checks code changes against CLAUDE.md and docs/agent-spec.md for bugs, silent failures, data leaks between families, Python 3.9 breakage, migration mistakes and LLM cost or quality risks. Use proactively after any code change, before every commit, before merging agent into main and before /deploy-agent.
+description: Independent read-only reviewer for the Family Assistant bot. Checks code changes against CLAUDE.md and docs/agent-spec.md for bugs, silent failures, data leaks between families, Python 3.9 breakage, migration mistakes and LLM cost or quality risks. Use only when the owner asks for a review, or before global changes: merging agent into main, large refactors, moving to the app/API.
 tools: Read, Grep, Glob, Bash
 model: sonnet
 color: red
