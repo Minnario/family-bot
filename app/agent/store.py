@@ -537,6 +537,15 @@ def history(chat_id: int, limit: int) -> List[Row]:
     return rows[::-1]
 
 
+def has_spoken(member_id: int) -> bool:
+    """Has this person ever written to the agent (in any chat)?"""
+    with connect() as c:
+        return c.execute("""
+            SELECT EXISTS (SELECT 1 FROM agent_messages
+                            WHERE member_id = %s AND role = 'user') AS yes
+        """, (member_id,)).fetchone()["yes"]
+
+
 def save_turn(fid: int, chat_id: int, mid: Optional[int],
               user_text: str, reply_text: str) -> None:
     with connect() as c:

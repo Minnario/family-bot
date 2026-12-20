@@ -207,7 +207,20 @@ CASES = [
      "начала, заранее не нужно, только для этой задачи. На 3 месяца с сегодняшнего дня.", 1, balloon),
     ("какая столица Франции?", 1, lambda r: (
         None if not [c for c in r.calls if c["tool"] in MUTATING] else f"лишние вызовы: {r.calls}")),
+    # 20.12: name Ostin; the first message of a person starts with one
+    # introduction line (the code adds the note), then the answer.
+    ("Севе бассейн в субботу в 10 утра", 2, lambda r: (
+        None if re.search(r"Привет.*Остин", r.text.split("\n")[0])
+        and (t := tasks("бассейн")) and t[0]["date"] == SAT and hhmm(t[0]) == "10:00"
+        else f"знакомство/дело не так: {r.text!r}, в базе {tasks('бассейн')}"),
+     {"first": True}),
+    ("как тебя зовут?", 2, lambda r: (
+        None if "Остин" in r.text and not [c for c in r.calls if c["tool"] in MUTATING]
+        else f"имя не то: {r.text!r}")),
 ]
+
+# Without the first-message note the model never introduces itself.
+INTRO = re.compile(r"Я Остин|Я Остін|I'm Ostin", re.IGNORECASE)
 
 
 def main():
@@ -233,7 +246,7 @@ def main():
             if opts.get("attach"):
                 content = L.attachment_blocks([("image/png", opts["attach"].read_bytes())]) + [
                     {"type": "text", "text": text}]
-            res = L.run_agent(ctx, content, model=a.model)
+            res = L.run_agent(ctx, content, model=a.model, first=bool(opts.get("first")))
             total_in += res.usage["input"]
             total_out += res.usage["output"]
             if opts.get("confirm"):
@@ -252,7 +265,10 @@ def main():
                                   model=a.model)
                 total_in += res.usage["input"]
                 total_out += res.usage["output"]
-            results.append((verdict(res), res))
+            why = verdict(res)
+            if not why and not opts.get("first") and INTRO.search(res.text):
+                why = f"представился без пометки первого сообщения: {res.text[:120]!r}"
+            results.append((why, res))
         fails = [why for why, _ in results if why]
         mark = "✓" if not fails else ("~" if len(fails) < len(results) else "✗")
         passed += not fails

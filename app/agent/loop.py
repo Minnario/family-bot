@@ -333,7 +333,14 @@ def reply_language(user_content: Any) -> Optional[str]:
     return None
 
 
-def _system(ctx: tools.Ctx, lang: Optional[str] = None) -> List[Dict[str, Any]]:
+# The prompt says what to do with this note (one-line introduction).
+FIRST_MESSAGE_NOTE = "This is the first message from this person to you."
+# The introduction line, to keep it when the code trims the reply.
+INTRO_NAME = re.compile(r"Ostin|Остин|Остін", re.IGNORECASE)
+
+
+def _system(ctx: tools.Ctx, lang: Optional[str] = None,
+            first: bool = False) -> List[Dict[str, Any]]:
     # Неизменная часть помечена для кеша: правила и инструменты (~3 тыс.
     # токенов) читаются из кеша в 10 раз дешевле. Семья, дата и язык
     # меняются, поэтому идут после метки.
@@ -341,6 +348,10 @@ def _system(ctx: tools.Ctx, lang: Optional[str] = None) -> List[Dict[str, Any]]:
     if lang:
         brief += (f"\n\nReply language: {lang}. Write your whole reply in it, "
                   "including anything a tool said in English.")
+    if first:
+        # Who is new is a fact of the database, not something the model
+        # should guess from the history (owner, 20.12).
+        brief += f"\n\n{FIRST_MESSAGE_NOTE}"
     return [{"type": "text", "text": PROMPT, "cache_control": {"type": "ephemeral"}},
             {"type": "text", "text": brief}]
 
@@ -448,11 +459,14 @@ def _recent_user_text(user_text: Any, history: Optional[List[Dict[str, Any]]]) -
 
 def run_agent(ctx: tools.Ctx, user_text: Any,
               history: Optional[List[Dict[str, Any]]] = None,
-              client: Optional[Any] = None, model: str = MODEL) -> AgentResult:
+              client: Optional[Any] = None, model: str = MODEL,
+              first: bool = False) -> AgentResult:
     """
     Один проход: сообщение → вызовы инструментов → ответ.
 
     user_text — строка или список блоков (картинка/PDF + текст).
+    first — the person never wrote to the agent before: the model
+    introduces itself (FIRST_MESSAGE_NOTE).
 
     client — подменяется в тестах поддельной моделью. Ошибки API
     (нет сети, кончился баланс) не ловятся здесь: решает вызывающий.
@@ -466,7 +480,7 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
     if ctx.said is None:
         ctx.said = _recent_user_text(user_text, history)
     res = AgentResult(text="")
-    system = _system(ctx, reply_language(user_text))
+    system = _system(ctx, reply_language(user_text), first)
     # Один и тот же вызов дважды за ответ (модель иногда так делает,
     # agent_eval 14.12: два одинаковых списка смен с кнопками) не
     # выполняется второй раз — модель получает прежний результат.
@@ -664,8 +678,10 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
     # стоила бы ~1,5 тыс. токенов, а что на ней — уже в ответе агента.
     saved_text = f"{user_text} {attached_note(len(attachments))}" if attachments else user_text
 
+    # Checked before the turn is saved: the first saved message ends it.
+    first = not store.has_spoken(member["id"])
     try:
-        res = run_agent(ctx, content, _history(chat_id), client=client)
+        res = run_agent(ctx, content, _history(chat_id), client=client, first=first)
     except anthropic.APITimeoutError as exc:
         # The API did not answer in time (after retries): say so and ask to
         # repeat — a retry usually works, unlike "unavailable".
@@ -713,6 +729,12 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
              res.rounds, [c["tool"] for c in res.calls], res.usage)
 
     markup = confirm_markup(res.actions, ru)
+    # The one-time introduction survives the trimming next to a calendar
+    # below: without this a first «что на неделе» lost it.
+    intro = ""
+    head, _, rest = reply.partition("\n")
+    if first and INTRO_NAME.search(head):
+        intro, reply = head.strip(), rest.strip()
     # Просили сводку — даём сводку (Вова, 15.12: перед календарём шли
     # абзацы «теперь всё создано…»; 17.12: «Сводка на неделю 14–20.12
     # ниже…»). Если только смотрели — текста модели нет вовсе; если ещё
@@ -725,6 +747,8 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
     # (agent_eval 14.12, №17).
     if not res.actions and "✅" in reply:
         reply = f"{reply}\n\n{t('no_button', ru)}"
+    if intro:
+        reply = f"{intro}\n{reply}" if reply else intro
     html = to_html(reply) if reply else ""
     if res.proposals:
         html = f"{html}\n\n{shifts_text(res.proposals, ru)}"

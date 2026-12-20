@@ -129,6 +129,9 @@ check("блок размышлений возвращён модели без и
 res = second[-1]["content"][0]
 check("результат инструмента: tool_result без ошибки",
       res["type"] == "tool_result" and res["is_error"] is False and '"ok": true' in res["content"], res)
+check("первое сообщение Вовы агенту — пометка для знакомства в system",
+      L.FIRST_MESSAGE_NOTE in m.requests[0]["system"][1]["text"]
+      and all(L.FIRST_MESSAGE_NOTE in q["system"][1]["text"] for q in m.requests))
 check("правила и инструменты помечены для кеша",
       "cache_control" in m.requests[0]["system"][0] and "cache_control" not in m.requests[0]["system"][1])
 check("метка кеша только на последнем блоке",
@@ -151,6 +154,8 @@ first = msgs[0]["content"] if isinstance(msgs[0]["content"], str) else msgs[0]["
 last = msgs[-1]["content"][0]["text"]
 check("кто и когда писал — в начале реплики", first.startswith("[Вова,") and last.startswith("[Саша,"),
       (first, last))
+check("первое сообщение Саши — пометка есть, хотя в чате уже писал Вова",
+      L.FIRST_MESSAGE_NOTE in m.requests[0]["system"][1]["text"])
 check("о семье модель знает сразу (сегодняшняя дата в system)",
       date.today().isoformat()[:4] in m.requests[0]["system"][1]["text"]
       and "Сева" in m.requests[0]["system"][1]["text"])
@@ -160,6 +165,8 @@ m = FakeModel(call("create_task", title="зарядка", day="tomorrow", hour=9
               say("Во сколько: 09:00 или 21:00?"))
 r = L.handle_agent_message("зарядка завтра в 9", CHAT, user_id=VOVA_TG, client=m)
 check("варианты из инструмента — кнопками", r.options == ["09:00", "21:00"] and r.markup is None, r)
+check("второе сообщение Вовы — пометки знакомства нет",
+      L.FIRST_MESSAGE_NOTE not in m.requests[0]["system"][1]["text"])
 
 print("\nПодтверждение")
 tpl = T.create_series(T.Ctx.build(1, 1), "тренировка гейлик", [2], member="Глеб", hour=18)["series_id"]
@@ -337,6 +344,21 @@ m = FakeModel(call("create_task", title="ёлка", date="2038-01-15", hour=10, 
 r = L.handle_agent_message("ёлка 15.01 в 10 утра и покажи календарь", CHAT, user_id=VOVA_TG, client=m)
 check("записал и показал — одна короткая строка остаётся",
       r.text.startswith("Записал ёлку.") and "<b>Пт 15.01</b>" in r.text, r.text[:120])
+SEVA_TG = 557                     # linked above; his «да» there was saved
+sql("DELETE FROM agent_messages WHERE member_id = 3 RETURNING id")   # as if never written
+intro = "Привет! Я Остин, ваш семейный AI-помощник."
+m = FakeModel(call("show_calendar", date_from="2038-01-15", date_to="2038-01-16"),
+              say(f"{intro}\nВот календарь."))
+r = L.handle_agent_message("что у меня на неделе", CHAT, user_id=SEVA_TG, client=m)
+check("первое сообщение с календарём — строка знакомства остаётся, остальной текст нет",
+      r.text.startswith(intro) and "<b>Пт 15.01</b>" in r.text and "Вот календарь" not in r.text,
+      r.text[:200])
+m = FakeModel(call("show_calendar", date_from="2038-01-15", date_to="2038-01-16"),
+              say(f"{intro}\nВот календарь."))
+r = L.handle_agent_message("а на следующей?", CHAT, user_id=SEVA_TG, client=m)
+check("второе — пометки нет, лишнее знакомство не пропускаем",
+      L.FIRST_MESSAGE_NOTE not in m.requests[0]["system"][1]["text"]
+      and r.text.startswith("<b>Пт 15.01</b>"), r.text[:120])
 check("короткая строка остаётся, длинная и многострочная — нет",
       L.short_line("В четверг пересечение.") == "В четверг пересечение."
       and L.short_line("а\nб") == "" and L.short_line("x" * 200) == "")
