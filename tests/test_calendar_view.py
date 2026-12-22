@@ -10,7 +10,7 @@
 
 import os
 import sys
-from datetime import date, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -31,7 +31,11 @@ def check(name, cond, detail=""):
         failures.append(name)
 
 
-TODAY = date.today()
+# Fixed "now" (like NOW in test_agent_tools.py). With date.today() the month
+# digest check failed on 22.12.2026: day 31 of the range was a Thursday.
+# Tuesday 22.12.2026 is kept on purpose; 06:00 is before every task here.
+NOW = datetime(2026, 12, 22, 6, 0)
+TODAY = NOW.date()
 TOM = TODAY + timedelta(days=1)
 # «Сейчас» в сводках подставляем сами: иначе проверки зависят от того,
 # в котором часу их запустили.
@@ -100,7 +104,7 @@ check("старая сводка: блок «Ежедневно», без сме
 
 print("\nАгент видит ежедневные в календаре")
 os.environ["MODE"] = "agent"
-ctx = T.Ctx.build(1, 1)
+ctx = T.Ctx.build(1, 1, now=NOW)
 r = T.list_calendar(ctx, date_from=TODAY.isoformat())
 check("один день: ежедневные внутри дня (every_day), смена — в blocks",
       any(x["title"] == "зарядка" for x in r["days"][0].get("every_day", []))
@@ -179,7 +183,10 @@ check("morning digest late (12:00): shift still on, started tasks hidden, no but
       "07:00–13:00" in text and "зарядка" not in text and "аудиология" not in text
       and not [x for x in btns if "аудиология" in x], (text, btns))
 ui._now_min = _real_now_min
-check("_now_min для другого дня — None", ui._now_min(TOM) is None)
+# _now_min reads the real clock, so "another day" must be the real tomorrow:
+# a fixed TOM would equal the real today on 23.12.2026.
+check("_now_min для другого дня — None",
+      ui._now_min(datetime.now(ui.FAMILY_TZ).date() + timedelta(days=1)) is None)
 
 print("\nWeekly series a month ahead (17.12)")
 from db import EXPAND_DAYS, expand_templates, rule_tasks  # noqa: E402
@@ -216,8 +223,12 @@ check("rule_tasks skips days that already have a task",
            if r["template_id"] == tpl])
 ui._now_min = lambda today: None
 text, _ = ui.build_month(TODAY, 1)
+# The month digest is 30 days (today .. today+29), not the 31 rendered above.
+month_last = TODAY + timedelta(days=29)
+want_month = sum(1 for i in range(30) if (TODAY + timedelta(days=i)).weekday() in (1, 3))
+want_month -= 1 + (late <= month_last)      # cancelled: first day, and `late` if inside
 check("month digest (buttons) uses the rule beyond the window too",
-      text.count("корт") >= want - 2, text.count("корт"))
+      text.count("корт") == want_month, (text.count("корт"), want_month))
 ui._now_min = _real_now_min
 
 print("\nДлинные сообщения")
