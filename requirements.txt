@@ -20,6 +20,11 @@ psycopg[binary]>=3.2
 # Чтение .env
 python-dotenv>=1.0
 
+# HTTP API for the app (app/api, service familybot-api).
+# On Python 3.9 pip picks the latest versions that still support it.
+fastapi>=0.110
+uvicorn>=0.29
+
 # Telegram. [job-queue] — планировщик, без него app.job_queue равен None
 # и расписание не запускается. Мы на этом уже спотыкались.
 python-telegram-bot[job-queue]>=22.0

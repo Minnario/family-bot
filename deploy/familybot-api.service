@@ -1,0 +1,20 @@
+# HTTP API service. Installed on the server as
+# /etc/systemd/system/familybot-api.service. Separate from familybot
+# (the Telegram bot): restarting the API never touches the bot.
+# Listens only on 127.0.0.1; Caddy serves it outside over HTTPS.
+
+[Unit]
+Description=Family Assistant HTTP API
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=opc
+WorkingDirectory=/home/opc/family-bot/app
+ExecStart=/usr/bin/python3 -m uvicorn api.main:app --host 127.0.0.1 --port 8080
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
