@@ -780,3 +780,33 @@ ALTER TABLE task_templates ADD CONSTRAINT series_period_valid
 
 ALTER TABLE tasks ADD COLUMN urgent BOOLEAN NOT NULL DEFAULT FALSE;
 
+
+-- ------------------------------------------------------------
+-- Personal app settings (migration 017)
+-- ------------------------------------------------------------
+-- One row per member, written on the first PATCH /settings. Separate
+-- from the bot's digest and reminder settings. language NULL = the
+-- phone's language.
+
+CREATE TABLE app_settings (
+    member_id            INTEGER     PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    language             TEXT,
+    theme                TEXT        NOT NULL DEFAULT 'ostin',
+    week_start           TEXT        NOT NULL DEFAULT 'monday',
+    time_format          TEXT        NOT NULL DEFAULT '24h',
+    notifications_on     BOOLEAN     NOT NULL DEFAULT TRUE,
+    reminder_leads       SMALLINT[]  NOT NULL DEFAULT '{60,10,0}',
+    morning_summary_on   BOOLEAN     NOT NULL DEFAULT TRUE,
+    morning_summary_time TIME        NOT NULL DEFAULT '08:00',
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT app_language_known CHECK (
+        language IS NULL OR language IN ('en', 'ru', 'uk', 'fr', 'es', 'de')),
+    CONSTRAINT app_theme_known CHECK (
+        theme IN ('ostin', 'sky', 'matcha', 'lilac', 'mono', 'latte')),
+    CONSTRAINT app_week_start_known CHECK (week_start IN ('monday', 'sunday')),
+    CONSTRAINT app_time_format_known CHECK (time_format IN ('24h', '12h')),
+    CONSTRAINT app_leads_allowed CHECK (
+        reminder_leads <@ ARRAY[0, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180]::SMALLINT[])
+);
+

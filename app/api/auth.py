@@ -38,10 +38,12 @@ CERTS_TTL = 3600
 class ApiError(Exception):
     """Ends the request with {"error": code}. Handled in api.main."""
 
-    def __init__(self, status: int, code: str):
+    def __init__(self, status: int, code: str, field: Optional[str] = None):
         super().__init__(code)
         self.status = status
         self.code = code
+        # Which request field is wrong (400 on PATCH), so the app can point at it.
+        self.field = field
 
 
 class _CachingRequest:

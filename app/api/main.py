@@ -13,10 +13,10 @@ Run locally:
 
 from typing import Any, Dict, Optional
 
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import Body, Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
-from api import accounts, items, today
+from api import items, people, today
 from api.auth import ApiError, current_member
 
 app = FastAPI(title="Family Assistant API", docs_url=None, redoc_url=None, openapi_url=None)
@@ -24,7 +24,10 @@ app = FastAPI(title="Family Assistant API", docs_url=None, redoc_url=None, opena
 
 @app.exception_handler(ApiError)
 def api_error(_: Request, exc: ApiError) -> JSONResponse:
-    return JSONResponse({"error": exc.code}, status_code=exc.status)
+    body = {"error": exc.code}
+    if exc.field:
+        body["field"] = exc.field
+    return JSONResponse(body, status_code=exc.status)
 
 
 @app.get("/health")
@@ -36,14 +39,40 @@ def health() -> dict:
 @app.get("/me")
 def me(member: Dict[str, Any] = Depends(current_member)) -> dict:
     """Who I am and my family. Only my own family: the id comes from the token."""
-    fam = accounts.family(member["family_id"])
-    return {
-        "member": {"id": member["id"], "name": member["name"], "role": member["role"],
-                   "is_owner": member["is_owner"], "email": member["email"]},
-        "family": {"id": fam["id"], "name": fam["name"], "timezone": fam["timezone"]},
-        "members": [{"id": m["id"], "name": m["name"], "role": m["role"], "age": m["age"]}
-                    for m in accounts.members(member["family_id"])],
-    }
+    return people.me_view(member)
+
+
+@app.patch("/me")
+def patch_me(body: Dict[str, Any] = Body(...),
+             member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Change my own name. See api/people.py."""
+    return people.patch_me(member, body)
+
+
+@app.get("/settings")
+def get_settings(member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """My app settings (defaults until changed)."""
+    return people.get_settings(member)
+
+
+@app.patch("/settings")
+def patch_settings(body: Dict[str, Any] = Body(...),
+                   member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Change only the sent settings."""
+    return people.patch_settings(member, body)
+
+
+@app.get("/family")
+def family_view(member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Members with their rights; emails for the owner only."""
+    return people.family_view(member)
+
+
+@app.patch("/family/members/{member_id}")
+def patch_member(member_id: int, body: Dict[str, Any] = Body(...),
+                 member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Owner only: a member's name, email, rights."""
+    return people.patch_member(member, member_id, body)
 
 
 @app.get("/today")
