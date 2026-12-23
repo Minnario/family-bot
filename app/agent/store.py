@@ -551,12 +551,18 @@ def history(chat_id: int, limit: int) -> List[Row]:
 
 
 def has_spoken(member_id: int) -> bool:
-    """Has this person ever written to the agent (in any chat)?"""
+    """Has this person ever written to the agent (in any chat, Telegram or the app)?
+
+    Ostin introduces himself once per person, not once per window (owner, 23.12).
+    """
     with connect() as c:
         return c.execute("""
             SELECT EXISTS (SELECT 1 FROM agent_messages
-                            WHERE member_id = %s AND role = 'user') AS yes
-        """, (member_id,)).fetchone()["yes"]
+                            WHERE member_id = %(m)s AND role = 'user')
+                OR EXISTS (SELECT 1 FROM app_chat_messages
+                            WHERE member_id = %(m)s AND role = 'user'
+                              AND status = 'answered') AS yes
+        """, {"m": member_id}).fetchone()["yes"]
 
 
 def save_turn(fid: int, chat_id: int, mid: Optional[int],

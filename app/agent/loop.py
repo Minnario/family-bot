@@ -379,8 +379,13 @@ def _mark_last(messages: List[Dict[str, Any]]) -> None:
 
 def _history(chat_id: int) -> List[Dict[str, Any]]:
     """Последние реплики, строго через одну и начиная с человека."""
+    return history_pairs(store.history(chat_id, HISTORY_MESSAGES))
+
+
+def history_pairs(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Rows {role, content}, old to new -> model messages. Shared with the app chat."""
     out: List[Dict[str, Any]] = []
-    for row in store.history(chat_id, HISTORY_MESSAGES):
+    for row in rows:
         text = row["content"]
         if out and out[-1]["role"] == row["role"]:
             out[-1]["content"] += "\n\n" + text
@@ -635,6 +640,88 @@ def _lang_ru(text: str, chat_id: int) -> bool:
     return True
 
 
+@dataclass
+class Turn:
+    res: AgentResult
+    reply: str            # plain text for the person: no calendar, no shift list
+    saved_reply: str      # what goes to the history for the next turns
+    options: List[str]    # quick answers ("today" / "tomorrow"), already in the person's language
+
+
+def agent_turn(ctx: tools.Ctx, member: Dict[str, Any], content: Any,
+               history: List[Dict[str, Any]], ru: bool,
+               client: Optional[Any] = None) -> Turn:
+    """
+    One turn of the agent, shared by the Telegram bot and the app chat:
+    run the model, then the same text rules for both. Saving the turn,
+    logging and drawing (HTML, buttons, calendars) are the caller's.
+
+    Errors of the API (timeout, unavailable) propagate: each caller says
+    it its own way.
+    """
+    # Checked before the turn is saved: the first saved message ends it.
+    first = not store.has_spoken(member["id"])
+    res = run_agent(ctx, content, history, client=client, first=first)
+
+    reply = res.text
+    if not reply:
+        done = [c for c in res.calls if c["ok"]]
+        reply = (t("unfinished", ru) + "\n" + "\n".join(f"• {c['tool']}" for c in done)
+                 if done else t("nothing_done", ru))
+        log.warning("пустой ответ модели: stop=%s rounds=%s", res.stop, res.rounds)
+
+    options = [OPTION_RU.get(o, o) if ru else o for o in res.options]
+    # Список смен — и в историю: на «а поменяй субботу на 8–16» агент
+    # должен знать, что предлагал.
+    saved_reply = reply
+    if res.proposals:
+        saved_reply += "\n\n" + re.sub(r"<[^>]+>", "", shifts_text(res.proposals, ru))
+    # Сам календарь в историю не кладём (длинный и устареет) — только отметку.
+    for c in res.calendars:
+        saved_reply += f"\n\n[calendar {c['from']}..{c['to']} shown to the person]"
+    if res.done:
+        saved_reply += "\n\n[saved in the database: " + "; ".join(res.done) + "]"
+
+    # The one-time introduction survives the trimming next to a calendar
+    # below: without this a first «что на неделе» lost it.
+    intro = ""
+    head, _, rest = reply.partition("\n")
+    if first and INTRO_NAME.search(head):
+        intro, reply = head.strip(), rest.strip()
+    # Просили сводку — даём сводку (Вова, 15.12: перед календарём шли
+    # абзацы «теперь всё создано…»; 17.12: «Сводка на неделю 14–20.12
+    # ниже…»). Если только смотрели — текста модели нет вовсе; если ещё
+    # что-то меняли — одна короткая строка. Вопрос с кнопками остаётся.
+    if res.calendars and not res.actions and not res.proposals:
+        changed = [c for c in res.calls if c["ok"] and c["tool"] not in LOOK_ONLY]
+        reply = short_line(reply) if changed else ""
+    # Модель обещает кнопку ✅, а подтверждения нет (инструмент вернул
+    # ошибку) — говорим честно, иначе человек ищет несуществующую кнопку
+    # (agent_eval 14.12, №17).
+    if not res.actions and "✅" in reply:
+        reply = f"{reply}\n\n{t('no_button', ru)}"
+    if intro:
+        reply = f"{intro}\n{reply}" if reply else intro
+    return Turn(res, reply, saved_reply, options)
+
+
+def log_turn(chat_id: int, text: str, member: Dict[str, Any], res: AgentResult,
+             attachments: List[str], message_id: Optional[int] = None,
+             extra: Optional[Dict[str, Any]] = None) -> None:
+    """Journal of the turn (message_log): cost and the calls, for agent/cost.py."""
+    db.log_message(
+        chat_id, text,
+        {"agent": True, "member": member["name"], "calls": res.calls,
+         "attachments": attachments, "rounds": res.rounds, "stop": res.stop,
+         "cache_read": res.usage["cache_read"], "cache_write": res.usage["cache_write"],
+         **(extra or {})},
+        parse_ok=not any(c["error"] for c in res.calls),
+        model=MODEL, input_tokens=res.usage["input"], output_tokens=res.usage["output"],
+        message_id=message_id)
+    log.info("агент: %s раунд(ов), вызовы %s, токены %s",
+             res.rounds, [c["tool"] for c in res.calls], res.usage)
+
+
 def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = None,
                          user_id: Optional[int] = None,
                          client: Optional[Any] = None,
@@ -678,10 +765,8 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
     # стоила бы ~1,5 тыс. токенов, а что на ней — уже в ответе агента.
     saved_text = f"{user_text} {attached_note(len(attachments))}" if attachments else user_text
 
-    # Checked before the turn is saved: the first saved message ends it.
-    first = not store.has_spoken(member["id"])
     try:
-        res = run_agent(ctx, content, _history(chat_id), client=client, first=first)
+        turn = agent_turn(ctx, member, content, _history(chat_id), ru, client)
     except anthropic.APITimeoutError as exc:
         # The API did not answer in time (after retries): say so and ask to
         # repeat — a retry usually works, unlike "unavailable".
@@ -697,58 +782,12 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
                        parse_ok=False, model=MODEL, message_id=message_id)
         return Reply(t("unavailable", ru))
 
-    reply = res.text
-    if not reply:
-        done = [c for c in res.calls if c["ok"]]
-        reply = (t("unfinished", ru) + "\n" + "\n".join(f"• {c['tool']}" for c in done)
-                 if done else t("nothing_done", ru))
-        log.warning("пустой ответ модели: stop=%s rounds=%s", res.stop, res.rounds)
-
-    options = [OPTION_RU.get(o, o) if ru else o for o in res.options]
-    # Список смен — и в историю: на «а поменяй субботу на 8–16» агент
-    # должен знать, что предлагал.
-    saved_reply = reply
-    if res.proposals:
-        saved_reply += "\n\n" + re.sub(r"<[^>]+>", "", shifts_text(res.proposals, ru))
-    # Сам календарь в историю не кладём (длинный и устареет) — только отметку.
-    for c in res.calendars:
-        saved_reply += f"\n\n[calendar {c['from']}..{c['to']} shown to the person]"
-    if res.done:
-        saved_reply += "\n\n[saved in the database: " + "; ".join(res.done) + "]"
-    store.save_turn(ctx.family_id, chat_id, member["id"], saved_text, saved_reply)
-    db.log_message(
-        chat_id, text,
-        {"agent": True, "member": member["name"], "calls": res.calls,
-         "attachments": [m for m, _ in attachments],
-         "rounds": res.rounds, "stop": res.stop,
-         "cache_read": res.usage["cache_read"], "cache_write": res.usage["cache_write"]},
-        parse_ok=not any(c["error"] for c in res.calls),
-        model=MODEL, input_tokens=res.usage["input"], output_tokens=res.usage["output"],
-        message_id=message_id)
-    log.info("агент: %s раунд(ов), вызовы %s, токены %s",
-             res.rounds, [c["tool"] for c in res.calls], res.usage)
+    res = turn.res
+    store.save_turn(ctx.family_id, chat_id, member["id"], saved_text, turn.saved_reply)
+    log_turn(chat_id, text, member, res, [m for m, _ in attachments], message_id)
 
     markup = confirm_markup(res.actions, ru)
-    # The one-time introduction survives the trimming next to a calendar
-    # below: without this a first «что на неделе» lost it.
-    intro = ""
-    head, _, rest = reply.partition("\n")
-    if first and INTRO_NAME.search(head):
-        intro, reply = head.strip(), rest.strip()
-    # Просили сводку — даём сводку (Вова, 15.12: перед календарём шли
-    # абзацы «теперь всё создано…»; 17.12: «Сводка на неделю 14–20.12
-    # ниже…»). Если только смотрели — текста модели нет вовсе; если ещё
-    # что-то меняли — одна короткая строка. Вопрос с кнопками остаётся.
-    if res.calendars and not res.actions and not res.proposals:
-        changed = [c for c in res.calls if c["ok"] and c["tool"] not in LOOK_ONLY]
-        reply = short_line(reply) if changed else ""
-    # Модель обещает кнопку ✅, а подтверждения нет (инструмент вернул
-    # ошибку) — говорим честно, иначе человек ищет несуществующую кнопку
-    # (agent_eval 14.12, №17).
-    if not res.actions and "✅" in reply:
-        reply = f"{reply}\n\n{t('no_button', ru)}"
-    if intro:
-        reply = f"{intro}\n{reply}" if reply else intro
+    reply = turn.reply
     html = to_html(reply) if reply else ""
     if res.proposals:
         html = f"{html}\n\n{shifts_text(res.proposals, ru)}"
@@ -759,7 +798,7 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
             datetime.fromisoformat(c["to"]).date(), ctx.today, ru, c["member_id"],
             now_min=ctx.now_min)
         html = f"{html}\n\n{cal_html}" if html.strip() else cal_html
-    return Reply(html, None if markup else (options or None), markup, True)
+    return Reply(html, None if markup else (turn.options or None), markup, True)
 
 
 # ------------------------------------------------------------------
@@ -803,13 +842,34 @@ def on_confirm(chat_id: int, user_id: int, action_id: int, yes: bool,
     if resolve_family(chat_id, user_id) != member["family_id"]:
         return t("other_family", ru), False
     ctx = tools.Ctx.build(member["family_id"], member["id"])
+    note, ok, answered = confirm_note(ctx, action_id, yes, ru)
+    if not answered:
+        return note, False
+
+    # Агенту в историю: иначе на «а что с планом?» он не узнает, что его приняли.
+    tz = ZoneInfo(store.family(ctx.family_id)["timezone"])
+    store.save_turn(ctx.family_id, chat_id, member["id"],
+                    stamp(member["name"], datetime.now(tz),
+                          f"(pressed {'Yes' if yes else 'No'} on the confirmation)"),
+                    note)
+    return note, ok
+
+
+def confirm_note(ctx: tools.Ctx, action_id: int, yes: bool, ru: bool) -> Tuple[str, bool, bool]:
+    """
+    ✅ / ✖ on a proposal, shared by the bot buttons and the app chat.
+    Returns (note for the person, did it work, was the action reached):
+    no rights or a tool error is not reached, so nothing goes to the history.
+    Rights are the presser's: a child without the right to change tasks
+    cannot confirm a removal for a parent.
+    """
     if not ctx.can_edit():
-        return t("no_rights", ru), False
+        return t("no_rights", ru), False, False
     try:
         out = (tools.confirm_action(ctx, action_id) if yes
                else tools.decline_action(ctx, action_id))
     except tools.ToolError as exc:
-        return f"⚠️ {exc}", False
+        return f"⚠️ {exc}", False, False
 
     if not yes:
         note = t("declined", ru) if out.get("ok") else t("gone", ru)
@@ -824,18 +884,11 @@ def on_confirm(chat_id: int, user_id: int, action_id: int, yes: bool,
         note = t("expired", ru)
     else:
         note = t("gone", ru)
-
-    # Агенту в историю: иначе на «а что с планом?» он не узнает, что его приняли.
-    tz = ZoneInfo(store.family(ctx.family_id)["timezone"])
-    store.save_turn(ctx.family_id, chat_id, member["id"],
-                    stamp(member["name"], datetime.now(tz),
-                          f"(pressed {'Yes' if yes else 'No'} on the confirmation)"),
-                    note)
-    return note, bool(out.get("ok"))
+    return note, bool(out.get("ok")), True
 
 
-def _resolve_typed(ctx: tools.Ctx, chat_id: int, member: Dict[str, Any],
-                   pending: List[Dict[str, Any]], yes: bool, ru: bool, text: str) -> Reply:
+def typed_notes(ctx: tools.Ctx, pending: List[Dict[str, Any]], yes: bool, ru: bool) -> str:
+    """A typed «да» / «нет» on the open proposals: the same as pressing ✅ / ✖ on each."""
     notes = []
     # Review 17.12, item 2: a typed "yes" from someone without rights used to
     # raise and leave the person with no reply at all.
@@ -859,7 +912,12 @@ def _resolve_typed(ctx: tools.Ctx, chat_id: int, member: Dict[str, Any],
         else:
             notes.append(t("expired", ru) if "expired" in (out.get("error") or "")
                          else t("gone", ru))
-    reply = "\n".join(dict.fromkeys(notes))
+    return "\n".join(dict.fromkeys(notes))
+
+
+def _resolve_typed(ctx: tools.Ctx, chat_id: int, member: Dict[str, Any],
+                   pending: List[Dict[str, Any]], yes: bool, ru: bool, text: str) -> Reply:
+    reply = typed_notes(ctx, pending, yes, ru)
     tz = ZoneInfo(store.family(ctx.family_id)["timezone"])
     store.save_turn(ctx.family_id, chat_id, member["id"],
                     stamp(member["name"], datetime.now(tz), text), reply)

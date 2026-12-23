@@ -16,7 +16,7 @@ from typing import Any, Dict, Optional
 from fastapi import Body, Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
-from api import items, people, today
+from api import chat, items, people, today
 from api.auth import ApiError, current_member
 
 app = FastAPI(title="Family Assistant API", docs_url=None, redoc_url=None, openapi_url=None)
@@ -119,3 +119,26 @@ def tasks_tab(member: Dict[str, Any] = Depends(current_member)) -> dict:
     """The Tasks tab: todo and done_today. See api/items.py."""
     return items.tasks_tab(member["family_id"])
 
+
+@app.get("/chat")
+def chat_history(before: Optional[int] = None, limit: Optional[int] = None,
+                 member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """The family chat with Ostin, newest page first. See api/chat.py."""
+    return chat.history(member, before, limit)
+
+
+@app.post("/chat")
+def chat_send(body: Dict[str, Any] = Body(...),
+              member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Send {text, client_id}; runs the agent and returns its reply."""
+    return chat.send(member, body)
+
+
+@app.post("/chat/actions/{action_id}/confirm")
+def chat_confirm(action_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
+    return chat.press(member, action_id, True)
+
+
+@app.post("/chat/actions/{action_id}/cancel")
+def chat_cancel(action_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
+    return chat.press(member, action_id, False)

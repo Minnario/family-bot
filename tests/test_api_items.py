@@ -24,6 +24,21 @@ from api import auth, today  # noqa: E402
 from api.main import app  # noqa: E402
 
 DAY = "2026-12-23"
+
+# The app is not linked to Telegram (owner, 23.12). The agent's modules load
+# the library (shared code), so the check is that no bot is ever created.
+import telegram  # noqa: E402
+
+BOTS = []
+_bot_init = telegram.Bot.__init__
+
+
+def _spy(self, *a, **k):
+    BOTS.append(a)
+    _bot_init(self, *a, **k)
+
+
+telegram.Bot.__init__ = _spy
 failures = []
 
 
@@ -158,9 +173,7 @@ r = call("POST", None, "event", t_pool)
 check("без токена → 401", r.status_code == 401 and r.json() == {"error": "no_token"},
       f"{r.status_code} {r.text}")
 
-check("API не загружает Telegram", not any(m == "telegram" or m.startswith("telegram.")
-                                         for m in sys.modules),
-      str(sorted(m for m in sys.modules if m.startswith("telegram"))[:5]))
+check("API не создаёт бота Telegram", not BOTS, str(BOTS))
 
 print(f"\n{'ПРОВАЛЕНО ' + str(len(failures)) if failures else 'ВСЁ ПРОШЛО'}")
 sys.exit(1 if failures else 0)
