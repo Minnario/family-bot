@@ -38,12 +38,15 @@ CERTS_TTL = 3600
 class ApiError(Exception):
     """Ends the request with {"error": code}. Handled in api.main."""
 
-    def __init__(self, status: int, code: str, field: Optional[str] = None):
+    def __init__(self, status: int, code: str, field: Optional[str] = None,
+                 retry_after: Optional[int] = None):
         super().__init__(code)
         self.status = status
         self.code = code
         # Which request field is wrong (400 on PATCH), so the app can point at it.
         self.field = field
+        # 429: seconds until the app may send again.
+        self.retry_after = retry_after
 
 
 class _CachingRequest:
@@ -110,10 +113,20 @@ def current_member(authorization: Optional[str] = Header(None)) -> Dict[str, Any
     """FastAPI dependency: the member behind the token."""
     c = claims(authorization)
     uid, email = c["sub"], c["email"]
-    member = accounts.member_by_uid(uid) or accounts.member_by_email(email)
+    member = accounts.member_by_uid(uid)
+    # Review 23.12, finding 10: the owner may unlink this account (email
+    # changed) between the lookup and the link. A known uid is only marked
+    # seen, never inserted back; if the link is gone, the email decides.
+    if member is not None and not accounts.touch(uid):
+        member = None
+    linked = member is not None
+    if member is None:
+        member = accounts.member_by_email(email)
     if member is None:
         raise ApiError(403, "not_invited")
     if not (member["is_owner"] or member["can_use_app"]):
         raise ApiError(403, "no_app_access")
-    accounts.link(uid, email, member["id"])
+    # Linked only after the access check: a child without the app is never linked.
+    if not linked and not accounts.link_by_email(uid, email, member["id"]):
+        raise ApiError(403, "not_invited")
     return member

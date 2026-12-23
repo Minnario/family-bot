@@ -12,7 +12,11 @@ Rights: can_message_agent for everything here (403). Confirm/cancel also
 need the right to change tasks, as the bot buttons.
 
 POST /chat is safe to repeat with the same client_id: answered -> the
-saved reply; still running -> 409 in_progress; failed -> run again.
+saved reply; still running -> 409 in_progress; failed -> run again, with
+what the failed turn already saved shown to the model as done.
+
+One turn per family at a time (a second one waits); limits per member and
+family in api/limits.py (429 rate_limited with retry_after).
 Model down or too slow: the person's message stays (failed), 503
 agent_unavailable / agent_timeout; the app resends with the same client_id.
 
@@ -28,6 +32,7 @@ from zoneinfo import ZoneInfo
 import anthropic
 import psycopg
 
+import db
 from agent import loop, store, tools
 from api import chatdb
 from api.auth import ApiError
@@ -37,9 +42,12 @@ log = logging.getLogger("api.chat")
 TEXT_MAX = 4000
 CLIENT_ID_MAX = 100
 PAGE_DEFAULT, PAGE_MAX = 30, 100
-# A message "running" longer than this: the process died mid-turn. The
-# agent's own limits (90 s a request, retries, 8 rounds) stay well below.
-RUNNING_STALE_S = 600
+# A message "running" longer than this: the process died mid-turn. Above
+# the worst turn (review 23.12, finding 5: 600 s was below it): every
+# round of the model (rounds + the nudge) at the full timeout, with
+# every retry, plus 5 minutes.
+RUNNING_STALE_S = ((loop.MAX_TOOL_ROUNDS + 2) * loop.API_TIMEOUT_S * (loop.API_RETRIES + 1)
+                   + 300)
 # message_log has no app chat: 0 is no Telegram chat id. family_id goes in parsed.
 LOG_CHAT_ID = 0
 
@@ -93,7 +101,7 @@ def _answer(fid: int, user_id: int) -> Dict[str, Any]:
 
 
 def send(member: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
-    """POST /chat {text, client_id}."""
+    """POST /chat {text, client_id}. Runs in the chat thread pool (api/main.py)."""
     _need_chat(member)
     if not isinstance(body, dict):
         raise ApiError(400, "bad_body")
@@ -109,64 +117,108 @@ def send(member: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
     if seen is not None:
         if seen["status"] == "answered":
             return _answer(fid, seen["id"])
-        if not chatdb.claim_retry(fid, seen["id"], RUNNING_STALE_S):
+        claim = chatdb.claim_retry(fid, member["id"], seen["id"], RUNNING_STALE_S)
+        if claim == "in_progress":
             raise ApiError(409, "in_progress")
-        return _run(member, seen["id"], seen["text"], seen["content"])
+        if claim == "busy":
+            raise ApiError(429, "rate_limited", retry_after=5)
+        return _run(member, seen["id"])
 
     tz = ZoneInfo(store.family(fid)["timezone"])
     content = loop.stamp(member["name"], datetime.now(tz), text)
     try:
-        msg_id = chatdb.insert_user(fid, member["id"], text, content, client_id)
+        msg_id, wait = chatdb.admit(fid, member["id"], text, content, client_id, RUNNING_STALE_S)
     except psycopg.errors.UniqueViolation:
         raise ApiError(409, "in_progress")      # the same client_id at the same moment
-    return _run(member, msg_id, text, content)
+    if msg_id is None:
+        # Over a limit (api/limits.py): the message is not saved.
+        raise ApiError(429, "rate_limited", retry_after=wait)
+    return _run(member, msg_id)
 
 
-def _run(member: Dict[str, Any], msg_id: int, text: str, content: str) -> Dict[str, Any]:
+def _run(member: Dict[str, Any], msg_id: int) -> Dict[str, Any]:
+    """
+    One turn, one per family at a time (review finding 2: a second one
+    waits). Any error leaves the message failed, never "running" (finding 9).
+    """
     fid = member["family_id"]
-    ctx = tools.Ctx.build(fid, member["id"])
-    ru = loop.is_ru(text)
-
-    # «да» / «нет» right after a proposal to THIS person: the same as ✅ / ✖,
-    # decided by the code, no model. The chat is shared: Sasha's «да»
-    # must not confirm a proposal made to Vova (owner, 23.12).
-    answer = loop.typed_answer(text)
-    if answer is not None:
-        pending = _open_proposals(fid, member["id"])
-        if pending:
-            note = loop.typed_notes(ctx, pending, answer, ru)
-            chatdb.insert_reply(fid, msg_id, note, note, [], [], [])
-            return _answer(fid, msg_id)
-
-    history = loop.history_pairs(chatdb.history_rows(fid, loop.HISTORY_MESSAGES))
     try:
-        turn = loop.agent_turn(ctx, member, content, history, ru, _client)
-    except anthropic.APITimeoutError as exc:
-        log.error("app chat: model timeout: %s", exc)
-        chatdb.set_status(fid, msg_id, "failed")
-        raise ApiError(503, "agent_timeout")
-    except anthropic.APIError as exc:
-        log.error("app chat: model unavailable: %s", exc)
-        chatdb.set_status(fid, msg_id, "failed")
-        raise ApiError(503, "agent_unavailable")
+        with chatdb.family_turn(fid):
+            row = chatdb.get(fid, msg_id)
+            if row["status"] == "answered":     # a stuck-looking twin finished while we waited
+                return _answer(fid, msg_id)
+            chatdb.touch(fid, msg_id)
+            return _turn(member, msg_id, row["text"], row["content"])
+    except ApiError:
+        raise
     except Exception:
-        log.exception("app chat: agent failed")
+        log.exception("app chat: turn failed outside the agent")
         chatdb.set_status(fid, msg_id, "failed")
         raise ApiError(503, "agent_failed")
 
-    res = turn.res
-    reply = turn.reply
-    if res.proposals:
-        # The shift list the bot draws under the reply, as plain text.
-        shifts = re.sub(r"<[^>]+>", "", loop.shifts_text(res.proposals, ru))
-        reply = f"{reply}\n\n{shifts}" if reply else shifts
-    calendars = [{"from": c["from"], "to": c["to"], "member_id": c.get("member_id")}
-                 for c in res.calendars]
-    chatdb.insert_reply(fid, msg_id, reply, turn.saved_reply,
-                        [aid for aid, _ in res.actions], calendars,
-                        [] if res.actions else turn.options)
-    loop.log_turn(LOG_CHAT_ID, text, member, res, [], extra={"app": True, "family_id": fid})
-    return _answer(fid, msg_id)
+
+def _fail(member: Dict[str, Any], msg_id: int, text: str, exc: Exception, code: str) -> ApiError:
+    """
+    Keep what the turn already saved (finding 5), log its cost (finding 15),
+    mark the message failed. Returns the error to raise.
+    """
+    fid = member["family_id"]
+    partial = getattr(exc, "partial", None)
+    try:
+        if partial is not None:
+            chatdb.keep_done(fid, msg_id, partial.done)
+            loop.log_turn(LOG_CHAT_ID, text, member, partial, [],
+                          extra={"app": True, "family_id": fid, "error": code})
+        else:
+            db.log_message(LOG_CHAT_ID, text, {"agent": True, "app": True, "family_id": fid,
+                                               "error": code}, parse_ok=False, model=loop.MODEL)
+    finally:
+        chatdb.set_status(fid, msg_id, "failed")
+    return ApiError(503, code)
+
+
+def _turn(member: Dict[str, Any], msg_id: int, text: str, content: str) -> Dict[str, Any]:
+    fid = member["family_id"]
+    try:
+        ctx = tools.Ctx.build(fid, member["id"])
+        ru = loop.is_ru(text)
+
+        # «да» / «нет» right after a proposal to THIS person: the same as ✅ / ✖,
+        # decided by the code, no model. The chat is shared: Sasha's «да»
+        # must not confirm a proposal made to Vova (owner, 23.12).
+        answer = loop.typed_answer(text)
+        if answer is not None:
+            pending = _open_proposals(fid, member["id"])
+            if pending:
+                note = loop.typed_notes(ctx, pending, answer, ru)
+                chatdb.insert_reply(fid, msg_id, note, note, [], [], [])
+                return _answer(fid, msg_id)
+
+        history = loop.history_pairs(chatdb.history_rows(fid, loop.HISTORY_MESSAGES))
+        turn = loop.agent_turn(ctx, member, content, history, ru, _client)
+
+        res = turn.res
+        reply = turn.reply
+        if res.proposals:
+            # The shift list the bot draws under the reply, as plain text.
+            shifts = re.sub(r"<[^>]+>", "", loop.shifts_text(res.proposals, ru))
+            reply = f"{reply}\n\n{shifts}" if reply else shifts
+        calendars = [{"from": c["from"], "to": c["to"], "member_id": c.get("member_id")}
+                     for c in res.calendars]
+        chatdb.insert_reply(fid, msg_id, reply, turn.saved_reply,
+                            [aid for aid, _ in res.actions], calendars,
+                            [] if res.actions else turn.options)
+        loop.log_turn(LOG_CHAT_ID, text, member, res, [], extra={"app": True, "family_id": fid})
+        return _answer(fid, msg_id)
+    except anthropic.APITimeoutError as exc:
+        log.error("app chat: model timeout: %s", exc)
+        raise _fail(member, msg_id, text, exc, "agent_timeout")
+    except anthropic.APIError as exc:
+        log.error("app chat: model unavailable: %s", exc)
+        raise _fail(member, msg_id, text, exc, "agent_unavailable")
+    except Exception as exc:
+        log.exception("app chat: agent failed")
+        raise _fail(member, msg_id, text, exc, "agent_failed")
 
 
 def _open_proposals(fid: int, member_id: int) -> List[Dict[str, Any]]:
@@ -193,7 +245,8 @@ def press(member: Dict[str, Any], action_id: int, yes: bool) -> Dict[str, Any]:
         return {"action": _action_out(act), "note": None}
 
     ru = loop.is_ru(act["summary"])
-    note, _, answered = loop.confirm_note(ctx, action_id, yes, ru)
+    with chatdb.family_turn(fid):     # not in the middle of a chat turn (finding 2)
+        note, _, answered = loop.confirm_note(ctx, action_id, yes, ru)
     if answered:
         # For the agent's history (hidden in the chat): otherwise on «what
         # about the plan?» it would not know the plan was accepted.

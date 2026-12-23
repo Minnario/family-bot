@@ -6,9 +6,19 @@ Every query is filtered by family_id: one family never sees another's chat.
 """
 
 import json
-from typing import Any, Dict, List, Optional
+import math
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
+import psycopg
+
+import db
+from api import limits
 from db import connect
+
+# Advisory lock namespaces (first key of pg_advisory_lock(int, int)).
+LOCK_TURN = 41        # one chat turn per family at a time
+LOCK_ADMIT = 42       # limits checked and the message written as one step
 
 Row = Dict[str, Any]
 
@@ -55,20 +65,118 @@ def set_status(fid: int, msg_id: int, status: str) -> None:
         """, (status, fid, msg_id))
 
 
-def claim_retry(fid: int, msg_id: int, stale_s: int) -> bool:
+def _running_others(c: Any, member_id: int, stale_s: int, but: Optional[int] = None) -> int:
+    return c.execute("""
+        SELECT count(*) AS n FROM app_chat_messages
+         WHERE member_id = %s AND role = 'user' AND NOT hidden AND status = 'running'
+           AND updated_at > NOW() - %s * INTERVAL '1 second'
+           AND (%s::bigint IS NULL OR id <> %s)
+    """, (member_id, stale_s, but, but)).fetchone()["n"]
+
+
+def _window(c: Any, where: str, args: Tuple[Any, ...], seconds: int,
+            limit: int) -> Optional[int]:
+    """Seconds until a message of the window expires, if the window is full."""
+    row = c.execute(f"""
+        SELECT count(*) AS n, min(created_at) AS first,
+               EXTRACT(EPOCH FROM min(created_at) + %s * INTERVAL '1 second' - NOW()) AS left_s
+          FROM app_chat_messages
+         WHERE role = 'user' AND NOT hidden AND {where}
+           AND created_at > NOW() - %s * INTERVAL '1 second'
+    """, (seconds,) + args + (seconds,)).fetchone()
+    if row["n"] < limit:
+        return None
+    return max(1, math.ceil(row["left_s"]))
+
+
+def admit(fid: int, member_id: int, text: str, content: str, client_id: str,
+          stale_s: int) -> Tuple[Optional[int], Optional[int]]:
     """
-    failed -> running, or a running one stuck longer than stale_s (the
-    process died mid-turn). One request wins: a second retry at the same
-    moment gets False and answers in_progress.
+    Check the limits (api/limits.py) and save the person's message, as one
+    step: under a per-family lock in one transaction, so two requests at
+    the same moment cannot both pass a limit with one place left.
+    Returns (message id, None) or (None, retry_after seconds).
+    Raises UniqueViolation if this member already sent this client_id.
     """
     with connect() as c:
-        return c.execute("""
+        c.execute("SELECT pg_advisory_xact_lock(%s, %s)", (LOCK_ADMIT, fid))
+        if _running_others(c, member_id, stale_s) >= limits.MEMBER_RUNNING:
+            return None, 5
+        for where, args, seconds, limit in (
+                ("member_id = %s", (member_id,), 3600, limits.MEMBER_PER_HOUR),
+                ("member_id = %s", (member_id,), 86400, limits.MEMBER_PER_DAY),
+                ("family_id = %s", (fid,), 86400, limits.FAMILY_PER_DAY)):
+            wait = _window(c, where, args, seconds, limit)
+            if wait is not None:
+                return None, wait
+        mid = c.execute("""
+            INSERT INTO app_chat_messages
+                (family_id, member_id, role, text, content, client_id, status)
+            VALUES (%s, %s, 'user', %s, %s, %s, 'running') RETURNING id
+        """, (fid, member_id, text, content, client_id)).fetchone()["id"]
+        return mid, None
+
+
+def claim_retry(fid: int, member_id: int, msg_id: int, stale_s: int) -> str:
+    """
+    A resend of a message: failed -> running, or a running one stuck longer
+    than stale_s (the process died mid-turn). Returns "ok", "in_progress"
+    (it is still running, or a parallel resend won) or "busy" (another turn
+    of this member is running: one at a time).
+    """
+    with connect() as c:
+        c.execute("SELECT pg_advisory_xact_lock(%s, %s)", (LOCK_ADMIT, fid))
+        if _running_others(c, member_id, stale_s, but=msg_id) >= limits.MEMBER_RUNNING:
+            return "busy"
+        won = c.execute("""
             UPDATE app_chat_messages SET status = 'running', updated_at = NOW()
              WHERE family_id = %s AND id = %s
                AND (status = 'failed'
                     OR (status = 'running' AND updated_at < NOW() - %s * INTERVAL '1 second'))
             RETURNING id
-        """, (fid, msg_id, stale_s)).fetchone() is not None
+        """, (fid, msg_id, stale_s)).fetchone()
+        return "ok" if won else "in_progress"
+
+
+@contextmanager
+def family_turn(fid: int) -> Iterator[None]:
+    """
+    One chat turn per family at a time (review finding 2): a second one
+    waits. Two turns reading the same history and calling tools at once
+    could add the same task twice. A session lock on its own connection,
+    held for the whole turn and released even if the turn fails.
+    """
+    conn = psycopg.connect(db.DSN, autocommit=True)
+    try:
+        conn.execute("SELECT pg_advisory_lock(%s, %s)", (LOCK_TURN, fid))
+        try:
+            yield
+        finally:
+            conn.execute("SELECT pg_advisory_unlock(%s, %s)", (LOCK_TURN, fid))
+    finally:
+        conn.close()
+
+
+def touch(fid: int, msg_id: int) -> None:
+    """The turn really starts now (after waiting for the family lock)."""
+    set_status(fid, msg_id, "running")
+
+
+def keep_done(fid: int, msg_id: int, notes: List[str]) -> None:
+    """
+    A failed turn already saved something (review finding 5): written into
+    the person's message, so on a resend the model sees it as done and
+    does not do it again.
+    """
+    if not notes:
+        return
+    with connect() as c:
+        c.execute("""
+            UPDATE app_chat_messages
+               SET content = content || %s, updated_at = NOW()
+             WHERE family_id = %s AND id = %s
+        """, ("\n\n[already saved in the database before an error, do not repeat: "
+              + "; ".join(notes) + "]", fid, msg_id))
 
 
 def insert_reply(fid: int, reply_to: int, text: str, content: str,

@@ -156,6 +156,14 @@ def build(family_id: int) -> Dict[str, Any]:
 MAX_DAYS = 62
 
 
+def two_years_ahead(today: date) -> date:
+    """The last day /calendar may show; 29 February falls back to the 28th."""
+    try:
+        return today.replace(year=today.year + 2)
+    except ValueError:
+        return today.replace(year=today.year + 2, day=28)
+
+
 def calendar(family_id: int, d_from: Optional[str], d_to: Optional[str]) -> Dict[str, Any]:
     """GET /calendar: both dates included, at most MAX_DAYS days."""
     from api.auth import ApiError
@@ -165,5 +173,8 @@ def calendar(family_id: int, d_from: Optional[str], d_to: Optional[str]) -> Dict
         raise ApiError(400, "bad_range")
     if d2 < d1 or (d2 - d1).days + 1 > MAX_DAYS:
         raise ApiError(400, "bad_range")
-    h, _ = head(family_id)
+    h, today = head(family_id)
+    # Review 23.12, finding 11: a range near 9999-12-31 overflowed (500).
+    if d2 > two_years_ahead(today):
+        raise ApiError(400, "bad_range")
     return {**h, "days": days(family_id, d1, d2)}

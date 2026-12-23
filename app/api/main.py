@@ -11,12 +11,17 @@ Run locally:
     cd app && python3 -m uvicorn api.main:app --host 127.0.0.1 --port 8080
 """
 
-from typing import Any, Dict, Optional
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from typing import Any, Callable, Dict, Optional
 
 from fastapi import Body, Depends, FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from api import chat, items, people, today
+from api import chat, items, limits, people, today
 from api.auth import ApiError, current_member
 
 app = FastAPI(title="Family Assistant API", docs_url=None, redoc_url=None, openapi_url=None)
@@ -24,10 +29,42 @@ app = FastAPI(title="Family Assistant API", docs_url=None, redoc_url=None, opena
 
 @app.exception_handler(ApiError)
 def api_error(_: Request, exc: ApiError) -> JSONResponse:
-    body = {"error": exc.code}
+    body: Dict[str, Any] = {"error": exc.code}
     if exc.field:
         body["field"] = exc.field
-    return JSONResponse(body, status_code=exc.status)
+    headers = None
+    if exc.retry_after is not None:
+        body["retry_after"] = exc.retry_after
+        headers = {"Retry-After": str(exc.retry_after)}
+    return JSONResponse(body, status_code=exc.status, headers=headers)
+
+
+@app.exception_handler(RequestValidationError)
+def bad_request(_: Request, exc: RequestValidationError) -> JSONResponse:
+    """FastAPI's own 422 in our format (review 23.12, finding 12)."""
+    errors = exc.errors()
+    loc = [str(x) for x in (errors[0].get("loc") or []) if x not in ("body", "query", "path")] \
+        if errors else []
+    body: Dict[str, Any] = {"error": "bad_request"}
+    if loc:
+        body["field"] = loc[0]
+    return JSONResponse(body, status_code=422)
+
+
+@app.exception_handler(StarletteHTTPException)
+def http_error(_: Request, exc: StarletteHTTPException) -> JSONResponse:
+    """Unknown path, wrong method: {"error"} too, not {"detail"}."""
+    code = {404: "not_found", 405: "method_not_allowed"}.get(exc.status_code, "http_error")
+    return JSONResponse({"error": code}, status_code=exc.status_code)
+
+
+# Chat turns wait for the model for up to minutes: their own pool, so
+# /today and /me never wait behind them (review 23.12, finding 2).
+CHAT_POOL = ThreadPoolExecutor(max_workers=limits.CHAT_THREADS, thread_name_prefix="chat")
+
+
+async def _in_chat_pool(fn: Callable[..., Any], *args: Any) -> Any:
+    return await asyncio.get_running_loop().run_in_executor(CHAT_POOL, partial(fn, *args))
 
 
 @app.get("/health")
@@ -128,17 +165,17 @@ def chat_history(before: Optional[int] = None, limit: Optional[int] = None,
 
 
 @app.post("/chat")
-def chat_send(body: Dict[str, Any] = Body(...),
-              member: Dict[str, Any] = Depends(current_member)) -> dict:
+async def chat_send(body: Dict[str, Any] = Body(...),
+                    member: Dict[str, Any] = Depends(current_member)) -> dict:
     """Send {text, client_id}; runs the agent and returns its reply."""
-    return chat.send(member, body)
+    return await _in_chat_pool(chat.send, member, body)
 
 
 @app.post("/chat/actions/{action_id}/confirm")
-def chat_confirm(action_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
-    return chat.press(member, action_id, True)
+async def chat_confirm(action_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
+    return await _in_chat_pool(chat.press, member, action_id, True)
 
 
 @app.post("/chat/actions/{action_id}/cancel")
-def chat_cancel(action_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
-    return chat.press(member, action_id, False)
+async def chat_cancel(action_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
+    return await _in_chat_pool(chat.press, member, action_id, False)

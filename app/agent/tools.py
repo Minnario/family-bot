@@ -655,13 +655,15 @@ def create_task(ctx: Ctx, title: str, member: Optional[str] = None,
         family = store.same_task(ctx.family_id, {**row, "member_id": None,
                                                  "partner_member_id": None})
         if family:
-            store.update_task(ctx.family_id, family,
-                              {"member_id": row["member_id"],
-                               "partner_member_id": row["partner_member_id"]})
-            return {"ok": True, "existing": True,
+            fields = {"member_id": row["member_id"], "partner_member_id": row["partner_member_id"]}
+            if row["urgent"]:
+                fields["urgent"] = True          # review 23.12, finding 8
+            store.update_task(ctx.family_id, family, fields)
+            return {"ok": True, "existing": True, "transferred": True,
                     "task": _task_out(store.get_task(ctx.family_id, family)),
-                    "note": "This task already existed as a family task; it is now "
-                            f"{m['name']}'s. Nothing new was created. Do not create it again."}
+                    "note": f"This task already existed as a family task; it is now {m['name']}'s. "
+                            "Nothing new was created; do not create it again. Say it in the reply, "
+                            f"e.g. «семейное дело теперь на {m['name']}»."}
     if same:
         # "Срочно: X" about an X that exists: the existing one becomes urgent.
         if row["urgent"]:

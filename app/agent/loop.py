@@ -185,7 +185,8 @@ def done_note(tool: str, out: Dict[str, Any]) -> str:
         return f"{tool} " + ", ".join(b for b in bits if b)
     if isinstance(task, dict):
         when = " ".join(x for x in (task.get("date") or "no date", task.get("time") or "") if x)
-        tag = "already existed" if out.get("existing") else tool
+        tag = ("family task given to the person" if out.get("transferred")
+               else "already existed" if out.get("existing") else tool)
         return f"{tag} #{task['id']} «{task['title']}» {when}, {task.get('member', 'Family')}"
     note = NOTES.get(tool)
     return note(out) if note else ""
@@ -500,10 +501,18 @@ CLAIM_NEGATED = re.compile(
     r"|said|wrote|told|claimed)\b[^.!?\n]{0,25}$", re.IGNORECASE)
 
 
+def _in_question(text: str, at: int) -> bool:
+    """The sentence around position `at` ends with "?" («Чтобы я перенёс встречу?»)."""
+    end = re.search(r"[.!?\n]", text[at:])
+    return bool(end) and end.group(0) == "?"
+
+
 def claims_change(text: str) -> bool:
-    """The reply says a change was made (not negated, not "already")."""
+    """The reply says a change was made (not negated, not "already", not asked)."""
+    text = text or ""
     return any(not CLAIM_NEGATED.search(text[max(0, m.start() - 40):m.start()])
-               for m in CHANGE_CLAIM.finditer(text or ""))
+               and not _in_question(text, m.end())
+               for m in CHANGE_CLAIM.finditer(text))
 
 
 def _nudge(res: "AgentResult", text: str, has_attachment: bool) -> Optional[str]:
@@ -520,7 +529,11 @@ def _nudge(res: "AgentResult", text: str, has_attachment: bool) -> Optional[str]
     if "✅" in text and not res.actions:
         return NUDGE_BUTTON
     changed = any(c["ok"] for c in res.calls if c["tool"] not in LOOK_ONLY)
-    if not changed and claims_change(text):
+    # A tool asked back (ask / options): the model is passing the question
+    # on, pushing it to "call the tool now" would act without an answer
+    # (review 23.12, finding 7).
+    asked = res.options or any(c.get("ask") for c in res.calls)
+    if not changed and not asked and claims_change(text):
         return NUDGE_CLAIM
     return None
 
@@ -578,79 +591,87 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
     has_attachment = isinstance(user_text, list) and any(
         isinstance(b, dict) and b.get("type") in ("image", "document") for b in user_text)
 
-    for _ in range(MAX_TOOL_ROUNDS + 1):
-        _mark_last(messages)
-        resp = client.messages.create(
-            model=model, max_tokens=MAX_TOKENS, system=system,
-            tools=tools.SPECS, messages=messages, **_model_params(model))
-        res.rounds += 1
-        u = resp.usage
-        res.usage["input"] += u.input_tokens or 0
-        res.usage["output"] += u.output_tokens or 0
-        res.usage["cache_read"] += getattr(u, "cache_read_input_tokens", 0) or 0
-        res.usage["cache_write"] += getattr(u, "cache_creation_input_tokens", 0) or 0
-        res.stop = resp.stop_reason or ""
+    # An API error mid-turn (timeout, no balance) propagates, but what the
+    # turn already did travels with it as exc.partial: the app keeps it,
+    # so a resend does not do it twice (review 23.12, finding 5), and its
+    # cost is logged (finding 15).
+    try:
+        for _ in range(MAX_TOOL_ROUNDS + 1):
+            _mark_last(messages)
+            resp = client.messages.create(
+                model=model, max_tokens=MAX_TOKENS, system=system,
+                tools=tools.SPECS, messages=messages, **_model_params(model))
+            res.rounds += 1
+            u = resp.usage
+            res.usage["input"] += u.input_tokens or 0
+            res.usage["output"] += u.output_tokens or 0
+            res.usage["cache_read"] += getattr(u, "cache_read_input_tokens", 0) or 0
+            res.usage["cache_write"] += getattr(u, "cache_creation_input_tokens", 0) or 0
+            res.stop = resp.stop_reason or ""
 
-        text = "\n".join(b.text for b in resp.content if b.type == "text").strip()
-        uses = [b for b in resp.content if b.type == "tool_use"]
+            text = "\n".join(b.text for b in resp.content if b.type == "text").strip()
+            uses = [b for b in resp.content if b.type == "tool_use"]
 
-        # Есть вызовы — выполняем, по какой бы причине модель ни
-        # остановилась (в том числе max_tokens). Иначе вызов без результата
-        # в истории — и API отвечает 400 (agent_eval 15.12: «tool_use ids
-        # were found without tool_result blocks» после напоминания).
-        if not uses:
-            nudge = None if nudged else _nudge(res, text, has_attachment)
-            if nudge and res.rounds <= MAX_TOOL_ROUNDS:
-                # Один раз возвращаем модели напоминание — и она доделывает.
-                nudged = True
-                messages.append({"role": "assistant", "content": resp.content})
-                messages.append({"role": "user", "content": nudge})
-                continue
-            res.text = text or last_said
-            break
-        if text:
-            last_said = text
-        if res.rounds > MAX_TOOL_ROUNDS:
-            break
+            # Есть вызовы — выполняем, по какой бы причине модель ни
+            # остановилась (в том числе max_tokens). Иначе вызов без результата
+            # в истории — и API отвечает 400 (agent_eval 15.12: «tool_use ids
+            # were found without tool_result blocks» после напоминания).
+            if not uses:
+                nudge = None if nudged else _nudge(res, text, has_attachment)
+                if nudge and res.rounds <= MAX_TOOL_ROUNDS:
+                    # Один раз возвращаем модели напоминание — и она доделывает.
+                    nudged = True
+                    messages.append({"role": "assistant", "content": resp.content})
+                    messages.append({"role": "user", "content": nudge})
+                    continue
+                res.text = text or last_said
+                break
+            if text:
+                last_said = text
+            if res.rounds > MAX_TOOL_ROUNDS:
+                break
 
-        # Ответ модели — целиком, вместе с блоками размышлений: модели 5.x
-        # требуют вернуть их без изменений, иначе ошибка 400.
-        messages.append({"role": "assistant", "content": resp.content})
-        results = []
-        for b in uses:
-            key = b.name + json.dumps(b.input or {}, sort_keys=True, ensure_ascii=False)
-            # Review 17.12, item 4: only changes are deduplicated. A look-up
-            # repeated after a change (find_tasks after a cancel) runs again,
-            # otherwise the model sees the old state.
-            if key in done_calls and b.name not in LOOK_ONLY:
-                out = {**done_calls[key], "repeated": "same call already done in this reply"}
+            # Ответ модели — целиком, вместе с блоками размышлений: модели 5.x
+            # требуют вернуть их без изменений, иначе ошибка 400.
+            messages.append({"role": "assistant", "content": resp.content})
+            results = []
+            for b in uses:
+                key = b.name + json.dumps(b.input or {}, sort_keys=True, ensure_ascii=False)
+                # Review 17.12, item 4: only changes are deduplicated. A look-up
+                # repeated after a change (find_tasks after a cancel) runs again,
+                # otherwise the model sees the old state.
+                if key in done_calls and b.name not in LOOK_ONLY:
+                    out = {**done_calls[key], "repeated": "same call already done in this reply"}
+                    results.append({"type": "tool_result", "tool_use_id": b.id,
+                                    "content": json.dumps(out, ensure_ascii=False, default=str),
+                                    "is_error": "error" in out})
+                    continue
+                out = tools.run_tool(ctx, b.name, dict(b.input or {}))
+                done_calls[key] = out
+                res.calls.append({"tool": b.name, "input": b.input, "ok": bool(out.get("ok")),
+                                  "error": out.get("error"),
+                                  # A question back is not an error (agent_eval №24
+                                  # printed "ОШИБКА: None" for «08:00 или 20:00?»).
+                                  "ask": out.get("options") if out.get("ask") else None})
+                if out.get("calendar"):
+                    res.calendars.append(out["calendar"])
+                note = done_note(b.name, out)
+                if note:
+                    res.done.append(note)
+                if out.get("needs_confirmation"):
+                    res.actions.append((out["action_id"], out["summary"]))
+                    if out.get("shifts"):
+                        res.proposals.append({"member": out["member"], "shifts": out["shifts"]})
+                if out.get("ask") and out.get("options"):
+                    res.options = list(out["options"])
                 results.append({"type": "tool_result", "tool_use_id": b.id,
                                 "content": json.dumps(out, ensure_ascii=False, default=str),
                                 "is_error": "error" in out})
-                continue
-            out = tools.run_tool(ctx, b.name, dict(b.input or {}))
-            done_calls[key] = out
-            res.calls.append({"tool": b.name, "input": b.input, "ok": bool(out.get("ok")),
-                              "error": out.get("error"),
-                              # A question back is not an error (agent_eval №24
-                              # printed "ОШИБКА: None" for «08:00 или 20:00?»).
-                              "ask": out.get("options") if out.get("ask") else None})
-            if out.get("calendar"):
-                res.calendars.append(out["calendar"])
-            note = done_note(b.name, out)
-            if note:
-                res.done.append(note)
-            if out.get("needs_confirmation"):
-                res.actions.append((out["action_id"], out["summary"]))
-                if out.get("shifts"):
-                    res.proposals.append({"member": out["member"], "shifts": out["shifts"]})
-            if out.get("ask") and out.get("options"):
-                res.options = list(out["options"])
-            results.append({"type": "tool_result", "tool_use_id": b.id,
-                            "content": json.dumps(out, ensure_ascii=False, default=str),
-                            "is_error": "error" in out})
-        messages.append({"role": "user", "content": results})
+            messages.append({"role": "user", "content": results})
 
+    except Exception as exc:
+        exc.partial = res  # type: ignore[attr-defined]
+        raise
     return res
 
 

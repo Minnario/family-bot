@@ -54,10 +54,38 @@ def _bool(body: Dict[str, Any], k: str) -> bool:
     return body[k]
 
 
+NAME_MARKS = " -'’."
+
+
 def _name(v: Any) -> str:
-    if not isinstance(v, str) or not v.strip() or len(v.strip()) > NAME_MAX:
+    """
+    Letters, digits, space, hyphen, apostrophe, dot; at least one letter.
+    Review 23.12, finding 4: "[" or a line break in a name broke the
+    "[Name, time]" stamp the agent reads.
+    """
+    if not isinstance(v, str):
         raise _bad("name")
-    return v.strip()
+    v = v.strip()
+    if (not v or not any(ch.isalpha() for ch in v)
+            or not all(ch.isalnum() or ch in NAME_MARKS for ch in v)):
+        raise _bad("name")
+    v = " ".join(x for x in v.split(" ") if x)     # repeated spaces fold; a line break is refused above
+    if len(v) > NAME_MAX:
+        raise _bad("name")
+    return v
+
+
+def _name_free(fid: int, member_id: int, name: str) -> None:
+    """
+    409 name_taken if another member is called so, by name or alias, case
+    ignored: the agent finds people the same way (tools._member), so
+    "вова" for Gleb would send Vova's tasks to Gleb (finding 4). The
+    member's own old names (aliases) stay theirs.
+    """
+    key = name.casefold()
+    for m in accounts.members(fid):
+        if m["id"] != member_id and key in {x.casefold() for x in [m["name"], *(m["aliases"] or [])]}:
+            raise ApiError(409, "name_taken", "name")
 
 
 # ------------------------------------------------------------------
@@ -127,7 +155,9 @@ def _rename(fid: int, mid: int, name: str) -> Dict[str, Any]:
 def patch_me(member: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
     _only(body, ["name"])
     if "name" in body:
-        member = _rename(member["family_id"], member["id"], _name(body["name"]))
+        name = _name(body["name"])
+        _name_free(member["family_id"], member["id"], name)
+        member = _rename(member["family_id"], member["id"], name)
     return me_view(member)
 
 
@@ -187,9 +217,8 @@ def patch_member(member: Dict[str, Any], target_id: int, body: Dict[str, Any]) -
         fields["role"] = body["role"]
     name = _name(body["name"]) if "name" in body else None
     # Checked before any write: a taken name must not leave a half-done change.
-    if name is not None and any(m["name"] == name and m["id"] != target_id
-                                for m in accounts.members(fid)):
-        raise ApiError(409, "name_taken", "name")
+    if name is not None:
+        _name_free(fid, target_id, name)
 
     try:
         if fields:

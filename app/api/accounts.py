@@ -29,18 +29,27 @@ def member_by_email(email: str) -> Optional[Row]:
                          (email,)).fetchone()
 
 
-def link(uid: str, email: str, member_id: int) -> None:
-    """Remember the Firebase user, or just mark it seen.
+def touch(uid: str) -> bool:
+    """A known account is seen again. False if its link is gone (unlinked meanwhile)."""
+    with connect() as c:
+        return c.execute("UPDATE app_accounts SET last_seen_at = NOW() WHERE firebase_uid = %s "
+                         "RETURNING id", (uid,)).fetchone() is not None
 
-    ON CONFLICT: the app may send two first requests at once; the second
-    must not fail on the unique firebase_uid.
+
+def link_by_email(uid: str, email: str, member_id: int) -> bool:
+    """
+    First sign-in: link the Firebase user to the member, only if the member
+    still has this email in the same statement (the owner may have just
+    changed it). ON CONFLICT: two first requests at once must not fail.
     """
     with connect() as c:
-        c.execute("""
+        return c.execute("""
             INSERT INTO app_accounts (firebase_uid, email, member_id)
-            VALUES (%s, %s, %s)
+            SELECT %(uid)s, %(email)s, id FROM members
+             WHERE id = %(mid)s AND lower(email) = lower(%(email)s)
             ON CONFLICT (firebase_uid) DO UPDATE SET last_seen_at = NOW()
-        """, (uid, email, member_id))
+            RETURNING id
+        """, {"uid": uid, "email": email, "mid": member_id}).fetchone() is not None
 
 
 def family(fid: int) -> Optional[Row]:

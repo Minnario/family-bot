@@ -16,5 +16,12 @@ ExecStart=/usr/bin/python3 -m uvicorn api.main:app --host 127.0.0.1 --port 8080
 Restart=always
 RestartSec=10
 
+# Review 23.12, finding 12. The API writes no files: the system read-only
+# (full: /usr, /boot, /etc), its own /tmp, no gaining privileges. The
+# project in /home stays readable for the code and __pycache__.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+
 [Install]
 WantedBy=multi-user.target

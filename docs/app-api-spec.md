@@ -19,7 +19,7 @@ One commit per part. Each part has its own tests.
 - The agent can set and clear `urgent` when a person says a task is urgent. Add eval cases.
 
 ## Part C. Settings
-- Personal app settings, new table, one row per member: `language` (en, ru, uk, fr, es, de), `theme` (ostin, sky, matcha, lilac, mono, latte), `week_start` (monday, sunday; default monday), `time_format` (24h, 12h; default 24h), `notifications_on`, `reminder_leads` (default 60, 10, 0), `morning_summary_on`, `morning_summary_time` (default 08:00).
+- Personal app settings, new table, one row per member: `language` (en, ru, uk, fr, es, de), `theme` (ostin, sky, matcha, lilac, mono, latte), `week_start` (any day, monday … sunday, since migration 019; default monday), `time_format` (24h, 12h; default 24h), `notifications_on`, `reminder_leads` (default 60, 10, 0), `morning_summary_on`, `morning_summary_time` (default 08:00).
 - They are separate from the digest and reminder settings of the bot and must not change them. Notification settings are only stored for now; push comes later.
 - `GET /settings`, `PATCH /settings` (only the sent fields, validated).
 - `PATCH /me`: change own name.
@@ -59,8 +59,11 @@ C. Settings
   `theme` ostin, `notifications_on` true, `morning_summary_on` true.
 - `reminder_leads`: values from the bot's allowed set (0, 5, 10, 15, 20, 30, 45, 60, 90,
   120, 180), no repeats.
-- `PATCH /me` and `PATCH /family/members/{id}`: name unique in the family (409
-  `name_taken`); the old name goes to `aliases`, so the agent still knows who is meant.
+- `PATCH /me` and `PATCH /family/members/{id}`: a name has letters, digits, space, hyphen,
+  apostrophe, dot (400 otherwise). It must differ, case ignored, from the names and aliases of
+  the other members (409 `name_taken`); the member's own aliases stay theirs. The old name goes
+  to `aliases`, so the agent still knows who is meant. `role` too (owner only, own role
+  included); it never changes rights or ownership.
 - `GET /family`: emails are shown to the owner only.
 - Email of a member changed: their app sign-in link is removed, so the old address no
   longer enters. The owner cannot change their own email here (400), nor remove their own
@@ -77,4 +80,11 @@ D. Chat
 - Same `client_id` again: answered -> the saved reply; still running -> 409 `in_progress`;
   failed before -> run again.
 - Model unavailable or timeout: the person's message stays, 503 `agent_unavailable` /
-  `agent_timeout`; the app may resend with the same `client_id`.
+  `agent_timeout`; the app may resend with the same `client_id`. What the failed turn already
+  saved is shown to the model as done, so the resend does not repeat it.
+- One chat turn per family at a time: a second one waits. Chat turns have their own threads.
+- Limits (`app/api/limits.py`, counted in the database): per member 20 messages an hour, 100 a
+  day, one running turn; per family 200 a day. Over a limit: 429 `rate_limited` with
+  `retry_after` (seconds, also the `Retry-After` header); the message is not saved.
+- `/calendar`: `to` at most two years ahead (400 `bad_range`).
+- FastAPI's own validation errors are 422 `{"error": "bad_request", "field"}`.

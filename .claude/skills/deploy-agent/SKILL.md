@@ -24,6 +24,19 @@ Python бота — из `ExecStart` в `systemctl cat familybot`, Python API �
    `sudo systemctl restart familybot-api`, потом `systemctl show familybot-api -p ActiveEnterTimestamp`
    и `curl -s https://api.ostinai.com/health` — должно быть `{"ok":true}`.
    Если нет — `journalctl -u familybot-api -n 30 --no-pager`, покажи и остановись. Бот при этом не трогай.
+4а. Файлы сервера вне проекта — если изменились `deploy/Caddyfile` или `deploy/familybot-api.service`
+   (они ставятся в `/etc`, `git pull` их не трогает). По одному файлу:
+   - копия старого: `sudo cp /etc/caddy/Caddyfile /etc/caddy/Caddyfile.$(date +%F_%H%M)`
+     (для юнита — `/etc/systemd/system/familybot-api.service`);
+   - установить: `sudo cp ~/family-bot/deploy/Caddyfile /etc/caddy/Caddyfile`;
+   - Caddyfile: `caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile`, потом
+     `sudo systemctl reload caddy`;
+   - юнит: `sudo systemctl daemon-reload`, `sudo systemctl restart familybot-api`;
+   - проверить: `curl -s https://api.ostinai.com/health` → `{"ok":true}` и что тело в 100 КБ
+     получает 413:
+     `head -c 102400 /dev/zero | curl -s -o /dev/null -w "%{http_code}" -X PATCH -H 'Content-Type: application/json' --data-binary @- https://api.ostinai.com/me`;
+   - ошибка на любом шаге — вернуть копию на место, reload / daemon-reload + restart,
+     снова /health, показать `journalctl -u caddy` или `-u familybot-api -n 30` и остановиться.
 5. Боевой прогон на тестовой базе (`TEST_DATABASE_URL` = `DATABASE_URL` из `.env` с базой `familybot_test`):
    `tests/agent_eval.py --runs 3`. Запускай в фоне через `nohup … > ~/eval_<коммит>.log`, жди строку «Итог».
    Если Вова назвал конкретные кейсы — только их (`--only N`).

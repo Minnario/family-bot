@@ -3,5 +3,17 @@
 # (needs ports 80 and 443 open in firewalld and in the Oracle Security List).
 
 api.ostinai.com {
+	# Review 23.12, finding 1: without a limit anyone, signed in or not,
+	# could send a body of gigabytes and take the memory of the machine
+	# the bot and the database share. The app sends small JSON only.
+	request_body {
+		max_size 64KB
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
 	reverse_proxy 127.0.0.1:8080
 }
