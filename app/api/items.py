@@ -8,8 +8,9 @@ the next time it refreshes them.
   event, task  dated or undated task: POST = done (complete_task, as the
                ✅ button), DELETE = back to open (reopen_task). A daily
                task is a habit, whatever kind the app sent.
-  habit        daily task: mark for today in the family's timezone
-               (habit_marks); the task status never changes.
+  habit        daily task: mark for today in the family's timezone, or
+               for ?date= (a past day; future -> 400 bad_date); the task
+               status never changes. date is ignored for other tasks.
   block        shift/school: nothing to tick -> 400 not_markable.
 
 Repeating a request is not an error: the result is the same item.
@@ -18,7 +19,8 @@ Errors: 404 not_found (unknown kind, no such item in YOUR family),
 the Telegram buttons).
 """
 
-from typing import Any, Dict
+from datetime import date
+from typing import Any, Dict, Optional
 
 import permissions
 from agent import store
@@ -29,7 +31,21 @@ from db import complete_task, marked_habits, reopen_task, set_habit_mark
 KINDS = ("event", "task", "block")
 
 
-def set_done(member: Dict[str, Any], kind: str, item_id: int, on: bool) -> Dict[str, Any]:
+def _habit_day(today: date, day: Optional[str]) -> date:
+    """Day of a habit mark: today by default; a past day is fine, a future one is not."""
+    if day is None:
+        return today
+    try:
+        d = date.fromisoformat(day)
+    except ValueError:
+        raise ApiError(400, "bad_date")
+    if d > today:
+        raise ApiError(400, "bad_date")
+    return d
+
+
+def set_done(member: Dict[str, Any], kind: str, item_id: int, on: bool,
+             day: Optional[str] = None) -> Dict[str, Any]:
     if kind not in KINDS:
         raise ApiError(404, "not_found")
     if kind == "block":
@@ -45,9 +61,9 @@ def set_done(member: Dict[str, Any], kind: str, item_id: int, on: bool) -> Dict[
         raise ApiError(403, "forbidden")
 
     if habit:
-        day = family_now(store.family(fid)).date()
-        set_habit_mark(item_id, day, on, family_id=fid)
-        return task_item(t, item_id in marked_habits(day, fid))
+        d = _habit_day(family_now(store.family(fid)).date(), day)
+        set_habit_mark(item_id, d, on, family_id=fid)
+        return task_item(t, item_id in marked_habits(d, fid))
 
     # Both return None when there is nothing to change (already done /
     # already open): a repeat is fine, the item below shows the state.

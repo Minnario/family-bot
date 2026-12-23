@@ -1,5 +1,8 @@
 """
-GET /today: the family's day for the Home tab.
+GET /today and GET /calendar: the family's days for the app.
+
+/today is the calendar of one day: one builder (days()), so the Home tab
+and the Calendar tab cannot disagree (owner, 23.12).
 
 Same sources and order as the Telegram calendar and digests
 (calendar_view.render_range): dated tasks incl. series, rule tasks past the
@@ -19,8 +22,8 @@ kind:
 Python 3.9: no "X | Y" annotations.
 """
 
-from datetime import date, datetime
-from typing import Any, Dict, List, Optional
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import calendar_view as cv
@@ -53,6 +56,7 @@ def task_item(t: Dict[str, Any], done: bool) -> Dict[str, Any]:
         "members": members,
         "done": done,
         "series": bool(t.get("template_id")) or t.get("list") == "daily",
+        "deadline": t["deadline"].isoformat() if t.get("deadline") else None,
     }
 
 
@@ -69,6 +73,7 @@ def _block_item(b: Dict[str, Any]) -> Dict[str, Any]:
         "members": [{"id": b["member_id"], "name": b["member"]}],
         "done": False,
         "series": b.get("date") is None,
+        "deadline": None,
     }
 
 
@@ -77,31 +82,58 @@ def family_now(fam: Dict[str, Any]) -> datetime:
     return _now(ZoneInfo(fam["timezone"]))
 
 
-def build(family_id: int) -> Dict[str, Any]:
+def days(family_id: int, d1: date, d2: date) -> List[Dict[str, Any]]:
+    """[{date, items}] for every day d1..d2, empty days included."""
+    today = family_now(store.family(family_id)).date()
+    tasks = list(store.tasks_between(family_id, d1, d2, statuses=("pending", "done"))) + \
+        cv.rule_tasks_after_window(d1, d2, today, family_id)
+    dailies = [t for t in store.undated_tasks(family_id) if t["list"] == "daily"]
+    blocks = cv.blocks_for_range(d1, d2, family_id)
+
+    out = []
+    d = d1
+    while d <= d2:
+        # Dailies are on every day; done = marked on THAT day.
+        marked = marked_habits(d, family_id) if dailies else frozenset()
+        # (minute, blocks before tasks at the same time, id): calendar_view's order.
+        rows = []
+        for b in cv.blocks_on(d, blocks):
+            rows.append((cv._m(b["time_start"]), 0, b["id"], _block_item(b)))
+        for t in tasks:
+            if t["date"] == d:
+                rows.append((cv._minutes(t), 1, t.get("id") or 0,
+                             task_item(t, t.get("status") == "done")))
+        for t in dailies:
+            rows.append((cv._minutes(t), 1, t["id"], task_item(t, t["id"] in marked)))
+        rows.sort(key=lambda r: r[:3])
+        out.append({"date": d.isoformat(), "items": [r[3] for r in rows]})
+        d += timedelta(days=1)
+    return out
+
+
+def head(family_id: int) -> Tuple[Dict[str, Any], date]:
+    """now and timezone (the app counts Next and the countdown from them), and today."""
     fam = store.family(family_id)
     now = family_now(fam)
-    day: date = now.date()
+    return {"now": now.replace(microsecond=0).isoformat(), "timezone": fam["timezone"]}, now.date()
 
-    tasks = list(store.tasks_between(family_id, day, day, statuses=("pending", "done"))) + \
-        cv.rule_tasks_after_window(day, day, day, family_id)
-    dailies = [t for t in store.undated_tasks(family_id) if t["list"] == "daily"]
-    marked = marked_habits(day, family_id)
-    blocks = cv.blocks_on(day, cv.blocks_for_range(day, day, family_id))
 
-    # (minute, blocks before tasks at the same time, id): calendar_view's order.
-    rows = []
-    for b in blocks:
-        rows.append((cv._m(b["time_start"]), 0, b["id"], _block_item(b)))
-    for t in tasks:
-        rows.append((cv._minutes(t), 1, t.get("id") or 0,
-                     task_item(t, t.get("status") == "done")))
-    for t in dailies:
-        rows.append((cv._minutes(t), 1, t["id"], task_item(t, t["id"] in marked)))
-    rows.sort(key=lambda r: r[:3])
+def build(family_id: int) -> Dict[str, Any]:
+    h, day = head(family_id)
+    return {"date": day.isoformat(), **h, "items": days(family_id, day, day)[0]["items"]}
 
-    return {
-        "date": day.isoformat(),
-        "now": now.replace(microsecond=0).isoformat(),
-        "timezone": fam["timezone"],
-        "items": [r[3] for r in rows],
-    }
+
+MAX_DAYS = 62
+
+
+def calendar(family_id: int, d_from: Optional[str], d_to: Optional[str]) -> Dict[str, Any]:
+    """GET /calendar: both dates included, at most MAX_DAYS days."""
+    from api.auth import ApiError
+    try:
+        d1, d2 = date.fromisoformat(d_from), date.fromisoformat(d_to)
+    except (TypeError, ValueError):
+        raise ApiError(400, "bad_range")
+    if d2 < d1 or (d2 - d1).days + 1 > MAX_DAYS:
+        raise ApiError(400, "bad_range")
+    h, _ = head(family_id)
+    return {**h, "days": days(family_id, d1, d2)}

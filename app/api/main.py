@@ -11,9 +11,9 @@ Run locally:
     cd app && python3 -m uvicorn api.main:app --host 127.0.0.1 --port 8080
 """
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
 from api import accounts, items, today
@@ -52,13 +52,23 @@ def today_view(member: Dict[str, Any] = Depends(current_member)) -> dict:
     return today.build(member["family_id"])
 
 
+@app.get("/calendar")
+def calendar_view(date_from: Optional[str] = Query(None, alias="from"),
+                  date_to: Optional[str] = Query(None, alias="to"),
+                  member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Days from..to in /today's format. See api/today.py."""
+    return today.calendar(member["family_id"], date_from, date_to)
+
+
 @app.post("/items/{kind}/{item_id}/done")
-def mark_done(kind: str, item_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
-    """Tick a task or today's habit. See api/items.py."""
-    return items.set_done(member, kind, item_id, True)
+def mark_done(kind: str, item_id: int, date: Optional[str] = None,
+              member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Tick a task, or a habit for today (or date). See api/items.py."""
+    return items.set_done(member, kind, item_id, True, date)
 
 
 @app.delete("/items/{kind}/{item_id}/done")
-def unmark_done(kind: str, item_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
+def unmark_done(kind: str, item_id: int, date: Optional[str] = None,
+                member: Dict[str, Any] = Depends(current_member)) -> dict:
     """Undo the tick."""
-    return items.set_done(member, kind, item_id, False)
+    return items.set_done(member, kind, item_id, False, date)
