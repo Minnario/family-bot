@@ -62,6 +62,8 @@ block = run("set_block", member="Саша", kind="work", day="tomorrow", start="
 run("delete_block", block_id=block["block"]["id"])
 run("propose_shifts", member="Саша", shifts=[{"date": "2026-12-18", "start": "12:00", "end": "20:00"},
                                              {"date": "2026-12-19", "start": "07:00", "end": "15:00"}])
+run("propose_tasks", tasks=[{"title": "стоматолог", "date": "2026-12-18", "start": "10:30",
+                              "member": "Вова"}])
 run("set_rule", kind="quiet_hours", said="не ставь ничего после 22", start="22:00", end="07:00")
 goal = run("set_goal", title="математика", per_week=3, duration_min=30, member="Сева", lead="Вова")
 run("plan_week")

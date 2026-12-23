@@ -6,7 +6,14 @@ api.ostinai.com {
 	# Review 23.12, finding 1: without a limit anyone, signed in or not,
 	# could send a body of gigabytes and take the memory of the machine
 	# the bot and the database share. The app sends small JSON only.
-	request_body {
+	# Photos and PDFs for the chat (docs/app-chat-files.md): 12 MB of files
+	# plus the multipart wrapping; the API stops reading at the same limit.
+	@files path /chat/files
+	@other not path /chat/files
+	request_body @files {
+		max_size 13MiB
+	}
+	request_body @other {
 		max_size 64KB
 	}
 	header {

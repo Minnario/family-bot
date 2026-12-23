@@ -638,7 +638,8 @@ CREATE TABLE pending_actions (
     resolution   TEXT,
 
     CONSTRAINT action_kind_known CHECK (
-        kind IN ('cancel_series', 'cancel_tasks', 'set_rule', 'apply_plan', 'add_blocks')
+        -- add_tasks since migration 020.
+        kind IN ('cancel_series', 'cancel_tasks', 'set_rule', 'apply_plan', 'add_blocks', 'add_tasks')
     ),
     CONSTRAINT action_resolution_known CHECK (
         resolution IS NULL OR resolution IN ('confirmed', 'declined', 'expired')
@@ -835,6 +836,10 @@ CREATE TABLE app_chat_messages (
     options     JSONB       NOT NULL DEFAULT '[]',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    -- Since migration 020: [{kind: photo|pdf, name}] (files are never stored)
+    -- and how much the message counts in the limits (with files: 3).
+    attachments JSONB       NOT NULL DEFAULT '[]',
+    weight      SMALLINT    NOT NULL DEFAULT 1,
 
     CONSTRAINT app_chat_role_known CHECK (role IN ('user', 'assistant')),
     CONSTRAINT app_chat_status_known CHECK (

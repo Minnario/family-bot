@@ -159,7 +159,7 @@ NOTES = {
 }
 # Tools whose result is a proposal (needs ✅) or a task/series: noted below.
 NOTED_ELSEWHERE = {"create_task", "create_series", "update_task", "cancel_series",
-                   "propose_shifts", "set_rule", "plan_week"}
+                   "propose_shifts", "propose_tasks", "set_rule", "plan_week"}
 
 
 def done_note(tool: str, out: Dict[str, Any]) -> str:
@@ -215,11 +215,28 @@ def shifts_text(proposals: List[Dict[str, Any]], ru: bool) -> str:
     days = WEEKDAYS_RU if ru else WEEKDAYS_EN
     out = []
     for p in proposals:
+        if "tasks" in p:
+            # propose_tasks: everything that will be saved — day, time,
+            # who, title — before ✅ (owner, 23.12).
+            for x in p["tasks"]:
+                when = "без даты" if ru else "no date"
+                if x["date"]:
+                    d = datetime.strptime(x["date"], "%Y-%m-%d")
+                    when = f"{days[d.weekday()]} {d.strftime('%d.%m')}"
+                time = PART_SHOWN[ru].get(x["time"], x["time"])
+                who = x["member"] or ("вся семья" if ru else "family")
+                out.append(f"• {when}{'  ' + time if time else ''} · {escape(who)} · "
+                           f"{escape(x['title'])}")
+            continue
         out.append(f"<b>{escape(p['member'])}</b>:")
         for x in p["shifts"]:
             d = datetime.strptime(x["date"], "%Y-%m-%d")
             out.append(f"• {days[d.weekday()]} {d.strftime('%d.%m')}  {x['start']}–{x['end']}")
     return "\n".join(out)
+
+
+PART_SHOWN = {True: {"morning": "утром", "afternoon": "днём", "evening": "вечером"},
+              False: {}}
 
 
 # Короткий ответ на вопрос с кнопками. Только целиком: «да, но в субботу
@@ -468,8 +485,8 @@ class AgentResult:
 
 NUDGE_ATTACHMENT = (
     "(system) You have not called any tool, so nothing happened and the person sees only "
-    "your text. If the attachment has shifts or dates to add, call propose_shifts (or "
-    "create_task) now. Otherwise write your final answer to the person.")
+    "your text. If the attachment has shifts or dates to add, call propose_shifts or "
+    "propose_tasks now. Otherwise write your final answer to the person.")
 NUDGE_BUTTON = (
     "(system) You told the person to press ✅, but no confirmation exists: no tool asked "
     "for one. Call the tool now (propose_shifts, cancel_series…), or correct your answer.")
@@ -590,6 +607,8 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
     nudged = False
     has_attachment = isinstance(user_text, list) and any(
         isinstance(b, dict) and b.get("type") in ("image", "document") for b in user_text)
+    # Changing tools refuse in a turn with a file (tools.run_tool, point 7).
+    ctx.attachment = has_attachment
 
     # An API error mid-turn (timeout, no balance) propagates, but what the
     # turn already did travels with it as exc.partial: the app keeps it,
@@ -662,6 +681,8 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
                     res.actions.append((out["action_id"], out["summary"]))
                     if out.get("shifts"):
                         res.proposals.append({"member": out["member"], "shifts": out["shifts"]})
+                    if out.get("tasks"):
+                        res.proposals.append({"tasks": out["tasks"]})
                 if out.get("ask") and out.get("options"):
                     res.options = list(out["options"])
                 results.append({"type": "tool_result", "tool_use_id": b.id,

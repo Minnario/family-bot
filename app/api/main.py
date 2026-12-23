@@ -21,7 +21,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from api import chat, items, limits, people, today
+from api import chat, files, items, limits, people, today
 from api.auth import ApiError, current_member
 
 app = FastAPI(title="Family Assistant API", docs_url=None, redoc_url=None, openapi_url=None)
@@ -169,6 +169,30 @@ async def chat_send(body: Dict[str, Any] = Body(...),
                     member: Dict[str, Any] = Depends(current_member)) -> dict:
     """Send {text, client_id}; runs the agent and returns its reply."""
     return await _in_chat_pool(chat.send, member, body)
+
+
+@app.post("/chat/files")
+async def chat_files(request: Request,
+                     member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """
+    A message with 1–3 photos or PDFs (multipart: text, client_id, files).
+    Sign-in and the right to write to Ostin are checked first: this
+    endpoint takes the Request itself, so FastAPI reads no body before the
+    dependency. Then the body is read up to files.MAX_BODY_BYTES and no
+    further (Caddy has the same limit). The files stay in memory only.
+    """
+    chat.need_chat(member)
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > files.MAX_BODY_BYTES:
+        raise ApiError(413, "too_big")
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > files.MAX_BODY_BYTES:
+            raise ApiError(413, "too_big")
+    fields, raw = files.parse_form(request.headers.get("content-type", ""), bytes(body))
+    del body
+    return await _in_chat_pool(chat.send_files, member, fields, raw)
 
 
 @app.post("/chat/actions/{action_id}/confirm")

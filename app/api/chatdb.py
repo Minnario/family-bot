@@ -25,7 +25,7 @@ Row = Dict[str, Any]
 _COLS = """
     c.id, c.family_id, c.member_id, c.role, c.text, c.content, c.client_id, c.status,
     c.reply_to, c.hidden, c.action_ids, c.calendars, c.options, c.created_at,
-    c.updated_at, m.name AS member_name
+    c.updated_at, c.attachments, c.weight, m.name AS member_name
 """
 
 
@@ -74,23 +74,24 @@ def _running_others(c: Any, member_id: int, stale_s: int, but: Optional[int] = N
     """, (member_id, stale_s, but, but)).fetchone()["n"]
 
 
-def _window(c: Any, where: str, args: Tuple[Any, ...], seconds: int,
-            limit: int) -> Optional[int]:
-    """Seconds until a message of the window expires, if the window is full."""
+def _full(c: Any, where: str, args: Tuple[Any, ...], seconds: int, limit: int,
+          weight: int) -> Optional[int]:
+    """Seconds to wait if a message of this weight does not fit the window, else None."""
     row = c.execute(f"""
-        SELECT count(*) AS n, min(created_at) AS first,
+        SELECT coalesce(sum(weight), 0) AS n,
                EXTRACT(EPOCH FROM min(created_at) + %s * INTERVAL '1 second' - NOW()) AS left_s
           FROM app_chat_messages
          WHERE role = 'user' AND NOT hidden AND {where}
            AND created_at > NOW() - %s * INTERVAL '1 second'
     """, (seconds,) + args + (seconds,)).fetchone()
-    if row["n"] < limit:
+    if row["n"] + weight <= limit:
         return None
-    return max(1, math.ceil(row["left_s"]))
+    return max(1, math.ceil(row["left_s"] or 1))
 
 
 def admit(fid: int, member_id: int, text: str, content: str, client_id: str,
-          stale_s: int) -> Tuple[Optional[int], Optional[int]]:
+          stale_s: int, attachments: Optional[List[Dict[str, str]]] = None,
+          weight: int = 1) -> Tuple[Optional[int], Optional[int]]:
     """
     Check the limits (api/limits.py) and save the person's message, as one
     step: under a per-family lock in one transaction, so two requests at
@@ -106,14 +107,16 @@ def admit(fid: int, member_id: int, text: str, content: str, client_id: str,
                 ("member_id = %s", (member_id,), 3600, limits.MEMBER_PER_HOUR),
                 ("member_id = %s", (member_id,), 86400, limits.MEMBER_PER_DAY),
                 ("family_id = %s", (fid,), 86400, limits.FAMILY_PER_DAY)):
-            wait = _window(c, where, args, seconds, limit)
+            wait = _full(c, where, args, seconds, limit, weight)
             if wait is not None:
                 return None, wait
         mid = c.execute("""
             INSERT INTO app_chat_messages
-                (family_id, member_id, role, text, content, client_id, status)
-            VALUES (%s, %s, 'user', %s, %s, %s, 'running') RETURNING id
-        """, (fid, member_id, text, content, client_id)).fetchone()["id"]
+                (family_id, member_id, role, text, content, client_id, status,
+                 attachments, weight)
+            VALUES (%s, %s, 'user', %s, %s, %s, 'running', %s::jsonb, %s) RETURNING id
+        """, (fid, member_id, text, content, client_id,
+              json.dumps(attachments or [], ensure_ascii=False), weight)).fetchone()["id"]
         return mid, None
 
 

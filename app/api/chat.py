@@ -34,7 +34,7 @@ import psycopg
 
 import db
 from agent import loop, store, tools
-from api import chatdb
+from api import chatdb, limits
 from api.auth import ApiError
 
 log = logging.getLogger("api.chat")
@@ -55,7 +55,7 @@ LOG_CHAT_ID = 0
 _client: Optional[Any] = None
 
 
-def _need_chat(member: Dict[str, Any]) -> None:
+def need_chat(member: Dict[str, Any]) -> None:
     if not member["can_message_agent"]:
         raise ApiError(403, "forbidden")
 
@@ -76,6 +76,8 @@ def _msg_out(fid: int, m: Dict[str, Any]) -> Dict[str, Any]:
     if m["role"] == "user":
         out["status"] = m["status"]
         out["client_id"] = m["client_id"]
+        # [{kind: photo|pdf, name}]: the app draws the 📎 itself, text has none.
+        out["attachments"] = m["attachments"]
     else:
         out["actions"] = [_action_out(a) for a in chatdb.actions(fid, list(m["action_ids"]))]
         out["calendars"] = m["calendars"]
@@ -85,7 +87,7 @@ def _msg_out(fid: int, m: Dict[str, Any]) -> Dict[str, Any]:
 
 def history(member: Dict[str, Any], before: Optional[int], limit: Optional[int]) -> Dict[str, Any]:
     """GET /chat: newest page first; next_before pages further back."""
-    _need_chat(member)
+    need_chat(member)
     limit = PAGE_DEFAULT if limit is None else limit
     if not 1 <= limit <= PAGE_MAX:
         raise ApiError(400, "bad_value", "limit")
@@ -102,7 +104,7 @@ def _answer(fid: int, user_id: int) -> Dict[str, Any]:
 
 def send(member: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
     """POST /chat {text, client_id}. Runs in the chat thread pool (api/main.py)."""
-    _need_chat(member)
+    need_chat(member)
     if not isinstance(body, dict):
         raise ApiError(400, "bad_body")
     text, client_id = body.get("text"), body.get("client_id")
@@ -117,6 +119,9 @@ def send(member: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
     if seen is not None:
         if seen["status"] == "answered":
             return _answer(fid, seen["id"])
+        if seen["attachments"]:
+            # The files are not stored: a resend must bring them again.
+            raise ApiError(400, "files_needed")
         claim = chatdb.claim_retry(fid, member["id"], seen["id"], RUNNING_STALE_S)
         if claim == "in_progress":
             raise ApiError(409, "in_progress")
@@ -136,7 +141,58 @@ def send(member: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
     return _run(member, msg_id)
 
 
-def _run(member: Dict[str, Any], msg_id: int) -> Dict[str, Any]:
+def send_files(member: Dict[str, Any], fields: Dict[str, str],
+               raw_files: List[Any]) -> Dict[str, Any]:
+    """
+    POST /chat/files: text (may be empty), client_id, 1–3 files. The same
+    rules as POST /chat; the files are checked here (api/files.py), used
+    for this turn only and never stored. After a failure the app sends the
+    files again with the same client_id.
+    """
+    from api import files as F
+    need_chat(member)
+    text, client_id = (fields.get("text") or "").strip(), fields.get("client_id")
+    if len(text) > TEXT_MAX:
+        raise ApiError(400, "bad_value", "text")
+    if not isinstance(client_id, str) or not client_id.strip() or len(client_id) > CLIENT_ID_MAX:
+        raise ApiError(400, "bad_value", "client_id")
+    fid = member["family_id"]
+
+    seen = chatdb.by_client(member["id"], client_id)
+    if seen is not None and seen["status"] == "answered":
+        return _answer(fid, seen["id"])
+    checked = F.check(raw_files)
+    if seen is not None:
+        claim = chatdb.claim_retry(fid, member["id"], seen["id"], RUNNING_STALE_S)
+        if claim == "in_progress":
+            raise ApiError(409, "in_progress")
+        if claim == "busy":
+            raise ApiError(429, "rate_limited", retry_after=5)
+        return _run(member, seen["id"], checked)
+
+    shown = [{"kind": f["kind"], "name": f["name"]} for f in checked]
+    tz = ZoneInfo(store.family(fid)["timezone"])
+    stamped = loop.stamp(member["name"], datetime.now(tz), text or "(no text)")
+    # The model's history keeps a label of each file (not the file) and the
+    # note that it is not shown again.
+    content = (f"{stamped} {file_labels(shown)} {loop.attached_note(len(checked))}")
+    try:
+        msg_id, wait = chatdb.admit(fid, member["id"], text, content, client_id, RUNNING_STALE_S,
+                                    attachments=shown, weight=limits.FILE_MESSAGE_WEIGHT)
+    except psycopg.errors.UniqueViolation:
+        raise ApiError(409, "in_progress")
+    if msg_id is None:
+        raise ApiError(429, "rate_limited", retry_after=wait)
+    return _run(member, msg_id, checked)
+
+
+def file_labels(shown: List[Dict[str, str]]) -> str:
+    """For the model's history: «📎 photo», «📎 PDF: name.pdf»."""
+    return " ".join("📎 photo" if f["kind"] == "photo" else f"📎 PDF: {f['name']}" for f in shown)
+
+
+def _run(member: Dict[str, Any], msg_id: int,
+         files: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """
     One turn, one per family at a time (review finding 2: a second one
     waits). Any error leaves the message failed, never "running" (finding 9).
@@ -148,7 +204,7 @@ def _run(member: Dict[str, Any], msg_id: int) -> Dict[str, Any]:
             if row["status"] == "answered":     # a stuck-looking twin finished while we waited
                 return _answer(fid, msg_id)
             chatdb.touch(fid, msg_id)
-            return _turn(member, msg_id, row["text"], row["content"])
+            return _turn(member, msg_id, row["text"], row["content"], files)
     except ApiError:
         raise
     except Exception:
@@ -157,7 +213,8 @@ def _run(member: Dict[str, Any], msg_id: int) -> Dict[str, Any]:
         raise ApiError(503, "agent_failed")
 
 
-def _fail(member: Dict[str, Any], msg_id: int, text: str, exc: Exception, code: str) -> ApiError:
+def _fail(member: Dict[str, Any], msg_id: int, text: str, exc: Exception, code: str,
+          status: int = 503) -> ApiError:
     """
     Keep what the turn already saved (finding 5), log its cost (finding 15),
     mark the message failed. Returns the error to raise.
@@ -174,14 +231,24 @@ def _fail(member: Dict[str, Any], msg_id: int, text: str, exc: Exception, code: 
                                                "error": code}, parse_ok=False, model=loop.MODEL)
     finally:
         chatdb.set_status(fid, msg_id, "failed")
-    return ApiError(503, code)
+    return ApiError(status, code)
 
 
-def _turn(member: Dict[str, Any], msg_id: int, text: str, content: str) -> Dict[str, Any]:
+def _turn(member: Dict[str, Any], msg_id: int, text: str, content: str,
+          files: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     fid = member["family_id"]
     try:
         ctx = tools.Ctx.build(fid, member["id"])
         ru = loop.is_ru(text)
+        if files:
+            # This turn the model sees the files themselves, before the text
+            # (as in the bot); the "not shown again" note is for later turns.
+            live = content.replace(loop.attached_note(len(files)), "").strip()
+            blocks = loop.attachment_blocks([(f["media_type"], f["data"]) for f in files])
+            turn = loop.agent_turn(ctx, member, blocks + [{"type": "text", "text": live}],
+                                   loop.history_pairs(chatdb.history_rows(
+                                       fid, loop.HISTORY_MESSAGES)), ru, _client)
+            return _save(member, msg_id, text, turn, ru)
 
         # «да» / «нет» right after a proposal to THIS person: the same as ✅ / ✖,
         # decided by the code, no model. The chat is shared: Sasha's «да»
@@ -196,7 +263,31 @@ def _turn(member: Dict[str, Any], msg_id: int, text: str, content: str) -> Dict[
 
         history = loop.history_pairs(chatdb.history_rows(fid, loop.HISTORY_MESSAGES))
         turn = loop.agent_turn(ctx, member, content, history, ru, _client)
+        return _save(member, msg_id, text, turn, ru)
+    except ApiError:
+        raise                                   # already handled (_save -> _fail)
+    except anthropic.APITimeoutError as exc:
+        log.error("app chat: model timeout: %s", exc)
+        raise _fail(member, msg_id, text, exc, "agent_timeout")
+    except anthropic.BadRequestError as exc:
+        if files:
+            # The model could not read a file that looked right by its first bytes.
+            log.error("app chat: a file was refused by the model: %s", exc)
+            raise _fail(member, msg_id, text, exc, "bad_file", status=400)
+        log.error("app chat: model refused the request: %s", exc)
+        raise _fail(member, msg_id, text, exc, "agent_unavailable")
+    except anthropic.APIError as exc:
+        log.error("app chat: model unavailable: %s", exc)
+        raise _fail(member, msg_id, text, exc, "agent_unavailable")
+    except Exception as exc:
+        log.exception("app chat: agent failed")
+        raise _fail(member, msg_id, text, exc, "agent_failed")
 
+
+def _save(member: Dict[str, Any], msg_id: int, text: str, turn: Any, ru: bool) -> Dict[str, Any]:
+    """Ostin's reply into the chat, the turn into the journal."""
+    fid = member["family_id"]
+    try:
         res = turn.res
         reply = turn.reply
         if res.proposals:
@@ -210,14 +301,9 @@ def _turn(member: Dict[str, Any], msg_id: int, text: str, content: str) -> Dict[
                             [] if res.actions else turn.options)
         loop.log_turn(LOG_CHAT_ID, text, member, res, [], extra={"app": True, "family_id": fid})
         return _answer(fid, msg_id)
-    except anthropic.APITimeoutError as exc:
-        log.error("app chat: model timeout: %s", exc)
-        raise _fail(member, msg_id, text, exc, "agent_timeout")
-    except anthropic.APIError as exc:
-        log.error("app chat: model unavailable: %s", exc)
-        raise _fail(member, msg_id, text, exc, "agent_unavailable")
     except Exception as exc:
-        log.exception("app chat: agent failed")
+        log.exception("app chat: saving the reply failed")
+        exc.partial = turn.res  # type: ignore[attr-defined]
         raise _fail(member, msg_id, text, exc, "agent_failed")
 
 
@@ -232,7 +318,7 @@ def _open_proposals(fid: int, member_id: int) -> List[Dict[str, Any]]:
 
 def press(member: Dict[str, Any], action_id: int, yes: bool) -> Dict[str, Any]:
     """POST /chat/actions/{id}/confirm|cancel. A repeated tap returns the state, no error."""
-    _need_chat(member)
+    need_chat(member)
     fid = member["family_id"]
     found = chatdb.actions(fid, [action_id])
     if not found:

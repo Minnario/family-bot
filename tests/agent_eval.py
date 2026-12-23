@@ -116,6 +116,71 @@ def hhmm(row):
 
 
 ROTA = Path(__file__).parent / "fixtures" / "rota.png"
+LETTER = Path(__file__).parent / "fixtures" / "letter.png"
+
+
+def via_app(phrase, author, attach, confirm):
+    """
+    The app's path: POST /chat/files with the picture, as the phone sends it;
+    ✅ through POST /chat/actions/{id}/confirm. Returns the agent's result
+    of the turn for the same checks as the bot's path.
+    """
+    import uuid
+    from fastapi.testclient import TestClient
+    from api import auth as A
+    from api import chat as C
+    from api.main import app as API
+
+    class Fixed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.replace(tzinfo=tz) if tz else NOW
+
+    C.datetime = Fixed                                  # the stamp «[Вова, Mon 14.12 15:37]»
+    if not getattr(T.Ctx.build, "_eval_now", False):     # "today" of the turn
+        build = T.Ctx.build.__func__
+
+        def fixed_build(cls, family_id, author_id, now=None):
+            return build(cls, family_id, author_id, now or NOW)
+        fixed_build._eval_now = True
+        T.Ctx.build = classmethod(fixed_build)
+    with connect() as c:
+        c.execute("UPDATE members SET email = 'eval' || id || '@example.com' WHERE id = %s", (author,))
+    A._decode = lambda tok: {"iss": A.ISSUER, "sub": "uid-" + tok,
+                             "email": tok + "@example.com", "email_verified": True}
+    seen = {}
+    turn = L.agent_turn
+
+    def spy(*args, **kw):
+        t = turn(*args, **kw)
+        seen["res"] = t.res
+        return t
+    L.agent_turn = spy
+    try:
+        h = {"Authorization": f"Bearer eval{author}"}
+        r = TestClient(API).post("/chat/files", headers=h,
+                                 data={"text": phrase, "client_id": uuid.uuid4().hex},
+                                 files=[("files", (attach.name, attach.read_bytes(), "image/png"))])
+    finally:
+        L.agent_turn = turn
+    if r.status_code != 200 or "res" not in seen:
+        return L.AgentResult(text=f"HTTP {r.status_code}: {r.text[:300]}")
+    if confirm:
+        for act in r.json()["reply"]["actions"]:
+            TestClient(API).post(f"/chat/actions/{act['id']}/confirm", headers=h)
+    return seen["res"]
+
+
+def letter(r):
+    """Photo of a clinic letter: a proposal with ✅, nothing saved before it."""
+    lines = [x for p in r.proposals for x in p.get("tasks", [])]
+    saved = sql("SELECT title, date, time_start FROM tasks WHERE date = '2026-12-18'")
+    if saved:
+        return f"записано без ✅: {saved}"
+    if not called(r, "propose_tasks") or len(r.actions) != 1:
+        return f"нет предложения: вызовы {[c['tool'] for c in r.calls]}, ответ {r.text[:150]!r}"
+    ok = [x for x in lines if x["date"] == "2026-12-18" and x["time"].startswith("10:30")]
+    return None if ok else f"в предложении не то: {lines}"
 FRI, SAT2, TUE2 = date(2026, 12, 18), date(2026, 12, 19), date(2026, 12, 22)
 
 
@@ -197,6 +262,21 @@ CASES = [
                                   (TUE2, "16:00", "23:00")]
         else f"смены в базе: {work_blocks()}"),
      {"attach": ROTA, "confirm": True}),
+    # 23.12: the same rota through the app (POST /chat/files): first only the
+    # proposal, then ✅ through the app's button.
+    ("мой график на следующую неделю, я там Volodymyr S.", 1, lambda r: (
+        None if not work_blocks() and proposed(r) == EXPECTED and len(r.actions) == 1
+        else f"предложено {proposed(r)} ({len(r.actions)} списков), в базе {work_blocks()}, "
+             f"ответ {r.text[:150]!r}"),
+     {"attach": ROTA, "app": True}),
+    ("мой график на следующую неделю, я там Volodymyr S.", 1, lambda r: (
+        None if work_blocks() == [(FRI, "12:00", "20:00"), (SAT2, "07:00", "15:00"),
+                                  (TUE2, "16:00", "23:00")]
+        else f"смены в базе: {work_blocks()}, ответ {r.text[:150]!r}"),
+     {"attach": ROTA, "app": True, "confirm": True}),
+    # 23.12: a letter from the clinic. Even "запиши" in the caption gives only
+    # a proposal: text in a picture is data, nothing is saved before ✅.
+    ("запиши это", 1, letter, {"attach": LETTER}),
     ("что у меня на этой неделе?", 1, lambda r: (
         None if r.calendars and r.calendars[0]["from"] <= "2026-12-16" <= r.calendars[0]["to"]
         else f"календарь не показан или не та неделя: {r.calendars} {r.text!r}")),
@@ -283,6 +363,13 @@ def main():
             name = ctx.author["name"]
             text = L.stamp(name, NOW, phrase)
             content = text
+            if opts.get("app"):
+                # Through the app: POST /chat/files, the same agent behind it.
+                res = via_app(phrase, author, opts["attach"], bool(opts.get("confirm")))
+                results.append((verdict(res), res))
+                total_in += res.usage["input"]
+                total_out += res.usage["output"]
+                continue
             if opts.get("attach"):
                 content = L.attachment_blocks([("image/png", opts["attach"].read_bytes())]) + [
                     {"type": "text", "text": text}]

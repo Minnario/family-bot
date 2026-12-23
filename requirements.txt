@@ -33,6 +33,10 @@ requests>=2.28
 # google-auth signature checks verified with 46.x.
 cryptography<47
 
+# Page count of a PDF sent to the app chat (app/api/files.py): at most 10.
+# Pure Python; 6.x still supports Python 3.9.
+pypdf>=4
+
 # Telegram. [job-queue] — планировщик, без него app.job_queue равен None
 # и расписание не запускается. Мы на этом уже спотыкались.
 python-telegram-bot[job-queue]>=22.0

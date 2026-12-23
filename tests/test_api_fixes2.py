@@ -131,7 +131,10 @@ def in_threads(*fns):
 # ------------------------------------------------------------------
 print("\n1. Caddy: лимит тела и заголовки")
 caddy = (ROOT / "deploy" / "Caddyfile").read_text()
-check("max_size 64KB", re.search(r"request_body\s*\{\s*max_size 64KB", caddy) is not None)
+# Everything but /chat/files (docs/app-chat-files.md) keeps 64 KB.
+check("max_size 64KB для всего, кроме /chat/files",
+      "@other not path /chat/files" in caddy
+      and re.search(r"request_body @other\s*\{\s*max_size 64KB", caddy) is not None)
 check("HSTS и nosniff", "Strict-Transport-Security" in caddy and "nosniff" in caddy)
 if shutil.which("caddy"):
     r = subprocess.run(["caddy", "validate", "--adapter", "caddyfile", "--config",

@@ -20,6 +20,10 @@ MEMBER_RUNNING = 1          # turns running at the same time
 # Per family.
 FAMILY_PER_DAY = 200
 
+# A message with photos or files counts as this many messages: it costs
+# the model several times more (docs/app-chat-files.md, point 3).
+FILE_MESSAGE_WEIGHT = 3
+
 # Chat turns run in their own thread pool, so /today and /me never wait
 # for the model (finding 2).
 CHAT_THREADS = 8
