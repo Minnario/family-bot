@@ -16,7 +16,7 @@ from typing import Any, Dict
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from api import accounts
+from api import accounts, today
 from api.auth import ApiError, current_member
 
 app = FastAPI(title="Family Assistant API", docs_url=None, redoc_url=None, openapi_url=None)
@@ -44,3 +44,9 @@ def me(member: Dict[str, Any] = Depends(current_member)) -> dict:
         "members": [{"id": m["id"], "name": m["name"], "role": m["role"], "age": m["age"]}
                     for m in accounts.members(member["family_id"])],
     }
+
+
+@app.get("/today")
+def today_view(member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Today for the Home tab, in the family's timezone. See api/today.py."""
+    return today.build(member["family_id"])

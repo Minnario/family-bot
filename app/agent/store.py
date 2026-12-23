@@ -11,7 +11,7 @@ SQL агента. Единственное место, где агент ход�
 
 import json
 from datetime import date
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from db import connect
 
@@ -145,16 +145,19 @@ _TASK_FROM = """
 
 
 def tasks_between(fid: int, d1: date, d2: date,
-                  member_id: Optional[int] = None) -> List[Row]:
+                  member_id: Optional[int] = None,
+                  statuses: Tuple[str, ...] = ("pending",)) -> List[Row]:
+    """Dated tasks of the family. statuses: the app's /today also shows done ones."""
     with connect() as c:
         return c.execute(f"""
             SELECT {_TASK_COLS} {_TASK_FROM}
-             WHERE t.family_id = %(fid)s AND t.status = 'pending'
+             WHERE t.family_id = %(fid)s AND t.status::text = ANY(%(st)s)
                AND t.date BETWEEN %(d1)s AND %(d2)s
                AND (%(mid)s::int IS NULL
                     OR t.member_id = %(mid)s OR t.partner_member_id = %(mid)s)
              ORDER BY t.date, t.time_start NULLS LAST, t.id
-        """, {"fid": fid, "d1": d1, "d2": d2, "mid": member_id}).fetchall()
+        """, {"fid": fid, "d1": d1, "d2": d2, "mid": member_id,
+              "st": list(statuses)}).fetchall()
 
 
 def undated_tasks(fid: int, member_id: Optional[int] = None) -> List[Row]:

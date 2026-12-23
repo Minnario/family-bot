@@ -28,7 +28,7 @@ PLAIN = ["test_mode.py", "test_weekdays.py", "test_timecalc.py", "test_planner.p
 WITH_DB = ["test_agent_tools.py", "test_agent_loop.py", "test_sdk_requests.py",
            "test_bot_glue.py", "test_calendar_view.py",
            "test_family_reminders.py", "test_family_isolation.py",
-           "test_migration_012.py", "test_api_auth.py"]
+           "test_migration_012.py", "test_api_auth.py", "test_api_today.py"]
 
 
 def main() -> int:
