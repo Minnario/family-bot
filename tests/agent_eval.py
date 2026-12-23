@@ -59,6 +59,11 @@ def tasks(title_like):
                    WHERE t.title ILIKE %s ORDER BY t.date, t.id""", f"%{title_like}%")
 
 
+def urgent(title_like):
+    return [x["urgent"] for x in sql("SELECT urgent FROM tasks WHERE title ILIKE %s "
+                                     "AND status = 'pending' ORDER BY id", f"%{title_like}%")]
+
+
 def series(title_like):
     return sql("""SELECT tt.title, m.name AS member, tt.weekdays, tt.time_start,
                          tt.reminder_leads, tt.start_date, tt.end_date
@@ -217,6 +222,15 @@ CASES = [
     ("как тебя зовут?", 2, lambda r: (
         None if "Остин" in r.text and not [c for c in r.calls if c["tool"] in MUTATING]
         else f"имя не то: {r.text!r}")),
+    # 23.12, app stage 2: urgent tasks go first in the Tasks tab.
+    ("срочно продлить страховку машины", 1, lambda r: (
+        None if (u := urgent("страховк")) == [True] else f"urgent в базе: {u}")),
+    ("стоматолог — это срочно", 1, lambda r: (
+        None if urgent("стоматолог") == [True] and len(tasks("стоматолог")) == 1
+        else f"urgent {urgent('стоматолог')}, дел {len(tasks('стоматолог'))}")),
+    ("срочно купить подарок Саше", 1, lambda r: (
+        None if urgent("подарок") == [False] else f"urgent в базе: {urgent('подарок')}"),
+     {"then": "подарок уже не срочно"}),
 ]
 
 # Without the first-message note the model never introduces itself.

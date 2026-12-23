@@ -135,7 +135,7 @@ _TASK_COLS = """
     t.id, t.title, t.list, t.date, t.deadline, t.time_mode, t.time_start,
     t.time_end, t.daypart, t.status, t.template_id, t.goal_id,
     t.member_id, t.partner_member_id, m.name AS member, p.name AS partner,
-    t.reminder_leads
+    t.reminder_leads, t.urgent, t.completed_at
 """
 _TASK_FROM = """
     FROM tasks t
@@ -160,15 +160,25 @@ def tasks_between(fid: int, d1: date, d2: date,
               "st": list(statuses)}).fetchall()
 
 
-def undated_tasks(fid: int, member_id: Optional[int] = None) -> List[Row]:
-    """Дела без даты (вкладка Tasks) и ежедневные."""
+def undated_tasks(fid: int, member_id: Optional[int] = None,
+                  statuses: Tuple[str, ...] = ("pending",)) -> List[Row]:
+    """Дела без даты (вкладка Tasks) и ежедневные. statuses: the app also lists done ones."""
     with connect() as c:
         return c.execute(f"""
             SELECT {_TASK_COLS} {_TASK_FROM}
-             WHERE t.family_id = %(fid)s AND t.status = 'pending' AND t.date IS NULL
+             WHERE t.family_id = %(fid)s AND t.status::text = ANY(%(st)s) AND t.date IS NULL
                AND (%(mid)s::int IS NULL OR t.member_id = %(mid)s)
              ORDER BY t.list, t.deadline NULLS LAST, t.id
-        """, {"fid": fid, "mid": member_id}).fetchall()
+        """, {"fid": fid, "mid": member_id, "st": list(statuses)}).fetchall()
+
+
+def set_urgent(fid: int, tid: int, urgent: bool) -> Optional[int]:
+    """Urgent flag from the app, whatever the status (a done task can be unmarked too)."""
+    with connect() as c:
+        row = c.execute("""
+            UPDATE tasks SET urgent = %s WHERE id = %s AND family_id = %s RETURNING id
+        """, (urgent, tid, fid)).fetchone()
+        return row["id"] if row else None
 
 
 def find_tasks(fid: int, query: str, today: date, limit: int = 10) -> List[Row]:
@@ -210,18 +220,18 @@ def get_task(fid: int, tid: int) -> Optional[Row]:
 def insert_task(fid: int, t: Dict[str, Any]) -> int:
     row = {"member_id": None, "partner_member_id": None, "date": None,
            "deadline": None, "time_start": None, "time_end": None,
-           "daypart": None, "goal_id": None, "reminder_leads": None, **t}
+           "daypart": None, "goal_id": None, "reminder_leads": None, "urgent": False, **t}
     row["carry_over"] = row["list"] != "daily"
     with connect() as c:
         return c.execute("""
             INSERT INTO tasks
                 (family_id, member_id, partner_member_id, title, list, date,
                  deadline, time_mode, time_start, time_end, daypart, goal_id, carry_over,
-                 reminder_leads)
+                 reminder_leads, urgent)
             VALUES (%(fid)s, %(member_id)s, %(partner_member_id)s, %(title)s,
                     %(list)s, %(date)s, %(deadline)s, %(time_mode)s,
                     %(time_start)s, %(time_end)s, %(daypart)s, %(goal_id)s,
-                    %(carry_over)s, %(reminder_leads)s::SMALLINT[])
+                    %(carry_over)s, %(reminder_leads)s::SMALLINT[], %(urgent)s)
             RETURNING id
         """, {"fid": fid, **row}).fetchone()["id"]
 
@@ -255,7 +265,7 @@ def same_task(fid: int, row: Dict[str, Any]) -> Optional[int]:
 
 _UPDATABLE = {"title", "member_id", "partner_member_id", "list", "date",
               "deadline", "time_mode", "time_start", "time_end", "daypart",
-              "reminder_leads"}
+              "reminder_leads", "urgent"}
 
 
 def update_task(fid: int, tid: int, fields: Dict[str, Any],

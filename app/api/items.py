@@ -13,6 +13,9 @@ the next time it refreshes them.
                status never changes. date is ignored for other tasks.
   block        shift/school: nothing to tick -> 400 not_markable.
 
+POST/DELETE /items/{kind}/{id}/urgent sets the urgent flag (same checks).
+GET /tasks: the Tasks tab (tasks_tab).
+
 Repeating a request is not an error: the result is the same item.
 Errors: 404 not_found (unknown kind, no such item in YOUR family),
 409 cancelled, 403 forbidden (permissions.edit_refusal, same rule as
@@ -44,8 +47,8 @@ def _habit_day(today: date, day: Optional[str]) -> date:
     return d
 
 
-def set_done(member: Dict[str, Any], kind: str, item_id: int, on: bool,
-             day: Optional[str] = None) -> Dict[str, Any]:
+def _changeable(member: Dict[str, Any], kind: str, item_id: int) -> Dict[str, Any]:
+    """The task behind /items/{kind}/{id}/..., after every check (shared by done and urgent)."""
     if kind not in KINDS:
         raise ApiError(404, "not_found")
     if kind == "block":
@@ -59,17 +62,58 @@ def set_done(member: Dict[str, Any], kind: str, item_id: int, on: bool,
     habit = t["list"] == "daily"
     if permissions.edit_refusal(member, fid, item_id if habit else None):
         raise ApiError(403, "forbidden")
+    return t
 
-    if habit:
+
+def _item(fid: int, item_id: int, day: Optional[date] = None) -> Dict[str, Any]:
+    """The task as /today shows it: a habit's done is its mark on day."""
+    t = store.get_task(fid, item_id)
+    if t["list"] == "daily":
+        d = day or family_now(store.family(fid)).date()
+        return task_item(t, item_id in marked_habits(d, fid))
+    return task_item(t, t["status"] == "done")
+
+
+def set_done(member: Dict[str, Any], kind: str, item_id: int, on: bool,
+             day: Optional[str] = None) -> Dict[str, Any]:
+    t = _changeable(member, kind, item_id)
+    fid = member["family_id"]
+    if t["list"] == "daily":
         d = _habit_day(family_now(store.family(fid)).date(), day)
         set_habit_mark(item_id, d, on, family_id=fid)
-        return task_item(t, item_id in marked_habits(d, fid))
-
+        return _item(fid, item_id, d)
     # Both return None when there is nothing to change (already done /
     # already open): a repeat is fine, the item below shows the state.
     if on:
         complete_task(item_id, family_id=fid)
     else:
         reopen_task(item_id, family_id=fid)
-    t = store.get_task(fid, item_id)
-    return task_item(t, t["status"] == "done")
+    return _item(fid, item_id)
+
+
+def set_urgent(member: Dict[str, Any], kind: str, item_id: int, on: bool) -> Dict[str, Any]:
+    """POST/DELETE /items/{kind}/{id}/urgent: same checks and rights as done."""
+    _changeable(member, kind, item_id)
+    store.set_urgent(member["family_id"], item_id, on)
+    return _item(member["family_id"], item_id)
+
+
+def tasks_tab(family_id: int) -> Dict[str, Any]:
+    """
+    GET /tasks: open tasks without a date (no dailies, no series), urgent
+    first, then the usual order (deadline, id); and the same kind of
+    tasks closed today in the family's timezone.
+    """
+    fam = store.family(family_id)
+    now = family_now(fam)
+
+    def plain(t: Dict[str, Any]) -> bool:
+        return t["list"] == "backlog" and not t.get("template_id")
+
+    todo = [t for t in store.undated_tasks(family_id) if plain(t)]
+    todo.sort(key=lambda t: not t["urgent"])        # stable: keeps deadline, id
+    done = [t for t in store.undated_tasks(family_id, statuses=("done",)) if plain(t)
+            and t["completed_at"] and t["completed_at"].astimezone(now.tzinfo).date() == now.date()]
+    return {"now": now.replace(microsecond=0).isoformat(), "timezone": fam["timezone"],
+            "todo": [task_item(t, False) for t in todo],
+            "done_today": [task_item(t, True) for t in done]}

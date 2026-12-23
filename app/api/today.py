@@ -57,6 +57,7 @@ def task_item(t: Dict[str, Any], done: bool) -> Dict[str, Any]:
         "done": done,
         "series": bool(t.get("template_id")) or t.get("list") == "daily",
         "deadline": t["deadline"].isoformat() if t.get("deadline") else None,
+        "urgent": bool(t.get("urgent")),
     }
 
 
@@ -74,6 +75,7 @@ def _block_item(b: Dict[str, Any]) -> Dict[str, Any]:
         "done": False,
         "series": b.get("date") is None,
         "deadline": None,
+        "urgent": False,
     }
 
 

@@ -72,3 +72,21 @@ def unmark_done(kind: str, item_id: int, date: Optional[str] = None,
                 member: Dict[str, Any] = Depends(current_member)) -> dict:
     """Undo the tick."""
     return items.set_done(member, kind, item_id, False, date)
+
+
+@app.post("/items/{kind}/{item_id}/urgent")
+def mark_urgent(kind: str, item_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Mark a task urgent: first in the Tasks tab."""
+    return items.set_urgent(member, kind, item_id, True)
+
+
+@app.delete("/items/{kind}/{item_id}/urgent")
+def unmark_urgent(kind: str, item_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
+    return items.set_urgent(member, kind, item_id, False)
+
+
+@app.get("/tasks")
+def tasks_tab(member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """The Tasks tab: todo and done_today. See api/items.py."""
+    return items.tasks_tab(member["family_id"])
+

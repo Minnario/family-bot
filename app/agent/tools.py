@@ -297,6 +297,8 @@ def _task_out(t: Dict[str, Any]) -> Dict[str, Any]:
         out["goal_id"] = t["goal_id"]
     if t.get("reminder_leads") is not None:
         out["reminders"] = list(t["reminder_leads"])
+    if t.get("urgent"):
+        out["urgent"] = True
     return out
 
 
@@ -641,11 +643,14 @@ def create_task(ctx: Ctx, title: str, member: Optional[str] = None,
            "partner_member_id": partner["id"] if partner else None,
            "list": lst, "date": day,
            "deadline": date.fromisoformat(deadline) if deadline else None,
-           "reminder_leads": leads, **fields}
+           "reminder_leads": leads, "urgent": bool(a.get("urgent")), **fields}
     # Review 17.12, item 5: "brush teeth" in the morning and in the evening
     # are two tasks, so part of day, end, deadline and partner count too.
     same = store.same_task(ctx.family_id, row)
     if same:
+        # "Срочно: X" about an X that exists: the existing one becomes urgent.
+        if row["urgent"]:
+            store.update_task(ctx.family_id, same, {"urgent": True})
         return {"ok": True, "existing": True,
                 "task": _task_out(store.get_task(ctx.family_id, same)),
                 "note": "This task already exists; nothing new was created. "
@@ -789,6 +794,8 @@ def update_task(ctx: Ctx, task_id: int, title: Optional[str] = None,
         fields["member_id"] = m["id"] if m else None
     if "reminders" in a:
         fields["reminder_leads"] = _own_leads(a) if a["reminders"] is not None else None
+    if a.get("urgent") is not None:
+        fields["urgent"] = bool(a["urgent"])
     new_day = _day(ctx, a)
     if a.get("remove_date"):
         fields.update(date=None, list="backlog", time_mode="undated",
@@ -1341,6 +1348,7 @@ SPECS: List[Dict[str, Any]] = [
          **_DAY_PROPS, **_TIME_PROPS,
          "end_hour": {"type": "integer"}, "end_minute": {"type": "integer"},
          "deadline": {"type": "string", "description": "YYYY-MM-DD for a task without a date"},
+         "urgent": {"type": "boolean", "description": "true only when the person says the task is urgent"},
          "daily": {"type": "boolean", "description": "Every day. Without an hour: a habit to tick off. With an hour it becomes a series of all seven days (start_date / end_date work then)."},
          "start_date": {"type": "string", "description": "Only with daily + hour: YYYY-MM-DD"},
          "end_date": {"type": "string", "description": "Only with daily + hour: YYYY-MM-DD"},
@@ -1361,9 +1369,10 @@ SPECS: List[Dict[str, Any]] = [
          "no_end": {"type": "boolean", "description": "Remove the end date"},
          "reminders": {"type": ["array", "null"], "items": {"type": "integer"}, "description": "Only when the person asks for reminders of THIS task: minutes before the start, e.g. [0] = only at the start, [30, 0], [] = none. Allowed: 0,5,10,15,20,30,45,60,90,120,180. null = back to the person's settings."}},
          "required": ["series_id"]}},
-    {"name": "update_task", "description": "Move a task to another day or time, rename it, change who does it, or remove its date.",
+    {"name": "update_task", "description": "Move a task to another day or time, rename it, change who does it, remove its date, or mark it urgent / not urgent.",
      "input_schema": {"type": "object", "properties": {
          "task_id": {"type": "integer"}, "title": {"type": "string"}, "member": {"type": "string"},
+         "urgent": {"type": "boolean", "description": "true = urgent, false = no longer urgent; omit to keep"},
          **_DAY_PROPS, **_TIME_PROPS, "end_hour": {"type": "integer"}, "end_minute": {"type": "integer"},
          "remove_date": {"type": "boolean"},
          "reminders": {"type": ["array", "null"], "items": {"type": "integer"}, "description": "Only when the person asks for reminders of THIS task: minutes before the start, e.g. [0] = only at the start, [30, 0], [] = none. Allowed: 0,5,10,15,20,30,45,60,90,120,180. null = back to the person's settings."}}, "required": ["task_id"]}},

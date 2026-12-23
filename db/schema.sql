@@ -771,3 +771,12 @@ ALTER TABLE task_templates ADD COLUMN start_date DATE;
 ALTER TABLE task_templates ADD COLUMN end_date DATE;
 ALTER TABLE task_templates ADD CONSTRAINT series_period_valid
     CHECK (start_date IS NULL OR end_date IS NULL OR end_date >= start_date);
+
+
+-- ------------------------------------------------------------
+-- Urgent tasks (migration 016)
+-- ------------------------------------------------------------
+-- The Tasks tab of the app puts urgent tasks first.
+
+ALTER TABLE tasks ADD COLUMN urgent BOOLEAN NOT NULL DEFAULT FALSE;
+
