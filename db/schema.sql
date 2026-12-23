@@ -393,6 +393,10 @@ CREATE TABLE members (
     -- жив MODE=legacy. У новых участников всегда NULL.
     legacy_key         assignee    UNIQUE,
 
+    -- Address the member signs in to the app with (Firebase). Unique across
+    -- all families, case ignored (index below). NULL = not invited yet.
+    email              TEXT,
+
     created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 
     CONSTRAINT member_name_unique UNIQUE (family_id, name),
@@ -400,6 +404,25 @@ CREATE TABLE members (
 );
 
 CREATE UNIQUE INDEX idx_members_one_owner ON members (family_id) WHERE is_owner;
+CREATE UNIQUE INDEX idx_members_email ON members (lower(email)) WHERE email IS NOT NULL;
+
+
+-- ------------------------------------------------------------
+-- App accounts (migration 015)
+-- ------------------------------------------------------------
+-- One row per Firebase user, created on the first API request whose
+-- verified email matches a member. Later requests go by firebase_uid.
+
+CREATE TABLE app_accounts (
+    id            SERIAL PRIMARY KEY,
+    firebase_uid  TEXT        NOT NULL UNIQUE,
+    email         TEXT        NOT NULL,
+    member_id     INTEGER     NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_seen_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_app_accounts_member ON app_accounts (member_id);
 
 
 -- ------------------------------------------------------------

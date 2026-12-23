@@ -1,0 +1,117 @@
+"""
+Who is calling the API: Firebase ID token -> member of a family.
+
+The app signs in with Firebase (email/password or Google) and sends the
+ID token as "Authorization: Bearer <token>". We verify it with Google's
+public keys (google-auth): no service account, no secrets on the server.
+
+Rules, in order:
+  1. No token or a bad one                 -> 401 no_token / invalid_token
+  2. Email not verified by Firebase        -> 403 email_not_verified
+     (anyone can register any address with a password; only a verified
+     address proves it is theirs)
+  3. No member with this uid or email      -> 403 not_invited
+     (no new families from the app yet)
+  4. Member without can_use_app, not owner -> 403 no_app_access
+     (spec: children without phones do not enter the app)
+
+Python 3.9: no "X | Y" annotations.
+"""
+
+import threading
+import time
+from typing import Any, Dict, Optional
+
+from fastapi import Header
+
+from api import accounts
+
+PROJECT_ID = "ostin-27d2a"
+ISSUER = "https://securetoken.google.com/" + PROJECT_ID
+
+# Google rotates the signing keys every few hours and publishes new ones
+# well before use; an hour of cache means one key fetch per hour, not per
+# request.
+CERTS_TTL = 3600
+
+
+class ApiError(Exception):
+    """Ends the request with {"error": code}. Handled in api.main."""
+
+    def __init__(self, status: int, code: str):
+        super().__init__(code)
+        self.status = status
+        self.code = code
+
+
+class _CachingRequest:
+    """google-auth transport that keeps GET responses (the key list) for CERTS_TTL.
+
+    verify_firebase_token() downloads the keys on every call otherwise.
+    """
+
+    def __init__(self) -> None:
+        import google.auth.transport.requests
+        self._inner = google.auth.transport.requests.Request()
+        self._cache: Dict[str, Any] = {}
+        self._lock = threading.Lock()
+
+    def __call__(self, url, method="GET", **kwargs):
+        if method != "GET":
+            return self._inner(url, method=method, **kwargs)
+        with self._lock:
+            hit = self._cache.get(url)
+            if hit and hit[0] > time.monotonic():
+                return hit[1]
+        resp = self._inner(url, method=method, **kwargs)
+        if resp.status == 200:
+            with self._lock:
+                self._cache[url] = (time.monotonic() + CERTS_TTL, resp)
+        return resp
+
+
+_request: Optional[_CachingRequest] = None
+
+
+def _decode(token: str) -> Dict[str, Any]:
+    """Signature, expiry and audience. Replaced in tests: needs the network."""
+    global _request
+    from google.oauth2 import id_token
+    if _request is None:
+        _request = _CachingRequest()
+    return dict(id_token.verify_firebase_token(token, _request, audience=PROJECT_ID,
+                                               clock_skew_in_seconds=10))
+
+
+def claims(authorization: Optional[str]) -> Dict[str, Any]:
+    """Verified token claims, or ApiError."""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise ApiError(401, "no_token")
+    token = authorization[len("Bearer "):].strip()
+    if not token:
+        raise ApiError(401, "no_token")
+    try:
+        c = _decode(token)
+    except Exception:
+        # Bad signature, expired, wrong audience, garbage: all the same to
+        # the caller. Key download failures land here too; the app retries.
+        raise ApiError(401, "invalid_token")
+    # verify_firebase_token checks the audience but not the issuer.
+    if c.get("iss") != ISSUER or not c.get("sub"):
+        raise ApiError(401, "invalid_token")
+    if not c.get("email") or c.get("email_verified") is not True:
+        raise ApiError(403, "email_not_verified")
+    return c
+
+
+def current_member(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    """FastAPI dependency: the member behind the token."""
+    c = claims(authorization)
+    uid, email = c["sub"], c["email"]
+    member = accounts.member_by_uid(uid) or accounts.member_by_email(email)
+    if member is None:
+        raise ApiError(403, "not_invited")
+    if not (member["is_owner"] or member["can_use_app"]):
+        raise ApiError(403, "no_app_access")
+    accounts.link(uid, email, member["id"])
+    return member

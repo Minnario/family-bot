@@ -1,20 +1,46 @@
 """
-HTTP API for the Family Assistant app (stage 1, step 1: only /health).
+HTTP API for the Family Assistant app.
 
 Runs as its own systemd service (familybot-api) on 127.0.0.1:8080 behind
 Caddy, which terminates HTTPS for api.ostinai.com. Kept separate from the
 Telegram bot (familybot) so restarting one never takes down the other.
 
+Sign-in: Firebase ID token, see api/auth.py.
+
 Run locally:
     cd app && python3 -m uvicorn api.main:app --host 127.0.0.1 --port 8080
 """
 
-from fastapi import FastAPI
+from typing import Any, Dict
+
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from api import accounts
+from api.auth import ApiError, current_member
 
 app = FastAPI(title="Family Assistant API", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.exception_handler(ApiError)
+def api_error(_: Request, exc: ApiError) -> JSONResponse:
+    return JSONResponse({"error": exc.code}, status_code=exc.status)
 
 
 @app.get("/health")
 def health() -> dict:
     """Liveness check for Caddy and deploy scripts. Touches no database."""
     return {"ok": True}
+
+
+@app.get("/me")
+def me(member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Who I am and my family. Only my own family: the id comes from the token."""
+    fam = accounts.family(member["family_id"])
+    return {
+        "member": {"id": member["id"], "name": member["name"], "role": member["role"],
+                   "is_owner": member["is_owner"], "email": member["email"]},
+        "family": {"id": fam["id"], "name": fam["name"], "timezone": fam["timezone"]},
+        "members": [{"id": m["id"], "name": m["name"], "role": m["role"], "age": m["age"]}
+                    for m in accounts.members(member["family_id"])],
+    }
