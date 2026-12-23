@@ -37,7 +37,7 @@ def _hm(t: Any) -> Optional[str]:
     return t.strftime("%H:%M") if t else None
 
 
-def _task_item(t: Dict[str, Any], done: bool) -> Dict[str, Any]:
+def task_item(t: Dict[str, Any], done: bool) -> Dict[str, Any]:
     members = []
     if t.get("member_id"):
         members.append({"id": t["member_id"], "name": t["member"]})
@@ -72,9 +72,14 @@ def _block_item(b: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def family_now(fam: Dict[str, Any]) -> datetime:
+    """Now in the family's timezone: what "today" means for /today and marks."""
+    return _now(ZoneInfo(fam["timezone"]))
+
+
 def build(family_id: int) -> Dict[str, Any]:
     fam = store.family(family_id)
-    now = _now(ZoneInfo(fam["timezone"]))
+    now = family_now(fam)
     day: date = now.date()
 
     tasks = list(store.tasks_between(family_id, day, day, statuses=("pending", "done"))) + \
@@ -89,9 +94,9 @@ def build(family_id: int) -> Dict[str, Any]:
         rows.append((cv._m(b["time_start"]), 0, b["id"], _block_item(b)))
     for t in tasks:
         rows.append((cv._minutes(t), 1, t.get("id") or 0,
-                     _task_item(t, t.get("status") == "done")))
+                     task_item(t, t.get("status") == "done")))
     for t in dailies:
-        rows.append((cv._minutes(t), 1, t["id"], _task_item(t, t["id"] in marked)))
+        rows.append((cv._minutes(t), 1, t["id"], task_item(t, t["id"] in marked)))
     rows.sort(key=lambda r: r[:3])
 
     return {

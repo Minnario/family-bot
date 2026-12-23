@@ -16,7 +16,7 @@ from typing import Any, Dict
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from api import accounts, today
+from api import accounts, items, today
 from api.auth import ApiError, current_member
 
 app = FastAPI(title="Family Assistant API", docs_url=None, redoc_url=None, openapi_url=None)
@@ -50,3 +50,15 @@ def me(member: Dict[str, Any] = Depends(current_member)) -> dict:
 def today_view(member: Dict[str, Any] = Depends(current_member)) -> dict:
     """Today for the Home tab, in the family's timezone. See api/today.py."""
     return today.build(member["family_id"])
+
+
+@app.post("/items/{kind}/{item_id}/done")
+def mark_done(kind: str, item_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Tick a task or today's habit. See api/items.py."""
+    return items.set_done(member, kind, item_id, True)
+
+
+@app.delete("/items/{kind}/{item_id}/done")
+def unmark_done(kind: str, item_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Undo the tick."""
+    return items.set_done(member, kind, item_id, False)

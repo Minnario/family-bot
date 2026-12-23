@@ -35,6 +35,7 @@ from db import (cancel_task, complete_task, delete_template,
                 marked_habits, pause_template, reschedule_task,
                 resume_template, toggle_habit_mark)
 from agent.config import AGENT, current_mode
+import permissions
 from handle import NO_FAMILY, try_command
 from router import resolve_family, route_media, route_message
 from parser import TZ
@@ -417,19 +418,26 @@ async def _rerender(query, chat_id: int, family_id: Optional[int] = None) -> Non
             log.exception("сводка: сохранённая клавиатура не обновлена")
 
 
+# Bot wording of permissions.edit_refusal() reasons.
+REFUSAL_TEXT = {
+    permissions.NOT_MEMBER: "Сначала напиши что-нибудь боту и выбери себя",
+    permissions.OTHER_FAMILY: "Эти кнопки — для участников этой семьи",
+    permissions.HABIT_NOT_FOUND: "Привычка не найдена",
+    permissions.NO_HABIT_ACCESS: "Отмечать привычки тебе пока нельзя — попроси владельца семьи.",
+    permissions.OTHERS_HABIT: "Чужую привычку отмечает только тот, кому можно менять дела.",
+    permissions.NO_EDIT: "Менять дела тебе пока нельзя — попроси владельца семьи.",
+}
+
+
 def _edit_refusal(family_id: int, user_id: Optional[int],
                   habit_id: Optional[int] = None) -> Optional[str]:
     """
     Why this person may not press a task/rule button here, or None if they may.
 
     Agent mode: the presser must be a member of the chat's family (linked
-    via «Кто ты?») and be the owner or have can_edit_tasks — spec, «Семья»:
-    «Менять и удалять дела — только взрослые». Before the fix anyone who
-    could see a summary could close, move or delete anything.
-
-    Habit marks (habit_id given) are softer (Vova, 18.12): your own habit
-    and a family habit (no person) — any member with can_use_app; someone
-    else's habit — only with can_edit_tasks, like every other change.
+    via «Кто ты?»); the rule itself lives in permissions.edit_refusal(),
+    shared with the app API. Before the fix anyone who could see a summary
+    could close, move or delete anything.
 
     Legacy mode keeps the old behaviour: the old bot never linked
     Telegram users to members, so there is nobody to check. The family
@@ -439,21 +447,8 @@ def _edit_refusal(family_id: int, user_id: Optional[int],
         return None
     from agent import store
     member = store.member_by_telegram(user_id) if user_id is not None else None
-    if member is None:
-        return "Сначала напиши что-нибудь боту и выбери себя"
-    if member["family_id"] != family_id:
-        return "Эти кнопки — для участников этой семьи"
-    if member["is_owner"] or member["can_edit_tasks"]:
-        return None
-    if habit_id is not None:
-        habit = get_task(habit_id, family_id=family_id)
-        if habit is None:
-            return "Привычка не найдена"
-        if habit["member_id"] in (None, member["id"]):
-            return None if member["can_use_app"] else \
-                "Отмечать привычки тебе пока нельзя — попроси владельца семьи."
-        return "Чужую привычку отмечает только тот, кому можно менять дела."
-    return "Менять дела тебе пока нельзя — попроси владельца семьи."
+    reason = permissions.edit_refusal(member, family_id, habit_id)
+    return REFUSAL_TEXT[reason] if reason else None
 
 
 async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:

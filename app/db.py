@@ -911,6 +911,30 @@ def toggle_habit_mark(task_id: int, day: date, *, family_id: int) -> Optional[bo
             return True
 
 
+
+def set_habit_mark(task_id: int, day: date, on: bool, *, family_id: int) -> Optional[bool]:
+    """
+    Puts (on=True) or removes the mark. Returns whether the mark is set now.
+
+    For the app: unlike toggle_habit_mark() a repeated request changes
+    nothing, so a retry after a lost response cannot undo the tap.
+
+    None — the habit is not this family's daily task: nothing changes.
+    """
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM tasks WHERE id = %s AND family_id = %s "
+                        "AND list = 'daily'", (task_id, _need_family(family_id)))
+            if cur.fetchone() is None:
+                return None
+            if on:
+                cur.execute("INSERT INTO habit_marks (task_id, mark_date) VALUES (%s, %s) "
+                            "ON CONFLICT DO NOTHING", (task_id, day))
+            else:
+                cur.execute("DELETE FROM habit_marks WHERE task_id = %s AND mark_date = %s",
+                            (task_id, day))
+            return on
+
 def purge_habit_marks(before: date) -> int:
     """
     Удаляет отметки старше даты. Возвращает число удалённых.
@@ -987,6 +1011,25 @@ def complete_task(task_id: int, *, family_id: int) -> Optional[Dict[str, Any]]:
             """, (task_id, _need_family(family_id)))
             return cur.fetchone()
 
+
+
+def reopen_task(task_id: int, *, family_id: int) -> Optional[Dict[str, Any]]:
+    """
+    Undoes complete_task(): done -> pending. None if there is no such done
+    task (already open, cancelled, another family's).
+
+    For the app's "undo ✅". Only from 'done': a cancelled task stays
+    cancelled.
+    """
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE tasks
+                   SET status = 'pending', completed_at = NULL
+                 WHERE id = %s AND family_id = %s AND status = 'done'
+                RETURNING id, title, date, list
+            """, (task_id, _need_family(family_id)))
+            return cur.fetchone()
 
 def reschedule_task(task_id: int, new_date: Optional[date],
                     keep_time: bool = True, *, family_id: int) -> Optional[Dict[str, Any]]:
