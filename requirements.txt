@@ -28,6 +28,10 @@ uvicorn>=0.29
 # requests is the HTTP transport google-auth uses to fetch the keys.
 google-auth>=2.20
 requests>=2.28
+# Pulled in by google-auth. Capped below 47: the Oracle Cloud SDK (oci)
+# installed on the server breaks with newer versions (pip check, 23.12).
+# google-auth signature checks verified with 46.x.
+cryptography<47
 
 # Telegram. [job-queue] — планировщик, без него app.job_queue равен None
 # и расписание не запускается. Мы на этом уже спотыкались.
