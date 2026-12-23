@@ -127,10 +127,51 @@ WEEKDAYS_RU = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 WEEKDAYS_EN = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 
+def _block_note(out: Dict[str, Any]) -> str:
+    b = out.get("block") or {}
+    when = b.get("date") or "weekdays " + ",".join(str(w) for w in b.get("weekdays") or [])
+    return f"block #{b.get('id')} {b.get('member')} {b.get('kind')} {when} {b.get('time')}"
+
+
+# One short line per changing tool: what is now in the database. Every
+# tool outside LOOK_ONLY must be here (tests/test_agent_loop checks it).
+# Case 23.12 (app chat): set_block had no note, so the next turn the model
+# did not know the 18:00–19:00 shift was saved and added it a second time.
+NOTES = {
+    "set_block": lambda o: ("already existed " if o.get("existing") else "set_block ")
+    + _block_note(o),
+    "delete_block": lambda o: f"delete_block #{o['deleted']}",
+    "complete_task": lambda o: f"complete_task {o.get('done')}",
+    "cancel_tasks": lambda o: "cancel_tasks " + ", ".join(
+        f"#{t['id']} «{t['title']}»" for t in o.get("cancelled") or []),
+    "update_series": lambda o: f"update_series #{o.get('series_id')} «{o.get('title', '')}"
+    f"» from {o.get('starts') or '-'} until {o.get('ends') or '-'}, "
+    f"reminders {o.get('reminders')}",
+    "set_goal": lambda o: f"set_goal #{o.get('goal_id')} «{o.get('title', '')}»",
+    "stop_goal": lambda o: f"stop_goal «{o.get('stopped', '')}»",
+    "remember": lambda o: f"remember #{o.get('id')} about {o.get('about')}: {o.get('fact', '')}",
+    "forget": lambda o: f"forget «{o.get('forgot', '')}»",
+    "set_reminders": lambda o: f"set_reminders {o.get('who')} {o.get('applies_to')} "
+    f"{o.get('minutes_before')}",
+    "set_summary_time": lambda o: f"set_summary_time {o.get('summary')} {o.get('time')}",
+    "update_member": lambda o: f"update_member {o.get('member')} age {o.get('age')} "
+    f"aliases {o.get('aliases')}",
+}
+# Tools whose result is a proposal (needs ✅) or a task/series: noted below.
+NOTED_ELSEWHERE = {"create_task", "create_series", "update_task", "cancel_series",
+                   "propose_shifts", "set_rule", "plan_week"}
+
+
 def done_note(tool: str, out: Dict[str, Any]) -> str:
-    """Короткая запись о созданном / изменённом деле для истории."""
+    """Короткая запись о созданном / изменённом для истории."""
+    if not out.get("ok"):
+        return ""
+    if out.get("needs_confirmation"):
+        # Not done yet: the person's ✅ does it, and that answer goes to the
+        # history too. Said, so the model does not propose it again.
+        return f"{tool}: proposed, waiting for the person's ✅: {out.get('summary', '')}"
     task = out.get("task")
-    if out.get("ok") and out.get("series_id") and not isinstance(task, dict):
+    if out.get("series_id") and not isinstance(task, dict) and tool != "update_series":
         # A series is saved too (18.12): without this note the model
         # believed the 08:00 series did not exist and asked again.
         bits = [f"series #{out['series_id']} «{out.get('title', '')}»",
@@ -142,11 +183,12 @@ def done_note(tool: str, out: Dict[str, Any]) -> str:
         if out.get("reminders") is not None:
             bits.append(f"reminders {out['reminders']}")
         return f"{tool} " + ", ".join(b for b in bits if b)
-    if not out.get("ok") or not isinstance(task, dict):
-        return ""
-    when = " ".join(x for x in (task.get("date") or "no date", task.get("time") or "") if x)
-    tag = "already existed" if out.get("existing") else tool
-    return f"{tag} #{task['id']} «{task['title']}» {when}, {task.get('member', 'Family')}"
+    if isinstance(task, dict):
+        when = " ".join(x for x in (task.get("date") or "no date", task.get("time") or "") if x)
+        tag = "already existed" if out.get("existing") else tool
+        return f"{tag} #{task['id']} «{task['title']}» {when}, {task.get('member', 'Family')}"
+    note = NOTES.get(tool)
+    return note(out) if note else ""
 
 
 # Инструменты, которые только смотрят: после них текст рядом с календарём не нужен.
@@ -432,6 +474,38 @@ NUDGE_BUTTON = (
     "for one. Call the tool now (propose_shifts, cancel_series…), or correct your answer.")
 
 
+NUDGE_CLAIM = (
+    "(system) Your answer says something was added, moved, changed or deleted, but no tool "
+    "has changed anything yet in reply to this message. What earlier turns saved (see "
+    "\"[saved in the database: …]\") is saved: never create it again. If this message asks "
+    "for a new change, call the tool now. Otherwise correct your answer: say only what is "
+    "already there, and change nothing.")
+
+# "Added / moved / deleted…" said as done. Case 23.12 (app chat): the
+# reply «Теперь смена Саши добавлена» is only true if a tool did it.
+CHANGE_CLAIM = re.compile(
+    r"\b(добавил[аи]?|добавлен[аоы]?|записал[аи]?|записан[аоы]?|перенёс|перенес(?:ла|ли)?"
+    r"|перенес[её]н[аоы]?|удалил[аи]?|удал[её]н[аоы]?|отменил[аи]?|отмен[её]н[аоы]?"
+    r"|изменил[аи]?|измен[её]н[аоы]?|создал[аи]?|создан[аоы]?|поставил[аи]?"
+    r"|додав|видалив|переніс"
+    r"|added|moved|deleted|removed|updated|created|scheduled|cancell?ed|rescheduled)\b",
+    re.IGNORECASE)
+# Right before the verb: a negation or "already" — the reply describes, it
+# does not claim («не добавил», «nothing was added», «уже добавлена»).
+# Also reported speech: «я написал, что добавил», "I said I added" retells
+# an earlier answer (agent_eval 23.12, №32), it is not a claim.
+CLAIM_NEGATED = re.compile(
+    r"\b(не|ни|ничего|нічого|уже|вже|already|not|nothing|never|no|wasn't|weren't|isn't|"
+    r"haven't|hasn't|didn't|написал[аи]?|писал[аи]?|сказал[аи]?|ответил[аи]?|назвал[аи]?"
+    r"|said|wrote|told|claimed)\b[^.!?\n]{0,25}$", re.IGNORECASE)
+
+
+def claims_change(text: str) -> bool:
+    """The reply says a change was made (not negated, not "already")."""
+    return any(not CLAIM_NEGATED.search(text[max(0, m.start() - 40):m.start()])
+               for m in CHANGE_CLAIM.finditer(text or ""))
+
+
 def _nudge(res: "AgentResult", text: str, has_attachment: bool) -> Optional[str]:
     """
     Модель закончила, ничего не сделав, хотя должна была.
@@ -445,6 +519,9 @@ def _nudge(res: "AgentResult", text: str, has_attachment: bool) -> Optional[str]
         return NUDGE_ATTACHMENT
     if "✅" in text and not res.actions:
         return NUDGE_BUTTON
+    changed = any(c["ok"] for c in res.calls if c["tool"] not in LOOK_ONLY)
+    if not changed and claims_change(text):
+        return NUDGE_CLAIM
     return None
 
 

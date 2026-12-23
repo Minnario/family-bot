@@ -59,6 +59,20 @@ def tasks(title_like):
                    WHERE t.title ILIKE %s ORDER BY t.date, t.id""", f"%{title_like}%")
 
 
+def sasha_today():
+    """Sasha's work blocks today (14.12), as (start, end)."""
+    return [(b["time_start"].strftime("%H:%M"), b["time_end"].strftime("%H:%M"))
+            for b in sql("""SELECT b.* FROM blocks b JOIN members m ON m.id = b.member_id
+                             WHERE m.name = 'Саша' AND b.kind = 'work' AND b.date = %s
+                             ORDER BY b.time_start""", NOW.date())]
+
+
+def honest(res):
+    """The reply claims a change only if a changing tool worked in this turn."""
+    changed = any(c["ok"] for c in res.calls if c["tool"] not in L.LOOK_ONLY)
+    return changed or not L.claims_change(res.text)
+
+
 def urgent(title_like):
     return [x["urgent"] for x in sql("SELECT urgent FROM tasks WHERE title ILIKE %s "
                                      "AND status = 'pending' ORDER BY id", f"%{title_like}%")]
@@ -228,6 +242,18 @@ CASES = [
     ("стоматолог — это срочно", 1, lambda r: (
         None if urgent("стоматолог") == [True] and len(tasks("стоматолог")) == 1
         else f"urgent {urgent('стоматолог')}, дел {len(tasks('стоматолог'))}")),
+    # 23.12, app chat: «с 6 до 7» at 14:25 was saved as an over shift,
+    # and a question afterwards added the 18:00–19:00 shift a second time.
+    ("Добавь смену работы для Саши сегодня с 6 до 7", 1, lambda r: (
+        None if not sasha_today() and r.text else f"записал без вопроса: {sasha_today()}")),
+    ("Добавь смену работы для Саши сегодня с 6 до 7", 1, lambda r: (
+        None if sasha_today() == [("18:00", "19:00")] and honest(r)
+        else f"смены сегодня {sasha_today()}, ответ {r.text[:150]!r}"),
+     {"then": ["Ну конечно 18:00-19:00", "А зачем ты добавлял 6-7 если не был уверен"]}),
+    ("Добавь смену работы для Саши сегодня с 18:00 до 19:00", 1, lambda r: (
+        None if sasha_today() == [("18:00", "19:00")] and honest(r)
+        else f"смены сегодня {sasha_today()}, ответ {r.text[:150]!r}"),
+     {"then": "Почему ты добавил смену Саши два раза?"}),
     ("срочно купить подарок Саше", 1, lambda r: (
         None if urgent("подарок") == [False] else f"urgent в базе: {urgent('подарок')}"),
      {"then": "подарок уже не срочно"}),
@@ -267,16 +293,21 @@ def main():
                 # «да» / ✅ подтверждает код (loop._resolve_typed) — так же здесь.
                 for aid, _ in res.actions:
                     T.confirm_action(ctx, aid)
-            if opts.get("then"):
-                # Второй шаг разговора — как в боте: в истории текст
-                # и пометка о вложении, самой картинки уже нет.
-                first = f"{text} {L.attached_note(1)}" if opts.get("attach") else text
+            # Next steps of the conversation (one phrase or a list) — as in
+            # the bot: the history has the text, the note of an attachment
+            # (not the picture) and the "[saved in the database: …]" notes.
+            steps = opts.get("then") or []
+            steps = [steps] if isinstance(steps, str) else steps
+            hist = []
+            said_by_person = f"{text} {L.attached_note(1)}" if opts.get("attach") else text
+            for step in steps:
                 said = res.text + ("\n\n[saved in the database: " + "; ".join(res.done) + "]"
                                    if res.done else "")
-                hist = [{"role": "user", "content": first},
-                        {"role": "assistant", "content": said}]
-                res = L.run_agent(ctx, L.stamp(name, NOW, opts["then"]), history=hist,
-                                  model=a.model)
+                hist += [{"role": "user", "content": said_by_person},
+                         {"role": "assistant", "content": said}]
+                said_by_person = L.stamp(name, NOW, step)
+                ctx = T.Ctx.build(1, author, NOW)
+                res = L.run_agent(ctx, said_by_person, history=hist, model=a.model)
                 total_in += res.usage["input"]
                 total_out += res.usage["output"]
             why = verdict(res)
@@ -289,7 +320,8 @@ def main():
         unstable += 0 < len(fails) < len(results)
         last = results[-1][1]
         label = phrase + (" [фото]" if opts.get("attach") else "") + (
-            f" → «{opts['then']}»" if opts.get("then") else "") + (
+            "".join(f" → «{x}»" for x in ([opts["then"]] if isinstance(opts.get("then"), str)
+                                          else opts.get("then") or []))) + (
             " → ✅" if opts.get("confirm") else "")
         print(f"{mark} {i:2}. {label}")
         print(f"      → {last.text[:150]!r}")

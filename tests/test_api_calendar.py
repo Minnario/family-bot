@@ -74,6 +74,10 @@ sql("""INSERT INTO blocks (family_id, member_id, kind, weekdays, time_start, tim
 sql("""INSERT INTO task_templates (family_id, title, weekdays, time_mode, time_start, member_id)
        VALUES (1, 'теннис', '{2}', 'exact', '19:00', 3)""")
 
+# Created before the tested days; the "since" rule has its own checks below.
+sql("UPDATE tasks SET created_at = '2026-11-01 00:00+00'")
+sql("UPDATE blocks SET created_at = '2026-11-01 00:00+00'")
+
 print("\nAPI /calendar")
 
 r = cal("2026-12-22", "2026-12-24")
@@ -110,10 +114,8 @@ tennis = next((i for i in far if i["title"] == "теннис"), {})
 check("серия за окном 14 дней: id null, series", tennis.get("id") is None
       and tennis.get("series") is True and tennis.get("start") == "19:00", str(far))
 
-# --- habit marks on a given day
-r = client.post(f"/items/task/{habit}/done?date=2026-12-22", headers=H)
-check("отметить привычку на вчера → 200", r.status_code == 200 and r.json()["done"] is True,
-      f"{r.status_code} {r.text}")
+# --- habit marks: today only from the app (owner, 23.12)
+sql("INSERT INTO habit_marks (task_id, mark_date) VALUES (%s, '2026-12-22')", (habit,))
 body = cal("2026-12-22", "2026-12-23").json()
 h22 = next(i for i in day_of(body, "2026-12-22") if i["title"] == "читать")
 h23 = next(i for i in day_of(body, "2026-12-23") if i["title"] == "читать")
@@ -122,8 +124,21 @@ check("done привычки — по своему дню", h22["done"] is True 
 r = client.post(f"/items/task/{habit}/done", headers=H)
 check("без date — сегодня", r.status_code == 200 and day_of(
     cal("2026-12-23", "2026-12-23").json(), "2026-12-23")[-1]["done"] is True, r.text)
-r = client.delete(f"/items/task/{habit}/done?date=2026-12-22", headers=H)
-check("снять отметку за вчера", r.status_code == 200 and r.json()["done"] is False, r.text)
+r = client.post(f"/items/task/{habit}/done?date=2026-12-23", headers=H)
+check("date = сегодня — можно", r.status_code == 200 and r.json()["done"] is True, r.text)
+for method in ("POST", "DELETE"):
+    r = client.request(method, f"/items/task/{habit}/done?date=2026-12-22", headers=H)
+    check(f"{method} привычки за вчера → 400 past_day",
+          r.status_code == 400 and r.json() == {"error": "past_day"}, f"{r.status_code} {r.text}")
+check("вчерашняя отметка не тронута",
+      sql("SELECT count(*) FROM habit_marks WHERE task_id = %s AND mark_date = '2026-12-22'",
+          (habit,))[0] == 1)
+for method in ("POST", "DELETE"):
+    r = client.request(method, f"/items/event/{t_past}/done", headers=H)
+    check(f"{method} дела со вчерашней датой → 400 past_day",
+          r.status_code == 400 and r.json() == {"error": "past_day"}, f"{r.status_code} {r.text}")
+check("вчерашнее дело осталось выполненным",
+      sql("SELECT status::text FROM tasks WHERE id = %s", (t_past,))[0] == "done")
 r = client.post(f"/items/task/{habit}/done?date=2026-12-24", headers=H)
 check("будущий день → 400 bad_date", r.status_code == 400 and r.json() == {"error": "bad_date"},
       f"{r.status_code} {r.text}")
@@ -131,6 +146,32 @@ r = client.post(f"/items/task/{habit}/done?date=24.12", headers=H)
 check("плохая дата → 400", r.status_code == 400, f"{r.status_code} {r.text}")
 r = client.post(f"/items/event/{t_today}/done?date=2026-12-01", headers=H)
 check("date у обычного дела не мешает", r.status_code == 200 and r.json()["done"] is True, r.text)
+
+# --- the past: min_date, and dailies / weekday blocks only since creation
+body = cal("2026-08-25", "2026-09-02").json()
+check("min_date = 1-е число три месяца назад", body.get("min_date") == "2026-09-01", str(body.get("min_date")))
+check("/today тоже отдаёт min_date",
+      client.get("/today", headers=H).json().get("min_date") == "2026-09-01")
+old = [d for d in body["days"] if d["date"] < "2026-09-01"]
+check("дни до min_date пустые", old and all(d["items"] == [] for d in old), str(old)[:200])
+# Created 23.12 06:00 UTC: Dublin (UTC in winter) and Tokyo both say 23.12.
+sql("UPDATE tasks SET created_at = '2026-12-23 06:00+00' WHERE id = %s", (habit,))
+sql("UPDATE blocks SET created_at = '2026-12-23 08:00+00' WHERE kind = 'work'")
+body = cal("2026-12-16", "2026-12-23").json()
+has = {d["date"]: [i["title"] for i in d["items"]] for d in body["days"]}
+check("привычка — с дня создания",
+      "читать" not in has["2026-12-22"] and "читать" in has["2026-12-23"], str(has))
+blk = {d["date"]: [i["kind"] for i in d["items"]].count("block") for d in body["days"]}
+check("блок по дням недели — с дня создания", blk["2026-12-16"] == 0 and blk["2026-12-23"] == 1,
+      str(blk))
+# 22.12 23:30 UTC is still 22.12 in Dublin, but already 23.12 in Tokyo.
+sql("UPDATE tasks SET created_at = '2026-12-22 23:30+00' WHERE id = %s", (habit,))
+in_dublin = [i["title"] for i in day_of(cal("2026-12-22", "2026-12-22").json(), "2026-12-22")]
+sql("UPDATE families SET timezone = 'Asia/Tokyo' WHERE id = 1")
+in_tokyo = [i["title"] for i in day_of(cal("2026-12-22", "2026-12-22").json(), "2026-12-22")]
+check("день создания — по времени семьи", "читать" in in_dublin and "читать" not in in_tokyo,
+      f"Dublin {in_dublin}, Tokyo {in_tokyo}")
+sql("UPDATE families SET timezone = 'Europe/Dublin' WHERE id = 1")
 
 # --- bad ranges
 for name, q in [("62 дня можно", "from=2026-12-01&to=2027-01-31")]:

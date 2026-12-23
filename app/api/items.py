@@ -8,9 +8,10 @@ the next time it refreshes them.
   event, task  dated or undated task: POST = done (complete_task, as the
                ✅ button), DELETE = back to open (reopen_task). A daily
                task is a habit, whatever kind the app sent.
-  habit        daily task: mark for today in the family's timezone, or
-               for ?date= (a past day; future -> 400 bad_date); the task
-               status never changes. date is ignored for other tasks.
+  habit        daily task: mark for today in the family's timezone; ?date=
+               another day: future -> 400 bad_date, past -> 400 past_day.
+               The task status never changes. date is ignored for other tasks.
+  A dated task before today -> 400 past_day (done and undo alike).
   block        shift/school: nothing to tick -> 400 not_markable.
 
 POST/DELETE /items/{kind}/{id}/urgent sets the urgent flag (same checks).
@@ -35,7 +36,11 @@ KINDS = ("event", "task", "block")
 
 
 def _habit_day(today: date, day: Optional[str]) -> date:
-    """Day of a habit mark: today by default; a past day is fine, a future one is not."""
+    """
+    Day of a habit mark: today by default. A future day is 400 bad_date; a
+    past day is 400 past_day (owner, 23.12): the past is not edited from
+    the app. The bot and the agent are not limited by this.
+    """
     if day is None:
         return today
     try:
@@ -44,6 +49,8 @@ def _habit_day(today: date, day: Optional[str]) -> date:
         raise ApiError(400, "bad_date")
     if d > today:
         raise ApiError(400, "bad_date")
+    if d < today:
+        raise ApiError(400, "past_day")
     return d
 
 
@@ -82,6 +89,8 @@ def set_done(member: Dict[str, Any], kind: str, item_id: int, on: bool,
         d = _habit_day(family_now(store.family(fid)).date(), day)
         set_habit_mark(item_id, d, on, family_id=fid)
         return _item(fid, item_id, d)
+    if t["date"] is not None and t["date"] < family_now(store.family(fid)).date():
+        raise ApiError(400, "past_day")
     # Both return None when there is nothing to change (already done /
     # already open): a repeat is fine, the item below shows the state.
     if on:

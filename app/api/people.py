@@ -24,13 +24,15 @@ from api.auth import ApiError
 CHOICES = {
     "language": ("en", "ru", "uk", "fr", "es", "de"),
     "theme": ("ostin", "sky", "matcha", "lilac", "mono", "latte"),
-    "week_start": ("monday", "sunday"),
+    "week_start": ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"),
     "time_format": ("24h", "12h"),
 }
 FLAGS = ("notifications_on", "morning_summary_on")
 # The bot's allowed reminder leads (reminder_prefs, tools.reminders).
 LEADS = (0, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180)
 NAME_MAX = 40
+# Values of the member_role type (db/schema.sql).
+ROLES = ("father", "mother", "son", "daughter", "brother", "sister", "grandparent", "other")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
@@ -151,10 +153,10 @@ def family_view(member: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def patch_member(member: Dict[str, Any], target_id: int, body: Dict[str, Any]) -> Dict[str, Any]:
-    """Owner only: name, email, rights of any member of the own family."""
+    """Owner only: name, email, role, rights of any member of the own family."""
     if not member["is_owner"]:
         raise ApiError(403, "forbidden")
-    _only(body, ["name", "email"] + list(accounts.RIGHTS))
+    _only(body, ["name", "email", "role"] + list(accounts.RIGHTS))
     fid = member["family_id"]
     target = next((m for m in accounts.members(fid) if m["id"] == target_id), None)
     if target is None:
@@ -177,6 +179,12 @@ def patch_member(member: Dict[str, Any], target_id: int, body: Dict[str, Any]) -
         if v is not None and (not isinstance(v, str) or not EMAIL_RE.match(v.strip())):
             raise _bad("email")
         fields["email"] = v.strip() if v else None
+    if "role" in body:
+        # Only the family relation: rights and ownership never follow from it.
+        # The owner may change their own role too.
+        if body["role"] not in ROLES:
+            raise _bad("role")
+        fields["role"] = body["role"]
     name = _name(body["name"]) if "name" in body else None
     # Checked before any write: a taken name must not leave a half-done change.
     if name is not None and any(m["name"] == name and m["id"] != target_id

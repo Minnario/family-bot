@@ -647,6 +647,21 @@ def create_task(ctx: Ctx, title: str, member: Optional[str] = None,
     # Review 17.12, item 5: "brush teeth" in the morning and in the evening
     # are two tasks, so part of day, end, deadline and partner count too.
     same = store.same_task(ctx.family_id, row)
+    if not same and row["member_id"]:
+        # agent_eval 23.12, №22: "Gift Collection Thu 12–13" was saved as a
+        # family task, then "Vova - Christmas Party…" made the model create
+        # the first one again for Vova. The same task without a person is
+        # the same task: it gets the person instead of a twin.
+        family = store.same_task(ctx.family_id, {**row, "member_id": None,
+                                                 "partner_member_id": None})
+        if family:
+            store.update_task(ctx.family_id, family,
+                              {"member_id": row["member_id"],
+                               "partner_member_id": row["partner_member_id"]})
+            return {"ok": True, "existing": True,
+                    "task": _task_out(store.get_task(ctx.family_id, family)),
+                    "note": "This task already existed as a family task; it is now "
+                            f"{m['name']}'s. Nothing new was created. Do not create it again."}
     if same:
         # "Срочно: X" about an X that exists: the existing one becomes urgent.
         if row["urgent"]:
@@ -903,12 +918,31 @@ def set_block(ctx: Ctx, member: str, kind: str, start: str, end: str,
         raise ToolError(str(err)) from err
     if s == e:
         raise ToolError("start and end are the same")
-    row = store.insert_block(ctx.family_id, {
-        "member_id": m["id"], "kind": kind, "title": a.get("title"),
-        "weekdays": sorted({int(w) for w in weekdays}) if weekdays else None,
-        "date": day, "time_start": to_time(s), "time_end": to_time(e % DAY)})
-    out: Dict[str, Any] = {"ok": True, "block": {"id": row["id"], "member": m["name"],
-                                                 "kind": kind, "time": f"{fmt(s)}–{fmt(e)}"}}
+    # Case 23.12 (app chat): «Сашина смена сегодня с 6 до 7» at 14:25 was
+    # saved as 06:00–07:00, already over. Like tasks: ask, unless the person
+    # said morning or wrote the 24h time ("06:00", also what the option sends).
+    if (day == ctx.today and s < e and e <= ctx.now_min and e + 12 * 60 <= DAY
+            and s + 12 * 60 > ctx.now_min and not _part_said(ctx, s // 60, s % 60, "morning")):
+        return {"ok": False, "ask": "That time today has already passed. Which one?",
+                "options": [f"{fmt(s + 12 * 60)}–{fmt(e + 12 * 60)}", f"{fmt(s)}–{fmt(e)}"]}
+    days = sorted({int(w) for w in weekdays}) if weekdays else None
+    out: Dict[str, Any] = {"ok": True}
+    # Case 23.12: on a question («а зачем ты добавлял…») the model called
+    # set_block again with the same shift, and a second row appeared. The
+    # same block is never written twice.
+    same = store.find_block(ctx.family_id, m["id"], kind, day, days, to_time(s), to_time(e % DAY))
+    if same:
+        row = same
+        out.update(existing=True, note="This block already exists; nothing new was added. "
+                                       "Do not add it again.")
+    else:
+        row = store.insert_block(ctx.family_id, {
+            "member_id": m["id"], "kind": kind, "title": a.get("title"),
+            "weekdays": days, "date": day, "time_start": to_time(s), "time_end": to_time(e % DAY)})
+    out["block"] = {"id": row["id"], "member": m["name"], "kind": kind,
+                    "time": f"{fmt(s)}–{fmt(e)}"}
+    if days:
+        out["block"]["weekdays"] = days
     if day:
         out["block"]["date"] = day.isoformat()
         # Смена задела занятия? Агент сам ничего не переставляет — только

@@ -135,7 +135,7 @@ _TASK_COLS = """
     t.id, t.title, t.list, t.date, t.deadline, t.time_mode, t.time_start,
     t.time_end, t.daypart, t.status, t.template_id, t.goal_id,
     t.member_id, t.partner_member_id, m.name AS member, p.name AS partner,
-    t.reminder_leads, t.urgent, t.completed_at
+    t.reminder_leads, t.urgent, t.completed_at, t.created_at
 """
 _TASK_FROM = """
     FROM tasks t
@@ -676,6 +676,20 @@ def delete_note(fid: int, note_id: int) -> Optional[Row]:
         return c.execute("""
             DELETE FROM family_notes WHERE id = %s AND family_id = %s RETURNING *
         """, (note_id, fid)).fetchone()
+
+
+def find_block(fid: int, mid: int, kind: str, day: Any, weekdays: Optional[List[int]],
+               start: Any, end: Any) -> Optional[Row]:
+    """The same block (member, kind, date or weekdays, start, end), if it exists."""
+    with connect() as c:
+        return c.execute("""
+            SELECT * FROM blocks
+             WHERE family_id = %s AND member_id = %s AND kind = %s
+               AND date IS NOT DISTINCT FROM %s
+               AND weekdays IS NOT DISTINCT FROM %s::SMALLINT[]
+               AND time_start = %s AND time_end = %s
+             ORDER BY id LIMIT 1
+        """, (fid, mid, kind, day, weekdays, start, end)).fetchone()
 
 
 def block_exists(fid: int, mid: int, kind: str, day: Any, start: Any, end: Any) -> bool:

@@ -48,7 +48,8 @@ General
 A. Calendar
 - `/today` is the calendar of one day: one builder, so they cannot drift apart.
 - `from > to`, a bad date or more than 62 days: 400 `bad_range`.
-- `date` on `/items/.../done` is for dailies only; today or a past day, a future day is 400.
+- `date` on `/items/.../done` is for dailies only; a future day is 400 `bad_date`, a past day
+  400 `past_day` (changed by docs/app-fixes-1.md, point 6).
 
 B. Tasks
 - Urgent items go first in `todo`; then the usual order (deadline, id).

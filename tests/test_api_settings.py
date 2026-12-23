@@ -72,6 +72,11 @@ r = patch("/settings", {"reminder_leads": [10, 30, 0], "morning_summary_time": "
 check("остальные поля", r.status_code == 200 and r.json()["reminder_leads"] == [30, 10, 0]
       and r.json()["morning_summary_time"] == "07:30" and r.json()["notifications_on"] is False
       and r.json()["theme"] == "sky", r.text)
+r = patch("/settings", {"week_start": "saturday"})
+check("неделя с любого дня (суббота)", r.status_code == 200 and r.json()["week_start"] == "saturday",
+      r.text)
+r = patch("/settings", {"week_start": "funday"})
+check("неизвестный день → 400", r.status_code == 400 and r.json().get("field") == "week_start", r.text)
 r = patch("/settings", {"language": None})
 check("language = null — снова язык телефона", r.status_code == 200 and r.json()["language"] is None)
 check("настройки Саши свои", client.get("/settings", headers=h("sasha")).json()["theme"] == "ostin")
@@ -153,6 +158,22 @@ check("с новым адресом — вход", r.status_code == 200 and r.js
 r = patch("/family/members/2", {"can_message_agent": False})
 check("права без смены email — вход остаётся", r.status_code == 200
       and sql("SELECT count(*) FROM app_accounts WHERE member_id = 2")[0] == 1, r.text)
+
+print("\nAPI /family/members/{id}: роль")
+rights = sql("SELECT is_owner, can_use_app, can_get_reminders, can_message_agent, can_edit_tasks "
+             "FROM members WHERE id = 2")
+r = patch("/family/members/2", {"role": "grandparent"})
+check("владелец меняет роль", r.status_code == 200 and r.json()["role"] == "grandparent", r.text)
+check("роль не меняет права и владение", sql(
+    "SELECT is_owner, can_use_app, can_get_reminders, can_message_agent, can_edit_tasks "
+    "FROM members WHERE id = 2") == rights)
+r = patch("/family/members/1", {"role": "other"})
+check("свою роль владелец тоже меняет", r.status_code == 200 and r.json()["role"] == "other"
+      and r.json()["is_owner"] is True, r.text)
+r = patch("/family/members/2", {"role": "boss"})
+check("неизвестная роль → 400", r.status_code == 400 and r.json().get("field") == "role", r.text)
+r = patch("/family/members/3", {"role": "son"}, who="sasha2")
+check("не владелец роль не меняет → 403", r.status_code == 403, r.text)
 
 print(f"\n{'ПРОВАЛЕНО ' + str(len(failures)) if failures else 'ВСЁ ПРОШЛО'}")
 sys.exit(1 if failures else 0)

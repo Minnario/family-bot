@@ -804,7 +804,9 @@ CREATE TABLE app_settings (
         language IS NULL OR language IN ('en', 'ru', 'uk', 'fr', 'es', 'de')),
     CONSTRAINT app_theme_known CHECK (
         theme IN ('ostin', 'sky', 'matcha', 'lilac', 'mono', 'latte')),
-    CONSTRAINT app_week_start_known CHECK (week_start IN ('monday', 'sunday')),
+    -- Any day since migration 019.
+    CONSTRAINT app_week_start_known CHECK (
+        week_start IN ('monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday')),
     CONSTRAINT app_time_format_known CHECK (time_format IN ('24h', '12h')),
     CONSTRAINT app_leads_allowed CHECK (
         reminder_leads <@ ARRAY[0, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180]::SMALLINT[])

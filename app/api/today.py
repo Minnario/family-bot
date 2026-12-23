@@ -84,9 +84,27 @@ def family_now(fam: Dict[str, Any]) -> datetime:
     return _now(ZoneInfo(fam["timezone"]))
 
 
+def min_date(today: date) -> date:
+    """
+    First day the app shows: the 1st of the month three months back
+    (23.12.2026 -> 2026-09-01). Earlier days come back empty (owner, 23.12:
+    the calendar was full of dailies back to 2025, before the app existed).
+    """
+    m = today.month - 3
+    return date(today.year + (m <= 0) * -1, m + 12 if m <= 0 else m, 1)
+
+
+def _since(row: Dict[str, Any], tz: ZoneInfo) -> date:
+    """Day a daily or a weekday block was created, in the family's timezone."""
+    return row["created_at"].astimezone(tz).date()
+
+
 def days(family_id: int, d1: date, d2: date) -> List[Dict[str, Any]]:
     """[{date, items}] for every day d1..d2, empty days included."""
-    today = family_now(store.family(family_id)).date()
+    fam = store.family(family_id)
+    tz = ZoneInfo(fam["timezone"])
+    today = family_now(fam).date()
+    first = min_date(today)
     tasks = list(store.tasks_between(family_id, d1, d2, statuses=("pending", "done"))) + \
         cv.rule_tasks_after_window(d1, d2, today, family_id)
     dailies = [t for t in store.undated_tasks(family_id) if t["list"] == "daily"]
@@ -95,17 +113,25 @@ def days(family_id: int, d1: date, d2: date) -> List[Dict[str, Any]]:
     out = []
     d = d1
     while d <= d2:
-        # Dailies are on every day; done = marked on THAT day.
-        marked = marked_habits(d, family_id) if dailies else frozenset()
+        if d < first:
+            out.append({"date": d.isoformat(), "items": []})
+            d += timedelta(days=1)
+            continue
+        # Dailies and weekday blocks (school, sleep) only from the day they
+        # were created; done of a daily = marked on THAT day.
+        day_dailies = [t for t in dailies if _since(t, tz) <= d]
+        marked = marked_habits(d, family_id) if day_dailies else frozenset()
         # (minute, blocks before tasks at the same time, id): calendar_view's order.
         rows = []
         for b in cv.blocks_on(d, blocks):
+            if b["date"] is None and _since(b, tz) > d:
+                continue
             rows.append((cv._m(b["time_start"]), 0, b["id"], _block_item(b)))
         for t in tasks:
             if t["date"] == d:
                 rows.append((cv._minutes(t), 1, t.get("id") or 0,
                              task_item(t, t.get("status") == "done")))
-        for t in dailies:
+        for t in day_dailies:
             rows.append((cv._minutes(t), 1, t["id"], task_item(t, t["id"] in marked)))
         rows.sort(key=lambda r: r[:3])
         out.append({"date": d.isoformat(), "items": [r[3] for r in rows]})
@@ -114,10 +140,12 @@ def days(family_id: int, d1: date, d2: date) -> List[Dict[str, Any]]:
 
 
 def head(family_id: int) -> Tuple[Dict[str, Any], date]:
-    """now and timezone (the app counts Next and the countdown from them), and today."""
+    """now, timezone (the app counts Next and the countdown from them),
+    min_date (the first day with content), and today."""
     fam = store.family(family_id)
     now = family_now(fam)
-    return {"now": now.replace(microsecond=0).isoformat(), "timezone": fam["timezone"]}, now.date()
+    return {"now": now.replace(microsecond=0).isoformat(), "timezone": fam["timezone"],
+            "min_date": min_date(now.date()).isoformat()}, now.date()
 
 
 def build(family_id: int) -> Dict[str, Any]:

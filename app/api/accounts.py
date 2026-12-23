@@ -122,11 +122,11 @@ def rename_member(fid: int, mid: int, name: str) -> Optional[Row]:
 
 def update_member(fid: int, mid: int, fields: Dict[str, Any]) -> Optional[Row]:
     """
-    Email and rights. A changed email removes the member's app sign-in link:
+    Email, role and rights. A changed email removes the member's app sign-in link:
     the old address must not keep entering (owner, 23.12). Raises
     UniqueViolation if the email is taken in any family.
     """
-    sets = {k: v for k, v in fields.items() if k in RIGHTS or k == "email"}
+    sets = {k: v for k, v in fields.items() if k in RIGHTS or k in ("email", "role")}
     with connect() as c:
         old = c.execute("SELECT email FROM members WHERE id = %s AND family_id = %s",
                         (mid, fid)).fetchone()

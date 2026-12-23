@@ -110,6 +110,11 @@ sql("""INSERT INTO blocks (family_id, member_id, kind, weekdays, time_start, tim
 sql("""INSERT INTO tasks (family_id, title, list, date, time_mode, time_start, member_id)
        VALUES (2, 'Anna secret', 'scheduled', %s, 'exact', '11:00', 5)""", (DAY,))
 
+# Dailies and weekday blocks show from the day they were created; the test's
+# "today" is fixed, so their creation is pinned before it.
+sql("UPDATE tasks SET created_at = '2026-11-01 00:00+00'")
+sql("UPDATE blocks SET created_at = '2026-11-01 00:00+00'")
+
 r = get("vova")
 check("семья 1 → 200", r.status_code == 200, f"{r.status_code} {r.text}")
 items = r.json()["items"]

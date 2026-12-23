@@ -97,6 +97,11 @@ def marks(tid):
                (tid, DAY))[0]
 
 
+# Dailies and weekday blocks show from the day they were created; the test's
+# "today" is fixed, so their creation is pinned before it.
+sql("UPDATE tasks SET created_at = '2026-11-01 00:00+00'")
+sql("UPDATE blocks SET created_at = '2026-11-01 00:00+00'")
+
 print("\nAPI /items/…/done")
 
 # --- task: tick, repeat, undo, repeat undo

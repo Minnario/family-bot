@@ -182,10 +182,10 @@ fm = model(anthropic.APIConnectionError(request=REQ))
 r = post("перенеси стоматолога", "f1")
 check("модель недоступна → 503 agent_unavailable", r.status_code == 503
       and r.json() == {"error": "agent_unavailable"}, f"{r.status_code} {r.text}")
-fm = model(say("Перенёс."))
+fm = model(say("На какой день перенести?"))
 r = post("перенеси стоматолога", "f1")
 check("повтор с тем же client_id после сбоя → ответ", r.status_code == 200
-      and r.json()["reply"]["text"] == "Перенёс."
+      and r.json()["reply"]["text"] == "На какой день перенести?"
       and sql("SELECT count(*) FROM app_chat_messages WHERE client_id = 'f1'")[0] == 1, r.text)
 
 mid = sql("""INSERT INTO app_chat_messages (family_id, member_id, role, text, content, client_id, status)
