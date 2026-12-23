@@ -588,7 +588,8 @@ def group_agent_entry():
           m.calls and {t["family_id"] for t in agent_turns(VOVA_TG)} == {1}, r.text)
     m = SpyModel()
     r = L.handle_agent_message("что у нас завтра?", CHAT2, None, ANNA_TG, client=m)
-    check("Anna in her own family's group: answered", m.calls and r.text == "ok", r.text)
+    # Anna's first message: the introduction line comes first (code, 23.12).
+    check("Anna in her own family's group: answered", m.calls and r.text.endswith("ok"), r.text)
 
     print("\nConfirmation buttons ✅ in another family's chat")
     for fid, own_chat, user, other_chat in ((1, CHAT1, VOVA_TG, CHAT2), (2, CHAT2, ANNA_TG, CHAT1)):

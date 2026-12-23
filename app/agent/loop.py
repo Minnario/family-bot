@@ -398,6 +398,23 @@ FIRST_MESSAGE_NOTE = "This is the first message from this person to you."
 # The introduction line, to keep it when the code trims the reply.
 INTRO_NAME = re.compile(r"Ostin|Остин|Остін", re.IGNORECASE)
 
+# The same lines as in the prompt. agent_eval 23.12, №29: once in three
+# runs the model skipped the introduction on a first message; the code
+# makes sure of it (a mechanical rule, not the model's choice).
+INTRO_LINES = {"Ukrainian": "Привіт! Я Остін, ваш сімейний AI-помічник.",
+               "Russian": "Привет! Я Остин, ваш семейный AI-помощник.",
+               "English": "Hi! I'm Ostin, your family AI assistant."}
+
+
+def with_intro(text: str, user_content: Any) -> str:
+    """The first reply to a person starts with the introduction line."""
+    if INTRO_NAME.search(text.partition("\n")[0]):
+        return text
+    lang = reply_language(user_content) or ""
+    if lang not in INTRO_LINES:
+        lang = "Russian" if is_ru(text) else "English"
+    return f"{INTRO_LINES[lang]}\n{text}" if text else INTRO_LINES[lang]
+
 
 def _system(ctx: tools.Ctx, lang: Optional[str] = None,
             first: bool = False) -> List[Dict[str, Any]]:
@@ -644,6 +661,8 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
                     messages.append({"role": "user", "content": nudge})
                     continue
                 res.text = text or last_said
+                if first and res.text:
+                    res.text = with_intro(res.text, user_text)
                 break
             if text:
                 last_said = text

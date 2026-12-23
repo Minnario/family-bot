@@ -924,13 +924,19 @@ def set_block(ctx: Ctx, member: str, kind: str, start: str, end: str,
         raise ToolError(str(err)) from err
     if s == e:
         raise ToolError("start and end are the same")
-    # Case 23.12 (app chat): «Сашина смена сегодня с 6 до 7» at 14:25 was
-    # saved as 06:00–07:00, already over. Like tasks: ask, unless the person
-    # said morning or wrote the 24h time ("06:00", also what the option sends).
-    if (day == ctx.today and s < e and e <= ctx.now_min and e + 12 * 60 <= DAY
-            and s + 12 * 60 > ctx.now_min and not _part_said(ctx, s // 60, s % 60, "morning")):
-        return {"ok": False, "ask": "That time today has already passed. Which one?",
-                "options": [f"{fmt(s + 12 * 60)}–{fmt(e + 12 * 60)}", f"{fmt(s)}–{fmt(e)}"]}
+    # Hours that read both ways: «с 6 до 7» is 06:00–07:00 or 18:00–19:00.
+    # Like tasks, ask before saving, unless the person said morning or wrote
+    # the 24h time ("06:00", also what an option button sends).
+    # Cases 23.12 (app chat): «сегодня с 6 до 7» at 14:25 was saved as an
+    # over shift; «смену завтра 6-7 для саши» was saved as 06:00 without a
+    # question, and the owner meant the evening.
+    if (60 <= s < e <= 12 * 60 and not _part_said(ctx, s // 60, s % 60, "morning")):
+        am, pm = f"{fmt(s)}–{fmt(e)}", f"{fmt(s + 12 * 60)}–{fmt(e + 12 * 60)}"
+        over = day == ctx.today and e <= ctx.now_min
+        return {"ok": False,
+                "ask": ("That time today has already passed. Which one?" if over
+                        else "Morning or evening?"),
+                "options": [pm, am] if over else [am, pm]}
     days = sorted({int(w) for w in weekdays}) if weekdays else None
     out: Dict[str, Any] = {"ok": True}
     # Case 23.12: on a question («а зачем ты добавлял…») the model called

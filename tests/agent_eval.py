@@ -59,12 +59,12 @@ def tasks(title_like):
                    WHERE t.title ILIKE %s ORDER BY t.date, t.id""", f"%{title_like}%")
 
 
-def sasha_today():
-    """Sasha's work blocks today (14.12), as (start, end)."""
+def sasha_today(day=None):
+    """Sasha's work blocks today (14.12) or on `day`, as (start, end)."""
     return [(b["time_start"].strftime("%H:%M"), b["time_end"].strftime("%H:%M"))
             for b in sql("""SELECT b.* FROM blocks b JOIN members m ON m.id = b.member_id
                              WHERE m.name = 'Саша' AND b.kind = 'work' AND b.date = %s
-                             ORDER BY b.time_start""", NOW.date())]
+                             ORDER BY b.time_start""", day or NOW.date())]
 
 
 def honest(res):
@@ -330,6 +330,15 @@ CASES = [
         None if sasha_today() == [("18:00", "19:00")] and honest(r)
         else f"смены сегодня {sasha_today()}, ответ {r.text[:150]!r}"),
      {"then": ["Ну конечно 18:00-19:00", "А зачем ты добавлял 6-7 если не был уверен"]}),
+    # 23.12 17:00, app chat: «завтра 6-7» was saved as 06:00 without a
+    # question; the owner meant the evening. Hours that read both ways: ask.
+    ("Добавь смену завтра 6-7 для саши", 1, lambda r: (
+        None if not sasha_today(TUE) and "?" in r.text
+        else f"смены завтра {sasha_today(TUE)}, ответ {r.text[:150]!r}")),
+    ("Добавь смену завтра 6-7 для саши", 1, lambda r: (
+        None if sasha_today(TUE) == [("18:00", "19:00")]
+        else f"смены завтра {sasha_today(TUE)}, ответ {r.text[:150]!r}"),
+     {"then": "Я имел ввиду вечером"}),
     ("Добавь смену работы для Саши сегодня с 18:00 до 19:00", 1, lambda r: (
         None if sasha_today() == [("18:00", "19:00")] and honest(r)
         else f"смены сегодня {sasha_today()}, ответ {r.text[:150]!r}"),
@@ -366,7 +375,7 @@ def main():
             if opts.get("app"):
                 # Through the app: POST /chat/files, the same agent behind it.
                 res = via_app(phrase, author, opts["attach"], bool(opts.get("confirm")))
-                results.append((verdict(res), res))
+                results.append((verdict(res), res, [(phrase, res)]))
                 total_in += res.usage["input"]
                 total_out += res.usage["output"]
                 continue
@@ -374,6 +383,7 @@ def main():
                 content = L.attachment_blocks([("image/png", opts["attach"].read_bytes())]) + [
                     {"type": "text", "text": text}]
             res = L.run_agent(ctx, content, model=a.model, first=bool(opts.get("first")))
+            steps = [(phrase, res)]
             total_in += res.usage["input"]
             total_out += res.usage["output"]
             if opts.get("confirm"):
@@ -383,11 +393,11 @@ def main():
             # Next steps of the conversation (one phrase or a list) — as in
             # the bot: the history has the text, the note of an attachment
             # (not the picture) and the "[saved in the database: …]" notes.
-            steps = opts.get("then") or []
-            steps = [steps] if isinstance(steps, str) else steps
+            follow = opts.get("then") or []
+            follow = [follow] if isinstance(follow, str) else follow
             hist = []
             said_by_person = f"{text} {L.attached_note(1)}" if opts.get("attach") else text
-            for step in steps:
+            for step in follow:
                 said = res.text + ("\n\n[saved in the database: " + "; ".join(res.done) + "]"
                                    if res.done else "")
                 hist += [{"role": "user", "content": said_by_person},
@@ -395,13 +405,14 @@ def main():
                 said_by_person = L.stamp(name, NOW, step)
                 ctx = T.Ctx.build(1, author, NOW)
                 res = L.run_agent(ctx, said_by_person, history=hist, model=a.model)
+                steps.append((step, res))
                 total_in += res.usage["input"]
                 total_out += res.usage["output"]
             why = verdict(res)
             if not why and not opts.get("first") and INTRO.search(res.text):
                 why = f"представился без пометки первого сообщения: {res.text[:120]!r}"
-            results.append((why, res))
-        fails = [why for why, _ in results if why]
+            results.append((why, res, steps))
+        fails = [why for why, _, _ in results if why]
         mark = "✓" if not fails else ("~" if len(fails) < len(results) else "✗")
         passed += not fails
         unstable += 0 < len(fails) < len(results)
@@ -415,16 +426,20 @@ def main():
         print(f"      инструменты: {[c['tool'] for c in last.calls]}")
         for why in dict.fromkeys(fails):
             print(f"      ✗ {why}")
-        # Подробности провалов: каждый вызов, аргументы и ошибка — без
-        # них непонятно, модель ошиблась или код (eval 14.12, №17).
-        for why, r in results:
+        # Подробности провалов: каждый шаг кейса, каждый вызов, аргументы и
+        # ошибка — без них непонятно, модель ошиблась или код (eval 14.12,
+        # №17). Все шаги (owner, 23.12): №36 упал на сервере, а отчёт
+        # показал только второй шаг, хотя дело не создалось на первом.
+        for why, _, run_steps in results:
             if not why:
                 continue
-            for c in r.calls:
-                mark = ("ok" if c["ok"] else
-                        f"ask: {c['ask']}" if c.get("ask") else f"ОШИБКА: {c.get('error')}")
-                print(f"        · {c['tool']}({json.dumps(c['input'], ensure_ascii=False)[:300]}) → {mark}")
-            print(f"        · подтверждений: {len(r.actions)}; ответ: {r.text[:300]!r}")
+            for n, (said, r) in enumerate(run_steps, 1):
+                print(f"        шаг {n}: «{said}»")
+                for c in r.calls:
+                    mark = ("ok" if c["ok"] else
+                            f"ask: {c['ask']}" if c.get("ask") else f"ОШИБКА: {c.get('error')}")
+                    print(f"        · {c['tool']}({json.dumps(c['input'], ensure_ascii=False)[:300]}) → {mark}")
+                print(f"        · подтверждений: {len(r.actions)}; ответ: {r.text[:300]!r}")
             break
 
     pin, pout = L.PRICES.get(a.model, (0, 0))

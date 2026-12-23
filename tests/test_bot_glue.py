@@ -157,7 +157,8 @@ async def main():
     Script.queue = [call("create_series", title="гейлик", weekdays=[2], member="Глеб", hour=18),
                     say("Готово.")]
     replies, _ = await message("Глебу гейлик по средам в 6", 555, b)
-    check("агент ответил HTML-текстом", replies[0].text == "Готово." and replies[0].parse_mode == "HTML",
+    # Vova's first message to the agent: the code puts the introduction first.
+    check("агент ответил HTML-текстом", replies[0].text.endswith("Готово.") and replies[0].parse_mode == "HTML",
           replies)
     with connect() as c:
         tpl = c.execute("SELECT id FROM task_templates").fetchone()["id"]

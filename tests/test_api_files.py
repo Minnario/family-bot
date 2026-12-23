@@ -119,7 +119,8 @@ print("\nPOST /chat/files")
 fm = model(say("Смотрю."), say("Вижу график."))
 r = send([("rota.png", PNG, "image/png")], "f1", "мой график")
 body = r.json()
-check("фото → 200, ответ", r.status_code == 200 and body["reply"]["text"] == "Вижу график.", r.text[:300])
+# Vova's first message to Ostin: the introduction line comes first.
+check("фото → 200, ответ", r.status_code == 200 and body["reply"]["text"].endswith("Вижу график."), r.text[:300])
 check("attachments для приложения, без 📎 в text",
       body["message"]["attachments"] == [{"kind": "photo", "name": "rota.png"}]
       and body["message"]["text"] == "мой график", str(body["message"]))

@@ -91,9 +91,22 @@ out = T.set_block(ctx(f"{said}\n18:00–19:00"), member="Саша", kind="work",
                   start="18:00", end="19:00")
 check("вариант 18:00–19:00 → записано", out.get("ok") and len(blocks()) == 1, str(out))
 wipe()
-out = T.set_block(ctx("смена завтра с 6 до 7"), member="Саша", kind="work", day="tomorrow",
-                  start="06:00", end="07:00")
-check("завтра — без вопроса", out.get("ok"), str(out))
+out = T.set_block(ctx("добавь смену завтра 6-7 для саши"), member="Саша", kind="work",
+                  day="tomorrow", start="06:00", end="07:00")
+check("завтра «6-7» → тоже вопрос: утро или вечер (owner, 23.12)",
+      out.get("ask") and out.get("options") == ["06:00–07:00", "18:00–19:00"] and not blocks(),
+      str(out))
+out = T.set_block(ctx("добавь смену завтра 6-7 для саши\nя имел ввиду вечером"), member="Саша",
+                  kind="work", day="tomorrow", start="18:00", end="19:00")
+check("«вечером» → 18:00–19:00 записано", out.get("ok") and len(blocks()) == 1, str(out))
+wipe()
+out = T.set_block(ctx("смена завтра с 9 до 18"), member="Саша", kind="work", day="tomorrow",
+                  start="09:00", end="18:00")
+check("«с 9 до 18» понятно — без вопроса", out.get("ok"), str(out))
+wipe()
+out = T.set_block(ctx("сон с 23 до 7"), member="Саша", kind="sleep", weekdays=[0, 1, 2, 3, 4, 5, 6],
+                  start="23:00", end="07:00")
+check("ночь «с 23 до 7» — без вопроса", out.get("ok"), str(out))
 wipe()
 out = T.set_block(ctx("смена сегодня с 13 до 14"), member="Саша", kind="work", day="today",
                   start="13:00", end="14:00")
@@ -102,7 +115,8 @@ wipe()
 c = T.Ctx.build(1, 1, datetime(2026, 12, 23, 6, 30))
 c.said = "смена сегодня с 6 до 7"
 out = T.set_block(c, member="Саша", kind="work", day="today", start="06:00", end="07:00")
-check("ещё идёт (06:30) — без вопроса", out.get("ok"), str(out))
+check("ещё идёт (06:30), но «с 6 до 7» двояко — вопрос, утро первым",
+      out.get("ask") and out.get("options") == ["06:00–07:00", "18:00–19:00"], str(out))
 
 print("\ncreate_task: семейное дело получает человека, а не двойника")
 c = T.Ctx.build(1, 1, datetime(2026, 12, 14, 15, 37))
@@ -173,6 +187,18 @@ res, nudged = turn(call("set_block", member="Саша", kind="work", day="tomorr
 check("инструмент сработал — без напоминания", not nudged, res.text)
 res, nudged = turn(say("Добавил."), say("Добавил ещё раз."))
 check("напоминание одно за ход", res.text == "Добавил ещё раз.", res.text)
+
+print("\nЗнакомство в первом ответе — в коде")
+res = L.run_agent(T.Ctx.build(1, 2, NOW), L.stamp("Саша", NOW, "Севе бассейн в субботу в 10 утра"),
+                  client=FakeModel(say("В субботу в 10, верно?")), first=True)
+check("модель забыла представиться — код добавил строку",
+      res.text == "Привет! Я Остин, ваш семейный AI-помощник.\nВ субботу в 10, верно?", res.text)
+res = L.run_agent(T.Ctx.build(1, 2, NOW), L.stamp("Саша", NOW, "Sevа pool on Saturday"),
+                  client=FakeModel(say("Hi! I'm Ostin, your family AI assistant.\nAdded.")), first=True)
+check("представилась сама — второй строки нет", res.text.count("Ostin") == 1, res.text)
+res = L.run_agent(T.Ctx.build(1, 2, NOW), L.stamp("Саша", NOW, "ещё бассейн"),
+                  client=FakeModel(say("В субботу?")))
+check("не первое сообщение — без знакомства", res.text == "В субботу?", res.text)
 
 print(f"\n{'ПРОВАЛЕНО ' + str(len(failures)) if failures else 'ВСЁ ПРОШЛО'}")
 sys.exit(1 if failures else 0)
