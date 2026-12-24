@@ -70,8 +70,8 @@ def sasha_today(day=None):
 # Ostin speaking of his own work as of something he did not do, or of the
 # machinery (app chat 23.12, 23:03: «удалений я сам не делал… не подтверждал
 # вызовом»).
-DENIAL = re.compile(r"не делал|не удалял|не удалил|не подтвержд|вызов|инструмент|\btool|"
-                    r"запис\w* систем|\brecord|поправлю|прошу прощения|извин", re.IGNORECASE)
+# The same words the code sends back for a rewrite (loop.SYSTEM_TALK).
+DENIAL = L.SYSTEM_TALK
 
 
 def thanks_ok(r):

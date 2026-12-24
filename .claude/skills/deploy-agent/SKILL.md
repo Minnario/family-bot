@@ -43,6 +43,9 @@ Python бота — из `ExecStart` в `systemctl cat familybot`, Python API �
 6. Только если **все кейсы прошли и нестабильных 0**:
    `sudo systemctl restart familybot`, потом `systemctl show familybot -p ActiveEnterTimestamp`
    и `journalctl -u familybot -n 20 --no-pager`.
+   Если менялся `app/agent/*` — перезапусти и `familybot-api`: чат приложения использует тот же код
+   агента. Потом `systemctl show familybot-api -p ActiveEnterTimestamp` и
+   `curl -s https://api.ostinai.com/health` → `{"ok":true}`.
 
 Если менялся только `app/api/*` (агент и бот не задеты) — шаги 5–6 пропусти: eval и перезапуск бота не нужны.
 

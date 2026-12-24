@@ -545,6 +545,37 @@ NUDGE_CLAIM = (
     "it is right: keep it as it is, and do not write \"in this answer\" or deny them. "
     "Otherwise correct your answer: say only what is already there, and change nothing.")
 
+NUDGE_SYSTEM_TALK = (
+    "(system) Rewrite your answer, short: no words about tools, calls or system records, "
+    "and no apologies or admitted mistakes for what did not happen. Say plainly what is in "
+    "the calendar and what was done.")
+
+# Words about the machinery, apologies, denials of own work. Case
+# agent_eval 24.12, №34: to «А зачем ты добавлял 6-7» the reply ended
+# with «Ошибка в моём ответе: «Добавил смену» я написал до того, как
+# инструмент подтвердил результат» — a mistake that never happened.
+# tests/agent_eval.py checks replies with the same pattern.
+SYSTEM_TALK = re.compile(
+    r"не делал|не удалял|не удалил|не подтвержд|вызов|инструмент|\btool|"
+    r"запис\w* систем|\brecord|поправлю|прошу прощения|извин", re.IGNORECASE)
+
+
+def system_talk(ctx: "tools.Ctx", text: str, said: str) -> bool:
+    """
+    The reply has SYSTEM_TALK words that are not the person's own and not
+    from a task title («вызов сантехника» is a task, not machinery).
+    """
+    said = (said or "").lower()
+    for m in SYSTEM_TALK.finditer(text or ""):
+        word = m.group(0).lower()
+        if word in said:
+            continue
+        if store.title_mentions(ctx.family_id, word.strip()):
+            continue
+        return True
+    return False
+
+
 # "Added / moved / deleted…" said as done. Case 23.12 (app chat): the
 # reply «Теперь смена Саши добавлена» is only true if a tool did it.
 CHANGE_CLAIM = re.compile(
@@ -727,6 +758,7 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
     # нужен только как запас, если финальный пуст.
     last_said = ""
     nudged = False
+    rewritten = False
     has_attachment = isinstance(user_text, list) and any(
         isinstance(b, dict) and b.get("type") in ("image", "document") for b in user_text)
     # Changing tools refuse in a turn with a file (tools.run_tool, point 7).
@@ -762,9 +794,14 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
             # were found without tool_result blocks» после напоминания).
             if not uses:
                 nudge = None if nudged else _nudge(res, text, has_attachment, current)
+                # Talk about tools or an apology for nothing: one rewrite per
+                # turn, separate from the nudges above (SYSTEM_TALK).
+                if (not nudge and not rewritten and text
+                        and system_talk(ctx, text, current)):
+                    nudge, rewritten = NUDGE_SYSTEM_TALK, True
                 if nudge and res.rounds <= MAX_TOOL_ROUNDS:
                     # Один раз возвращаем модели напоминание — и она доделывает.
-                    nudged = True
+                    nudged = nudged or nudge != NUDGE_SYSTEM_TALK
                     messages.append({"role": "assistant", "content": resp.content})
                     messages.append({"role": "user", "content": nudge})
                     continue

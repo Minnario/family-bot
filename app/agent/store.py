@@ -181,6 +181,16 @@ def set_urgent(fid: int, tid: int, urgent: bool) -> Optional[int]:
         return row["id"] if row else None
 
 
+def title_mentions(fid: int, word: str) -> bool:
+    """Some task or weekly-rule title of the family has `word` in it (any case)."""
+    pat = "%" + word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    with connect() as c:
+        return c.execute(
+            "SELECT (EXISTS (SELECT 1 FROM tasks WHERE family_id = %s AND title ILIKE %s)"
+            " OR EXISTS (SELECT 1 FROM task_templates WHERE family_id = %s AND title ILIKE %s))"
+            " AS hit", (fid, pat, fid, pat)).fetchone()["hit"]
+
+
 def find_tasks(fid: int, query: str, today: date, limit: int = 10) -> List[Row]:
     """
     Открытые дела по словам из названия.
