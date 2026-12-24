@@ -273,7 +273,10 @@ DAYTIME_PLACE = re.compile(
 # shift at the clinic is any time), and a school meeting is often in the
 # evening («родительское собрание в 7»).
 DAYTIME_NOT = re.compile(
-    r"\b(?:смен|змін|shift|schicht|собрани|збор|meeting|elternabend|réunion|reunion|reunión)",
+    r"\b(?:смен|змін|shift|schicht|собрани|збор|meeting|elternabend|réunion|reunion|reunión"
+    r"|после\s+(?:школ|садик|детсад|детск\w*\s+сад|ясл)"
+    r"|після\s+(?:школ|садоч|садк|дитсад|дитяч\w*\s+сад)"
+    r"|after\s+(?:the\s+)?(?:school|nursery|daycare|kindergarten|pre-?school))",
     re.IGNORECASE)
 
 
@@ -286,7 +289,14 @@ def _clock(ctx: Ctx, hour: int, minute: int, part: Optional[str],
            title: Optional[str] = None) -> Dict[str, Any]:
     if part and not _part_said(ctx, hour, minute, part):
         part = None
-    if part is None and _daytime_place(title) and not _said_24h(ctx, int(hour), int(minute or 0)):
+    # An evening or night word anywhere in the message: the rule steps
+    # aside and the usual question comes (review 24.12: «врач в 7 вечера»
+    # with part_of_day dropped by the model must not become 07:00).
+    late = ctx.said is not None and (
+        any(w in f" {ctx.said.lower()} " for w in PART_WORDS["evening"] + PART_WORDS["night"])
+        or PM.search(ctx.said.lower()) is not None)
+    if (part is None and not late and _daytime_place(title)
+            and not _said_24h(ctx, int(hour), int(minute or 0))):
         h = int(hour)
         # The model may turn «врач в 7» into 19 itself: the person wrote 7.
         if 13 <= h <= 23 and _evening_guessed(ctx, h):

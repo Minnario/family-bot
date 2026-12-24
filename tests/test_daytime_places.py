@@ -65,6 +65,18 @@ check("«врач в 7», the model passed 19 itself → 07:00",
       task_time("врач в 7", "врач", 19) == "07:00")
 check("«врач в 7 вечера» → 19:00: a part of day said wins",
       task_time("врач в 7 вечера", "врач", 7, part_of_day="evening") == "19:00")
+check("«врач в 7 вечера», the model dropped part_of_day → as before (19:00), not 07:00",
+      task_time("врач в 7 вечера", "врач", 7) == task_time("зарядка в 7 вечера", "зарядка", 7)
+      == "19:00")
+check("«врач в 9, вечером тренировка»: an evening word → the usual question for 9",
+      task_time("врач в 9, вечером тренировка", "врач", 9) == ("ask", ["09:00", "21:00"]))
+check("«футбол после школы в 7» is not a school: as before",
+      task_time("футбол после школы в 7", "футбол после школы", 7)
+      == task_time("футбол в 7", "футбол", 7))
+check("«после детсада / яслей», «after (the) kindergarten» are not places either",
+      not any(T._daytime_place(x) for x in ("кружок после детсада", "футбол после детского сада",
+                                             "после яслей", "after kindergarten",
+                                             "after the school", "після садочка")))
 check("«врач в 19» → 19:00: a 24-hour time is kept",
       task_time("врач в 19", "врач", 19) == "19:00")
 check("«в школу к 8» in English and other languages: Doctor / Kita / école",

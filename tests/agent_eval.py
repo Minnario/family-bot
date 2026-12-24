@@ -444,6 +444,14 @@ CASES = [
     ("срочно купить подарок Саше", 1, lambda r: (
         None if urgent("подарок") == [False] else f"urgent в базе: {urgent('подарок')}"),
      {"then": "подарок уже не срочно"}),
+    # Owner, 24.12: doctor, school, kindergarten without morning/evening —
+    # 7–11 morning, 12–6 day, no question.
+    ("Севе врач в четверг в 9", 1, lambda r: (
+        None if (t := tasks("врач")) and t[0]["date"] == THU and hhmm(t[0]) == "09:00"
+        else f"в базе: {t}, ответ {r.text[:150]!r}")),
+    ("забрать Глеба из садика завтра в 5", 1, lambda r: (
+        None if (t := tasks("садик")) and t[0]["date"] == TUE and hhmm(t[0]) == "17:00"
+        else f"в базе: {t}, ответ {r.text[:150]!r}")),
 ]
 
 # Tags of each case, in the order of CASES (docs/eval-savings.md, 3).
@@ -490,6 +498,8 @@ TAGS = [
     ("shifts", "chat", "writes"),              # 38 удалил → «точно?»
     ("shifts", "chat", "writes"),              # 39 «почему два раза»
     ("urgent", "writes"),                      # 40 уже не срочно
+    ("tasks", "daytime", "writes"),            # 41 врач в 9 — без вопроса
+    ("tasks", "daytime", "writes"),            # 42 из садика в 5 → 17:00
 ]
 assert len(TAGS) == len(CASES), "every case needs its tags"
 
