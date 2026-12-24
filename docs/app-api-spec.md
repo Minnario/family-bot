@@ -85,8 +85,11 @@ D. Chat
 - One chat turn per family at a time: a second one waits. Chat turns have their own threads.
 - Limits (`app/api/limits.py`, counted in the database): per member 20 messages an hour, 100 a
   day, one running turn; per family 200 a day; all new families (with a trial) together
-  `APP_AI_NEW_FAMILIES_PER_DAY` a day (default 200; the owner's family is not counted). Over a limit: 429 `rate_limited` with
-  `retry_after` (seconds, also the `Retry-After` header); the message is not saved.
+  `APP_AI_NEW_FAMILIES_PER_DAY` a day (default 200; the owner's family is not counted), and one
+  family on trial at most `APP_AI_TRIAL_FAMILY_PER_DAY` a day (default 40). Over a limit: 429
+  `rate_limited` with `retry_after` (seconds, also the `Retry-After` header); the message is not saved.
+  A resend of a failed message (same `client_id`) runs the model again and counts once more
+  (a message with files: 3 again); over a limit it is 429 too and stays failed.
 - `/calendar`: `to` at most two years ahead (400 `bad_range`).
 - FastAPI's own validation errors are 422 `{"error": "bad_request", "field"}`.
 
@@ -135,8 +138,8 @@ D. Chat
   cancelled, not the sign-in (name taken meanwhile → 409 `name_taken`; later → 404). Admin status
   and the Telegram link come back too (Telegram only if still free).
 - Families without a Telegram chat: digests and reminders are not sent (nothing fails), their
-  series are expanded. Digests and reminders go only to a family's Telegram group (no push yet),
-  so `can_see_all` changes nothing there for now.
+  series are expanded (by `app/jobs.py`, which runs without the bot). Telegram digests and
+  reminders go only to a family's Telegram group; push to phones: Part G.
 
 ## Part F. Invitations (stage 3, part B points 1–6; docs/app-signup.md)
 - Who enters by an address alone: since migration 024 only addresses that were there before
@@ -152,12 +155,13 @@ D. Chat
   in → 409 `already_joined`; address in this or another family → 409 `email_taken` (nothing
   moves); more than 10 a day per family → 429 `invite_limit` with `retry_after`; no mail key
   (`RESEND_API_KEY`) → 503 `mail_off` and nothing is created; the provider refused → 503
-  `mail_failed` and nothing stays. Letter in the inviter's app language (en, ru, uk; else English),
+  `mail_failed` and nothing stays (the invitation is saved first, the letter sent after the
+  commit; a failed letter deletes it and gives back the old invitation and the member's email). Letter in the inviter's app language (en, ru, uk; else English),
   no tracking.
 - `DELETE /family/members/{id}/invitation` (admins) → the member. A changed email, access taken
   away, a move to child or a removal cancel the invitation too.
 - `POST /invitations/preview {token}`, no sign-in: `{family_name, inviter_name, member_name, email,
-  has_account}`. `has_account`: this address already signed in to Ostin (sign in, not create a
+  relation, is_admin, has_account}` (relation and is_admin: the person card of the join page). `has_account`: this address already signed in to Ostin (sign in, not create a
   password) — only the holder of a valid token learns it. Any bad token (wrong, used, cancelled,
   expired, member removed, not a string) → 404 `bad_invitation`. 20 an hour per caller address
   (behind Caddy: the last `X-Forwarded-For`) → 429 `rate_limited`.
@@ -168,3 +172,61 @@ D. Chat
   repeat by the same account → the same answer. `{}` instead of a token: for a verified address
   in state `invited` (signed up in the app without opening the letter); nothing to accept → 404
   `bad_invitation`.
+- A closed family's invitations are cancelled; preview and accept of them → 404 `bad_invitation`.
+
+### The join page (part B, point 7)
+- Static files `web/join/`, served by Caddy at `https://join.ostinai.com/#<token>` from `/srv/join`
+  with `config.js` (from `config.example.js`: API base, Firebase Web API key, `openAppUrl`).
+- No Firebase script: sign-up, sign-in and the reset letter through the Firebase Auth REST API
+  (`identitytoolkit.googleapis.com`). CSP: `script-src 'self'`, nothing inline, `connect-src` only
+  the API and Firebase Auth, no frames. The token is taken out of the address bar. Texts in en, ru,
+  uk, fr, es, de from the browser. Password rules as in the app. Google and Apple hidden for now.
+- CORS: only `JOIN_ORIGIN` (default `https://join.ostinai.com`), only `POST /invitations/preview`
+  and `POST /invitations/accept`, headers `authorization, content-type`. Every other route sends
+  no CORS header to anyone.
+
+## Part G. Push notifications (night 24.12)
+- `POST /devices {token, platform, language?}` → `{ok: true}`. `token`: an Expo push token
+  (`ExponentPushToken[…]` / `ExpoPushToken[…]`, else 400 `bad_token`), `platform` ios | android
+  (400 `bad_platform`), `language` one of the six or null (400 `bad_language`). A token belongs to
+  the account that registered it last; at most 10 per account (the oldest go).
+- `DELETE /devices {token}` → `{ok: true}`: only a token of this account; the same answer if it
+  was not there.
+- A device goes when its account goes (member removed, email changed, `DELETE /account`) and when
+  the member loses the app (`can_use_app` off).
+- Sending: `app/jobs.py` (service `familybot-jobs`), only with `APP_PUSH=on`. Who: not removed,
+  `can_get_reminders`, the app (owner or `can_use_app`), `notifications_on` in the app settings,
+  a phone, the family not closed. What: only own and family items (nobody named), never someone
+  else's, never done tasks or habits ticked that day.
+- When: the bot's reminder stages (the item's own list → the person's app `reminder_leads` for
+  items with one time → the bot's rule: the person's, the family's, default 60/10/0, items with a
+  span and shifts 60); morning summary at the person's `morning_summary_time` (if the settings row
+  exists and it is on), else the family's digest time; evening summary at the family's time, only
+  open items; afternoon (12:00) and evening (17:00) for items without a clock time. Nothing in
+  quiet hours (the family's, else 23:00–08:00, plus the person's own); a stage in quiet hours comes
+  once the evening before, 30 minutes before they start ("Tomorrow at 07:00"). Empty summaries are
+  not sent.
+- Once: every notification is a row of `push_outbox`, unique per person and key, written before
+  sending; never sent more than 15 minutes late. Expo receipts read after 15 minutes;
+  `DeviceNotRegistered` removes the token.
+- Message: `title` the item's title (a shift without one: its kind), `body` time and lead
+  ("16:00 · in 1 h"), in the app language of the person (else the phone's, else English), 12h or
+  24h as set. `data`: `{type: reminder|eve|morning|evening|daypart, screen: "item", item_kind:
+  event|task|block, item_id, date}` for an item, `{type, screen: "today"}` for a summary.
+
+## Part H. Deleting an account or a family (night 24.12)
+- `DELETE /account` → `{ok: true}`: a member who is not the owner loses the sign-in, the email and
+  the phones; the person stays in the family without sign-in. The owner → 409
+  `owner_must_choose`. Works in a closed family too. The Firebase account the app deletes itself.
+- `POST /family/owner {member_id}` (owner) → the `/me` body of the old owner, now an admin. The
+  new owner must be an adult admin who has joined: 409 `not_admin` / `not_joined` (`field`
+  member_id), 404 `not_found` for another family's id, 403 `forbidden` for anyone but the owner.
+- `DELETE /family {confirm: "<family name>"}` (owner; spaces around ignored) → `{closed: true,
+  closed_at, restore_until, can_restore}`. Wrong name → 400 `bad_value` `confirm`. At once: every
+  route of everybody in the family → 403 `family_closed` (except `DELETE /account` and
+  `POST /family/restore`), the chat with Ostin stops, invitations are cancelled, no reminder,
+  digest, push or series; the Telegram bot treats its chats as unknown.
+- `GET /account` of a member of a closed family: `family_closed: {closed: true, closed_at,
+  restore_until, can_restore}`.
+- `POST /family/restore` (owner of a closed family) → the `/me` body; an open family → the same;
+  after 30 days → 410 `too_late`. After 30 days `app/jobs.py` deletes the family and all its rows.
