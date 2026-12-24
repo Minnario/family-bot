@@ -789,7 +789,8 @@ def delete_template(template_id: int, *, family_id: int) -> Optional[Dict[str, A
 EXPAND_DAYS = 14
 
 
-def expand_templates(start: date, days: int = EXPAND_DAYS) -> int:
+def expand_templates(start: date, days: int = EXPAND_DAYS,
+                     family_id: Optional[int] = None) -> int:
     """
     Разворачивает действующие правила в задачи на `days` дней вперёд,
     начиная с `start`. Возвращает число созданных задач.
@@ -809,6 +810,11 @@ def expand_templates(start: date, days: int = EXPAND_DAYS) -> int:
     Семья и участник копируются из правила явно. Без этого их дописал
     бы триггер sync_owner() по assignee, а у общего дела другой семьи
     assignee пуст — и дело ушло бы семье №1.
+
+    family_id: only this family (app/jobs.py goes family by family, so a
+    bad row in one never stops the others). None: all families, as the
+    bot does. Both may run at the same moment: the unique index on
+    (template_id, series_day) lets only one insert win, the other skips.
     """
     until = start + timedelta(days=days - 1)
     with connect() as conn:
@@ -832,10 +838,11 @@ def expand_templates(start: date, days: int = EXPAND_DAYS) -> int:
                    -- a series with a period (migration 013) stays inside it
                    AND (tt.start_date IS NULL OR d::date >= tt.start_date)
                    AND (tt.end_date IS NULL OR d::date <= tt.end_date)
+                   AND (%(fid)s::int IS NULL OR tt.family_id = %(fid)s::int)
                 -- series_day, not date (migration 023): a task moved to another
                 -- day still holds its series day, so it is not made again.
                 ON CONFLICT (template_id, series_day) DO NOTHING
-            """, {"start": start, "until": until})
+            """, {"start": start, "until": until, "fid": family_id})
             return cur.rowcount
 
 

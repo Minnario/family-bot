@@ -1,0 +1,144 @@
+"""
+Jobs the app needs without the Telegram bot (night 24.12, step 1).
+
+Telegram will be switched off, and with it the bot's JobQueue
+(scheduler.register_jobs). This small process does the work the app
+depends on, on its own (deploy/familybot-jobs.service):
+
+  * expands the weekly series of every family: at start and every day
+    at EXPAND_AT;
+  * the app's push notifications every minute (app/push.py), only with
+    APP_PUSH=on in .env.
+
+Next to the running bot it is harmless: the bot expands too, and the
+unique index (template_id, series_day) lets only one insert of a day
+win (tests/test_jobs.py runs both at once). The bot sends to Telegram,
+this process to phones: no message is sent twice by the two.
+
+A failure in one family never stops the others: every family is its own
+call in its own transaction. A restart loses nothing: expansion runs
+again at start (idempotent), push keeps its state in the database
+(push_outbox), never in memory.
+
+    cd app && python3 jobs.py            # the loop, as the service runs it
+    cd app && python3 jobs.py expand     # one expansion, then exit
+"""
+
+import logging
+import os
+import signal
+import sys
+import time
+from datetime import date, datetime, time, timezone
+from pathlib import Path
+from typing import Callable, Dict, List, Optional
+
+from dotenv import load_dotenv
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+ROOT = Path(__file__).parent.parent
+load_dotenv(ROOT / ".env")
+
+import db  # noqa: E402
+from parser import TZ  # noqa: E402
+
+log = logging.getLogger("jobs")
+
+# The same hour as the bot's nightly expansion (scheduler.EXPAND_AT): the
+# tasks of today exist before the first morning digest. Not imported:
+# scheduler pulls in the Telegram library, this process needs none.
+EXPAND_AT = time(3, 30)
+
+TICK_S = 60
+
+
+def family_ids() -> List[int]:
+    """Families whose series are expanded and who may get push (closed ones not)."""
+    with db.connect() as c:
+        return [r["id"] for r in c.execute(
+            "SELECT id FROM families ORDER BY id").fetchall()]
+
+
+def expand_all(today: date) -> Dict[int, int]:
+    """
+    Expand the series of every family from today, one family at a time.
+    Returns family id -> tasks created; a family that failed is logged
+    and missing from the result, the next ones still run.
+    """
+    made: Dict[int, int] = {}
+    for fid in family_ids():
+        try:
+            made[fid] = db.expand_templates(today, db.EXPAND_DAYS, family_id=fid)
+        except Exception:
+            log.exception("series of family %s not expanded", fid)
+    total = sum(made.values())
+    if total:
+        log.info("series expanded: %d tasks", total)
+    return made
+
+
+def push_on() -> bool:
+    return os.environ.get("APP_PUSH", "").strip().lower() in ("on", "1", "true", "yes")
+
+
+class Runner:
+    """
+    One tick a minute. The only state in memory is the day of the last
+    expansion: after a restart it is None, so the first tick expands.
+    """
+
+    def __init__(self, push: Optional[Callable[[datetime], None]] = None) -> None:
+        self.expanded: Optional[date] = None
+        self.push = push
+
+    def tick(self, now_utc: Optional[datetime] = None) -> None:
+        now_utc = now_utc or datetime.now(timezone.utc)
+        local = now_utc.astimezone(TZ)
+        if self.expanded is None or (local.date() != self.expanded
+                                     and local.time() >= EXPAND_AT):
+            expand_all(local.date())
+            self.expanded = local.date()
+        if self.push is not None:
+            try:
+                self.push(now_utc)
+            except Exception:
+                log.exception("push tick failed")
+
+
+def _push_tick() -> Optional[Callable[[datetime], None]]:
+    if not push_on():
+        log.info("push is off (APP_PUSH)")
+        return None
+    import push
+    return push.tick
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s %(message)s")
+    # httpx and requests log full URLs; nothing secret there, but quiet.
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+    if len(sys.argv) > 1 and sys.argv[1] == "expand":
+        print(expand_all(datetime.now(TZ).date()))
+        return
+    stop = {"now": False}
+
+    def on_term(*_):
+        stop["now"] = True
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+    runner = Runner(_push_tick())
+    log.info("jobs started: series at start and at %s, push %s",
+             EXPAND_AT.strftime("%H:%M"), "on" if runner.push else "off")
+    while not stop["now"]:
+        runner.tick()
+        # Sleep to the next tick in small steps, so SIGTERM ends at once.
+        end = time.monotonic() + TICK_S
+        while not stop["now"] and time.monotonic() < end:
+            time.sleep(1)
+    log.info("jobs stopped")
+
+
+if __name__ == "__main__":
+    main()

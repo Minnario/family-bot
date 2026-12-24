@@ -1,0 +1,29 @@
+# Background jobs of the app (app/jobs.py): series expansion and push
+# notifications. Installed on the server as
+# /etc/systemd/system/familybot-jobs.service. Separate from the bot
+# (familybot) and the API (familybot-api): Telegram can be switched off
+# without the app losing its series or its notifications.
+
+[Unit]
+Description=Family Assistant background jobs
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=opc
+WorkingDirectory=/home/opc/family-bot/app
+ExecStart=/usr/bin/python3 jobs.py
+Restart=always
+RestartSec=10
+# SIGTERM ends the loop between ticks (jobs.py).
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# Writes no files, like the API.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
