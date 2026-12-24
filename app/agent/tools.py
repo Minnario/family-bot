@@ -196,6 +196,11 @@ def _part_said(ctx: Ctx, hour: int, minute: int, part: str) -> bool:
     return r.status == "ok" and fmt(r.minutes) in text
 
 
+# «с 2 до 5 дня», «после обеда»: the afternoon said. Whole words, not
+# PART_WORDS["afternoon"]: its «дня» is inside «сегодня».
+AFTERNOON_WORD = re.compile(r"\b(дня|дн[её]м|вдень|обед\w*|afternoon)\b", re.IGNORECASE)
+
+
 def _evening_guessed(ctx: Ctx, hour: int) -> bool:
     """
     The model passed `hour` (13–23) but the person wrote only its 12-hour
@@ -205,8 +210,8 @@ def _evening_guessed(ctx: Ctx, hour: int) -> bool:
     if ctx.said is None:
         return False
     text = f" {ctx.said.lower()} "
-    # Not _part_said(…, "afternoon"): its «дня» is inside «сегодня».
-    if any(w in text for w in PART_WORDS["evening"]) or PM.search(text):
+    if (any(w in text for w in PART_WORDS["evening"]) or PM.search(text)
+            or AFTERNOON_WORD.search(text)):
         return False
     bare = lambda n: re.search(rf"(?<!\d){n}(?!\d)", text) is not None  # noqa: E731
     return bare(hour - 12) and not bare(hour)

@@ -111,11 +111,25 @@ check("завтра «6-7», модель передала 18:00 → вопро�
       out.get("ask") and out.get("options") == ["06:00–07:00", "18:00–19:00"] and not blocks(),
       str(out))
 for text in ["смена Саши завтра с 18 до 19", "смена Саши завтра с 6 до 7 вечера",
-             "смена Саши завтра 6pm-7pm", "смена Саши завтра с 18:00 до 19:00"]:
+             "смена Саши завтра 6pm-7pm", "смена Саши завтра с 18:00 до 19:00",
+             "смена Саши завтра с 6 до 7 днём", "смена Саши завтра 6-7 днем"]:
     wipe()
     out = T.set_block(ctx(text), member="Саша", kind="work", day="tomorrow",
                       start="18:00", end="19:00")
     check(f"«{text}» → 18:00–19:00 без вопроса", out.get("ok") and len(blocks()) == 1, str(out))
+# The afternoon said as a whole word: no question (owner, 24.12).
+for text in ["смена Саши завтра с 2 до 5 дня", "смена Саши сегодня с 2 до 5 дня",
+             "смена Саши завтра после обеда с 2 до 5", "смена Саши завтра вдень 2-5",
+             "Sasha shift tomorrow 2 to 5 in the afternoon"]:
+    wipe()
+    out = T.set_block(ctx(text), member="Саша", kind="work", day="tomorrow",
+                      start="14:00", end="17:00")
+    check(f"«{text}» → 14:00–17:00 без вопроса", out.get("ok") and len(blocks()) == 1, str(out))
+wipe()
+out = T.set_block(ctx("смена Саши сегодня с 2 до 5"), member="Саша", kind="work",
+                  day="tomorrow", start="14:00", end="17:00")
+check("«сегодня с 2 до 5»: «дня» внутри «сегодня» не считается → вопрос",
+      out.get("ask") and not blocks(), str(out))
 wipe()
 out = T.set_block(ctx("смена завтра с 9 до 18"), member="Саша", kind="work", day="tomorrow",
                   start="09:00", end="18:00")
