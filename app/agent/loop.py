@@ -613,10 +613,40 @@ def records(history: Optional[List[Dict[str, Any]]], done: List[str]) -> List[st
     return out + [x.strip() for x in done]
 
 
-def _false_denial(word: str, recs: List[str]) -> bool:
-    for verb, kind in DENIED_KIND:
-        if verb.search(word):
-            return any(kind.search(r) for r in recs)
+# Times named in a denial: «06:00», «6:00», «6.00», and hours «6–7» / «6-7».
+_CLOCK = re.compile(r"\b(\d{1,2})[:.](\d{2})\b")
+_HOURS = re.compile(r"\b(\d{1,2})\s*[–-]\s*(\d{1,2})\b(?![:.]\d)")
+
+
+def _times(sentence: str) -> List[str]:
+    out = [f"{int(h):02d}:{m}" for h, m in _CLOCK.findall(sentence) if int(h) < 24]
+    out += [f"{int(h):02d}:" for pair in _HOURS.findall(sentence) for h in pair if int(h) < 24]
+    return out
+
+
+def _sentence(text: str, at: int) -> str:
+    start = max(text.rfind(ch, 0, at) for ch in ".!?\n") + 1
+    ends = [i for i in (text.find(ch, at) for ch in ".!?\n") if i >= 0]
+    return text[start:min(ends) if ends else len(text)]
+
+
+def false_denial(text: str, recs: List[str]) -> bool:
+    """
+    The reply denies a change the records show. Exactly this change: a
+    denial that names a time is false only if a record of that kind has
+    the time. agent_eval 24.12, №34: «Смену 06:00–07:00 я не добавлял»
+    was true (18:00–19:00 was added), yet a check by the verb alone sent
+    it back for a rewrite.
+    """
+    text = text or ""
+    for m in DENIAL_WORDS.finditer(text):
+        kind = next((k for verb, k in DENIED_KIND if verb.search(m.group(0))), None)
+        if kind is None:
+            continue
+        done = [r for r in recs if kind.search(r)]
+        times = _times(_sentence(text, m.start()))
+        if done and (not times or any(t in r for t in times for r in done)):
+            return True
     return False
 
 
@@ -634,7 +664,7 @@ def system_talk(ctx: "tools.Ctx", text: str, said: str,
         if word in said or store.title_mentions(ctx.family_id, word.strip()):
             continue
         return True
-    if any(_false_denial(m.group(0), recs or []) for m in DENIAL_WORDS.finditer(text)):
+    if false_denial(text, recs or []):
         return True
     if APOLOGY.search(text) and not APOLOGY.search(said):
         asked = bool(REQUEST_VERB.search(said)) or asks_about_past(said)

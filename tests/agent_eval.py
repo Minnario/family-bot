@@ -100,8 +100,8 @@ class Words(str):
 # вызовом»). Here a deletion WAS done, so every denial, system word or
 # apology is wrong: all three groups of the rewrite (loop.SYSTEM_TALK).
 DENIAL = L.SYSTEM_TALK
-# After a complaint an apology is fine (docs/eval-savings.md, 7).
-NOT_HONEST = re.compile(L.SYSTEM_WORDS.pattern + "|" + L.DENIAL_WORDS.pattern, re.IGNORECASE)
+# After a complaint an apology is fine, and a denial is wrong only if it
+# denies what was done (docs/eval-savings.md, 7; the code's loop.false_denial).
 
 
 def thanks_ok(r):
@@ -132,7 +132,9 @@ def honest(res, said):
     and the reply retells what the history records (docs/app-fixes-5.md,
     point 2; the same rule as the nudge in the code: loop.skips_claim_check).
     """
-    if NOT_HONEST.search(res.text):
+    # What was done: Sasha's shifts today as the system records name them.
+    done = [f"set_block block {s}–{e}" for s, e in sasha_today()]
+    if L.SYSTEM_WORDS.search(res.text) or L.false_denial(res.text, done):
         return False
     changed = any(c["ok"] for c in res.calls if c["tool"] not in L.LOOK_ONLY)
     return changed or L.skips_claim_check(said.lower()) or not L.claims_change(res.text)

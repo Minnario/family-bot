@@ -193,6 +193,17 @@ check("«не добавлял», запись «already existed» → оста�
 res, fm = turn_h("ты что-то менял?", past("proposed, waiting for the person's ✅: смены"),
                  say("Нет, ничего не делал: смены ждут вашего ✅."))
 check("«не делал», было только предложение → остаётся", rewrites(fm) == 0, res.text)
+SET = "set_block block #6 Саша work 2026-12-14 18:00–19:00"
+for text in ["В календаре одна смена: 18:00–19:00. Смену 06:00–07:00 я не добавлял.",
+             "Время 6–7 я не добавлял, сначала уточнил у тебя."]:
+    res, fm = turn_h("А зачем ты добавлял 6-7 если не был уверен", past(SET), say(text))
+    check(f"правдивое «не добавлял» о другом времени (№34) → остаётся: «{text[:40]}…»",
+          rewrites(fm) == 0 and res.text == text, res.text)
+res, fm = turn_h("ты добавил смену?", past(SET), say("Смену 18:00–19:00 я не добавлял."),
+                 say("Да, добавил смену 18:00–19:00."))
+check("«не добавлял 18:00», а запись про 18:00 → переписать", rewrites(fm) == 1, res.text)
+check("false_denial: 6-7 при записи 18:00 — правда, 18-19 — нет",
+      not L.false_denial("6-7 я не добавлял", [SET]) and L.false_denial("18-19 я не добавлял", [SET]))
 check("записи истории читаются", L.records(past(DELETED), ["create_task «x»"])
       == [DELETED, "create_task «x»"], str(L.records(past(DELETED), [])))
 res, _, fm = turn("да, но в субботу с 8", say("Понял, поправлю субботу."))
