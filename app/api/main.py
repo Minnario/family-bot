@@ -12,6 +12,7 @@ Run locally:
 """
 
 import asyncio
+import os
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Any, Callable, Dict, Optional
@@ -25,6 +26,53 @@ from api import chat, devices, files, invitations, items, limits, people, signup
 from api.auth import ApiError, any_account, current_member, member_and_uid, verified_account
 
 app = FastAPI(title="Family Assistant API", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+# The join page (web/join, join.ostinai.com) calls these two from the
+# browser. CORS only for that origin and only these routes: every other
+# route answers no browser of another site (night 24.12, step 3).
+JOIN_ORIGIN = os.environ.get("JOIN_ORIGIN", "https://join.ostinai.com")
+JOIN_ROUTES = ("/invitations/preview", "/invitations/accept")
+
+
+class JoinCors:
+    """
+    Plain ASGI, not @app.middleware: that one wraps every request, the
+    streamed /chat/files upload included. Here other requests pass through
+    untouched.
+    """
+
+    def __init__(self, app):        # Starlette passes it as app=
+        self.inner = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"] not in JOIN_ROUTES:
+            return await self.inner(scope, receive, send)
+        origin = dict(scope["headers"]).get(b"origin", b"").decode("latin-1")
+        if origin != JOIN_ORIGIN:
+            return await self.inner(scope, receive, send)
+        allow = [(b"access-control-allow-origin", JOIN_ORIGIN.encode()), (b"vary", b"Origin")]
+        if scope["method"] == "OPTIONS":
+            # Preflight: POST with a JSON body and the Firebase token.
+            await send({"type": "http.response.start", "status": 204, "headers": allow + [
+                (b"access-control-allow-methods", b"POST"),
+                (b"access-control-allow-headers", b"authorization, content-type"),
+                (b"access-control-max-age", b"600")]})
+            await send({"type": "http.response.body", "body": b""})
+            return
+
+        async def send_with_cors(message):
+            if message["type"] == "http.response.start":
+                message = dict(message)
+                message["headers"] = [h for h in message.get("headers", [])
+                                      if h[0].lower() not in (b"access-control-allow-origin",
+                                                              b"vary")] + allow
+            await send(message)
+
+        await self.inner(scope, receive, send_with_cors)
+
+
+app.add_middleware(JoinCors)
 
 
 @app.exception_handler(ApiError)

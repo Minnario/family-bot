@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow">
+<title>Ostin</title>
+<link rel="icon" href="favicon.png">
+<link rel="stylesheet" href="join.css">
+<!-- No inline script or style anywhere: the Content-Security-Policy (deploy/Caddyfile) allows only these files. -->
+<script src="config.js" defer></script>
+<script src="i18n.js" defer></script>
+<script src="join.js" defer></script>
+</head>
+<body>
+<main class="page">
+  <img class="logo" src="logo.png" alt="Ostin, AI Family Assistant" width="180" height="45">
+
+  <section id="loading" class="screen">
+    <p class="muted" data-t="loading"></p>
+  </section>
+
+  <section id="bad" class="screen" hidden>
+    <h1 data-t="badTitle"></h1>
+    <p class="muted" id="bad-body"></p>
+  </section>
+
+  <form id="join" class="screen" hidden novalidate>
+    <div class="head">
+      <h1 id="join-title"></h1>
+      <p class="muted" id="join-lead"></p>
+    </div>
+    <div class="person">
+      <div class="avatar" id="avatar" aria-hidden="true"></div>
+      <div class="who">
+        <span class="name" id="member-name"></span>
+        <span class="muted small" id="member-role"></span>
+      </div>
+    </div>
+    <div class="field">
+      <label for="email" data-t="email"></label>
+      <div class="box locked">
+        <input id="email" type="email" autocomplete="username" readonly>
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="9" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
+      </div>
+    </div>
+    <div class="field">
+      <label for="password" id="password-label"></label>
+      <div class="box">
+        <input id="password" type="password" autocomplete="new-password" maxlength="128">
+        <button type="button" class="eye" id="eye" aria-pressed="false">
+          <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="field" id="confirm-field">
+      <label for="confirm" data-t="confirmPassword"></label>
+      <div class="box">
+        <input id="confirm" type="password" autocomplete="new-password" maxlength="128">
+      </div>
+    </div>
+    <ul class="rules small" id="rules">
+      <li data-rule="length" data-t="ruleLength"></li>
+      <li data-rule="lower" data-t="ruleLower"></li>
+      <li data-rule="upper" data-t="ruleUpper"></li>
+      <li data-rule="digit" data-t="ruleDigit"></li>
+      <li data-rule="symbol" data-t="ruleSymbol"></li>
+    </ul>
+    <button type="button" class="link small" id="forgot" data-t="forgot"></button>
+    <p class="note small" id="note" role="status" hidden></p>
+    <p class="error small" id="error" role="alert" hidden></p>
+    <div class="bottom">
+      <button type="submit" class="primary" id="submit"></button>
+      <p class="muted small center" id="not-you"></p>
+    </div>
+  </form>
+
+  <section id="done" class="screen" hidden>
+    <h1 data-t="doneTitle"></h1>
+    <p class="muted" id="done-body"></p>
+    <a class="primary" id="open-app" data-t="openApp"></a>
+  </section>
+</main>
+</body>
+</html>

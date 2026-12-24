@@ -219,9 +219,11 @@ sql("UPDATE invitations SET expires_at = NOW() + INTERVAL '7 days' WHERE member_
 # ------------------------------------------------------------------
 print("\nПросмотр без входа")
 r = preview(TOKEN2)
+REL = sql("SELECT role::text FROM members WHERE id = %s", (SAUL,))[0]
 check("верный токен → семья, кто, кого, адрес, has_account", r.status_code == 200 and r.json() == {
     "family_name": "Test Family", "inviter_name": "Вова", "member_name": "Саул",
-    "email": "saul@example.com", "has_account": False}, r.text)
+    "email": "saul@example.com", "relation": REL, "is_admin": False,
+    "has_account": False}, r.text)
 bad = [preview("x" * 43), preview(TOKEN1), client.post("/invitations/preview", json={"token": 5}),
        client.post("/invitations/preview", json={})]
 check("любой плохой токен → один и тот же 404 bad_invitation",

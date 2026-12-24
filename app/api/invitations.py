@@ -124,6 +124,8 @@ def preview(body: Any, ip: str) -> Dict[str, Any]:
         raise ApiError(404, "bad_invitation")
     return {"family_name": inv["family_name"], "inviter_name": inv["inviter_name"],
             "member_name": inv["member_name"], "email": inv["email"],
+            # The join page shows "Partner · Family admin" (mockup InviteActivate).
+            "relation": inv["member_relation"], "is_admin": bool(inv["member_is_admin"]),
             "has_account": accounts.has_account(inv["email"])}
 
 

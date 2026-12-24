@@ -4,3 +4,6 @@ parser/.env
 __pycache__/
 .claude/agent-memory/
 .eval_pass.json
+
+# The join page config (web/join/config.example.js): made on the server.
+web/join/config.js

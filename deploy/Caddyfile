@@ -24,3 +24,25 @@ api.ostinai.com {
 	}
 	reverse_proxy 127.0.0.1:8080
 }
+
+# The join page (web/join, docs/app-signup.md B7): static files only.
+# Copied to /srv/join on the server (Caddy cannot read /home/opc), with
+# config.js made from config.example.js. The token is after "#" in the
+# link, so it never reaches this log. Only our own files may run, and
+# the page talks only to the API and Firebase Auth.
+join.ostinai.com {
+	root * /srv/join
+	file_server
+	@notget not method GET HEAD
+	respond @notget 405
+	header {
+		Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src https://api.ostinai.com https://identitytoolkit.googleapis.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cache-Control "no-cache"
+		-Server
+	}
+}

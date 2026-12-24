@@ -501,7 +501,8 @@ def cancel_invitations(fid: int, mid: int) -> int:
 _INVITATION = f"""
     SELECT i.*, i.expires_at <= NOW() AS expired, {_LIVE} AS live,
            f.name AS family_name, m.name AS member_name, m.removed_at AS member_removed,
-           m.can_use_app, m.is_owner, b.name AS inviter_name
+           m.can_use_app, m.is_owner, m.role AS member_relation,
+           m.is_admin AS member_is_admin, b.name AS inviter_name
       FROM invitations i
       JOIN families f ON f.id = i.family_id
       JOIN members m ON m.id = i.member_id
