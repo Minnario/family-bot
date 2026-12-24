@@ -21,8 +21,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from api import chat, files, invitations, items, limits, people, signup, today
-from api.auth import ApiError, any_account, current_member, verified_account
+from api import chat, devices, files, invitations, items, limits, people, signup, today
+from api.auth import ApiError, any_account, current_member, member_and_uid, verified_account
 
 app = FastAPI(title="Family Assistant API", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -110,6 +110,18 @@ def patch_settings(body: Dict[str, Any] = Body(...),
                    member: Dict[str, Any] = Depends(current_member)) -> dict:
     """Change only the sent settings."""
     return people.patch_settings(member, body)
+
+
+@app.post("/devices")
+def device_add(body: Dict[str, Any] = Body(...), who=Depends(member_and_uid)) -> dict:
+    """{token, platform, language}: this phone gets push for this account (see api/devices.py)."""
+    return devices.register(who[1], body)
+
+
+@app.delete("/devices")
+def device_remove(body: Dict[str, Any] = Body(...), who=Depends(member_and_uid)) -> dict:
+    """{token}: no more push to this phone for this account."""
+    return devices.unregister(who[1], body)
 
 
 @app.get("/family")

@@ -287,13 +287,9 @@ def _family_now(fam: Dict[str, Any], now_utc: Optional[datetime]) -> datetime:
 
 
 def _family_quiet(fid: int, minute: float) -> bool:
-    """Inside this family's own quiet hours (its rule, else the default)."""
-    from agent import store
-    from agent.timecalc import DEFAULT_QUIET, inside, to_min
-    quiet = [(to_min(r["time_start"]), to_min(r["time_end"]))
-             for r in store.rules(fid)
-             if r["kind"] == "quiet_hours" and r["member_id"] is None] or [DEFAULT_QUIET]
-    return any(inside(int(minute), s, e) for s, e in quiet)
+    """Inside this family's own quiet hours (its rule, else the default); see quiet.py."""
+    import quiet
+    return quiet.is_quiet(fid, minute)
 
 
 async def _family_reminders_one(bot, fam: Dict[str, Any], now_utc: Optional[datetime]) -> int:

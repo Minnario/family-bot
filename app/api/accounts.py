@@ -176,6 +176,10 @@ def update_member(fid: int, mid: int, fields: Dict[str, Any]) -> Optional[Row]:
                       {**sets, "mid": mid, "fid": fid})
         if changed:
             c.execute("DELETE FROM app_accounts WHERE member_id = %s", (mid,))
+        if sets.get("can_use_app") is False and not old["is_owner"]:
+            # No app, no push to the phones of the app (night 24.12, step 2).
+            c.execute("DELETE FROM devices d USING app_accounts a "
+                      "WHERE d.account_id = a.id AND a.member_id = %s", (mid,))
         if changed or sets.get("can_use_app") is False or sets.get("kind") == "child":
             c.execute(f"UPDATE invitations i SET cancelled_at = NOW() WHERE member_id = %s "
                       f"AND {_LIVE}", (mid,))

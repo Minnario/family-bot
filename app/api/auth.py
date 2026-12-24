@@ -23,7 +23,7 @@ Python 3.9: no "X | Y" annotations.
 
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from fastapi import Header
 
@@ -133,7 +133,16 @@ def any_account(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
 
 def current_member(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
     """FastAPI dependency: the member behind the token."""
+    return _member(_proven(claims(authorization, verified=False)))
+
+
+def member_and_uid(authorization: Optional[str] = Header(None)) -> Tuple[Dict[str, Any], str]:
+    """FastAPI dependency: (member, Firebase uid) — for what belongs to the account (devices)."""
     c = _proven(claims(authorization, verified=False))
+    return _member(c), c["sub"]
+
+
+def _member(c: Dict[str, Any]) -> Dict[str, Any]:
     uid, email = c["sub"], c["email"]
     member = accounts.member_by_uid(uid)
     # Review 23.12, finding 10: the owner may unlink this account (email

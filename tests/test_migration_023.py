@@ -26,7 +26,8 @@ import db as D  # noqa: E402
 
 failures = []
 MIG = ROOT / "db" / "migrations"
-FILES = ["023_series_day_and_checks.sql", "024_invitations.sql"]
+# 023 and every later one: the result must equal schema.sql as it is now.
+FILES = sorted(f.name for f in MIG.glob("*.sql") if f.name >= "023")
 
 
 def check(name, cond, detail=""):
