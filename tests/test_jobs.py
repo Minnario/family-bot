@@ -129,6 +129,21 @@ finally:
     jobs.family_ids = real_ids
 check("database down: no crash, push still ran", r4.expanded is None and len(pushed) == 1)
 
+print("\nA broken family does not stop the deletion of closed families:")
+calls = []
+real_purge = jobs.purge_closed
+jobs.purge_closed = lambda: calls.append(1) or []
+db.expand_templates = broken
+try:
+    r5 = jobs.Runner()
+    r5.tick(datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc))
+    r5.tick(datetime(2026, 12, 30, 9, 20, tzinfo=timezone.utc))
+    check("purged once that day although family 1 keeps failing", calls == [1], str(calls))
+    check("the retry asks only the failed family", r5.failed == [1], str(r5.failed))
+finally:
+    db.expand_templates = real
+    jobs.purge_closed = real_purge
+
 print("\nThe real loop starts, ticks and stops on SIGTERM:")
 import os  # noqa: E402
 import signal  # noqa: E402

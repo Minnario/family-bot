@@ -493,10 +493,14 @@ def send_due(now_utc: datetime) -> int:
         # Whatever went wrong above, no claimed row stays 'sending' unless it
         # may really have reached Expo: those that never got that far are
         # 'failed' (review 24.12: one bad row lost the whole batch silently).
-        with connect() as c:
-            c.execute("""UPDATE push_outbox SET status = 'failed'
-                          WHERE id = ANY(%s) AND status = 'sending' AND sent_at IS NULL
-                            AND NOT (payload ? 'posted')""", ([r["id"] for r in rows],))
+        if rows:
+            try:
+                with connect() as c:
+                    c.execute("""UPDATE push_outbox SET status = 'failed'
+                                  WHERE id = ANY(%s) AND status = 'sending'
+                                    AND NOT (payload ? 'posted')""", ([r["id"] for r in rows],))
+            except Exception:
+                log.exception("push: claimed rows not closed")
 
 
 def _send_rows(rows: List[Row]) -> int:
@@ -527,24 +531,26 @@ def _send_rows(rows: List[Row]) -> int:
         except Exception:
             log.exception("push row %s not prepared", r["id"])
             _finish(r["id"], "failed")
-    # Rows about to be posted: if the process dies during the call they stay
-    # 'sending' for good (Expo may have them), never 'failed' and never again.
-    posted = sorted({rid for rid, _, _ in msgs})
-    if posted:
-        with connect() as c:
-            c.execute("""UPDATE push_outbox SET payload = payload || '{"posted": true}'::jsonb
-                          WHERE id = ANY(%s)""", (posted,))
     ok_rows, failed_rows, retry_rows, dead = set(), set(), set(), []
     tickets: List[Tuple[str, str]] = []
     for i in range(0, len(msgs), BATCH):
         part = msgs[i:i + BATCH]
+        # The rows of THIS batch, just before it goes: if the process dies
+        # during the call they stay 'sending' for good (Expo may have them).
+        # Rows of later batches are not marked and become 'failed' instead.
+        with connect() as c:
+            c.execute("""UPDATE push_outbox SET payload = payload || '{"posted": true}'::jsonb
+                          WHERE id = ANY(%s)""", (sorted({rid for rid, _, _ in part}),))
         try:
             answer = _post(EXPO_SEND, [m for _, _, m in part])
+            tickets_of = answer.get("data") if isinstance(answer, dict) else None
+            if not isinstance(tickets_of, list) or not all(isinstance(t, dict) for t in tickets_of):
+                raise PushError("expo: unexpected answer")
         except PushError as exc:
             log.warning("push: %s", exc)
             (retry_rows if exc.retry else failed_rows).update(rid for rid, _, _ in part)
             continue
-        for (rid, token, _), t in zip(part, answer.get("data") or []):
+        for (rid, token, _), t in zip(part, tickets_of):
             if t.get("status") == "ok":
                 ok_rows.add(rid)
                 if t.get("id"):
@@ -561,8 +567,11 @@ def _send_rows(rows: List[Row]) -> int:
                 status = "queued"         # never left: the next tick tries again
             else:
                 status = "failed"
+            # Back to the queue: it never left, so it is not "posted" either.
             c.execute("UPDATE push_outbox SET status = %s, sent_at = CASE WHEN %s = 'sent' "
-                      "THEN NOW() ELSE sent_at END WHERE id = %s", (status, status, rid))
+                      "THEN NOW() ELSE sent_at END, payload = CASE WHEN %s = 'queued' "
+                      "THEN payload - 'posted' ELSE payload END WHERE id = %s",
+                      (status, status, status, rid))
         for tid, token in tickets:
             c.execute("INSERT INTO push_tickets (ticket_id, token) VALUES (%s, %s) "
                       "ON CONFLICT DO NOTHING", (tid, token))

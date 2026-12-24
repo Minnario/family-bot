@@ -350,6 +350,19 @@ check("a crash during the call: stays 'sending' (Expo may have it), never sent a
       sql("SELECT status FROM push_outbox WHERE key LIKE 'task:173:%%'") == [("sending",)] and
       not any(m["title"] == "Anna D" for m in tick(at(14, 1, 20))))
 
+# Two batches; the second answer is garbage: the first is sent, the second failed,
+# nothing stays 'sending'.
+push.BATCH = 1
+sql("""INSERT INTO tasks (id, family_id, member_id, title, list, date, time_mode, time_start, created_at)
+       VALUES (174, 2, 5, 'Anna E', 'scheduled', '2026-12-20', 'exact', '17:00', '2026-12-01'),
+              (175, 2, 5, 'Anna F', 'scheduled', '2026-12-20', 'exact', '17:00', '2026-12-01')""")
+answers.extend([None, lambda p: {"data": "oops"}])
+tick(at(16, 0, 20))
+st = dict(sql("SELECT key, status FROM push_outbox WHERE key LIKE 'task:174:%%' OR key LIKE 'task:175:%%'"))
+check("two batches, the second answer bad: one sent, one failed, none stuck",
+      sorted(st.values()) == ["failed", "sent"], str(st))
+push.BATCH = 100
+
 print("\nSix languages:")
 p = {"type": "reminder", "lead": 90, "item": {"kind": "event", "id": 1, "date": "2026-12-17",
                                              "title": "Swim", "start": "16:05"}}

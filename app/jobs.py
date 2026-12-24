@@ -67,14 +67,14 @@ def family_ids() -> List[int]:
             "SELECT id FROM families WHERE closed_at IS NULL ORDER BY id").fetchall()]
 
 
-def expand_all(today: date) -> Dict[int, int]:
+def expand_all(today: date, only: Optional[List[int]] = None) -> Dict[int, int]:
     """
     Expand the series of every family from today, one family at a time.
     Returns family id -> tasks created; a family that failed is logged
     and missing from the result, the next ones still run.
     """
     made: Dict[int, int] = {}
-    for fid in family_ids():
+    for fid in (only if only is not None else family_ids()):
         try:
             made[fid] = db.expand_templates(today, db.EXPAND_DAYS, family_id=fid)
         except Exception:
@@ -112,6 +112,8 @@ class Runner:
     def __init__(self, push: Optional[Callable[[datetime], None]] = None) -> None:
         self.expanded: Optional[date] = None
         self.retry_at: Optional[datetime] = None
+        self.failed: Optional[List[int]] = None     # families to try again
+        self.purged: Optional[date] = None
         self.push = push
 
     def tick(self, now_utc: Optional[datetime] = None) -> None:
@@ -122,19 +124,27 @@ class Runner:
         if due and (self.retry_at is None or now_utc >= self.retry_at):
             # A database outage or one family's bad row: logged, tried again
             # in RETRY_AFTER, and push still runs below (review 24.12).
+            # A retry the same day: only the families that failed.
+            retry = self.failed if self.retry_at is not None else None
             try:
-                want = family_ids()
-                made = expand_all(local.date())
-                failed = [f for f in want if f not in made]
+                want = retry if retry is not None else family_ids()
+                made = expand_all(local.date(), only=want)
+                failed: Optional[List[int]] = [f for f in want if f not in made]
             except Exception:
                 log.exception("series expansion failed")
-                failed = ["all"]
-            if failed:
+                failed = None                          # the list itself failed: all again
+            if failed is None or failed:
                 self.retry_at = now_utc + RETRY_AFTER
+                self.failed = failed
             else:
                 self.retry_at = None
-                purge_closed()
+                self.failed = None
                 self.expanded = local.date()
+        # Once a day, whatever the expansion did: one broken family must not
+        # keep closed families from being deleted (review 24.12).
+        if self.purged != local.date() and (self.purged is None or local.time() >= EXPAND_AT):
+            purge_closed()
+            self.purged = local.date()
         if self.push is not None:
             try:
                 self.push(now_utc)
