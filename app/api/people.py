@@ -19,7 +19,7 @@ Python 3.9: no "X | Y" annotations.
 
 import re
 from datetime import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import psycopg
 
@@ -192,12 +192,26 @@ def patch_me(member: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
     return me_view(member)
 
 
-def _member_out(m: Dict[str, Any], admin_view: bool, app_ids: List[int]) -> Dict[str, Any]:
-    out = {**member_view(m), "in_app": m["id"] in app_ids,
-           "in_telegram": m["telegram_user_id"] is not None}
-    # Emails are for the owner and admins only (owner, 23.12).
+def invitation_view(inv: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """A live invitation as GET /family shows it: pending or expired (used or cancelled: null)."""
+    if inv is None:
+        return None
+    return {"status": "expired" if inv["expired"] else "pending", "email": inv["email"],
+            "sent_at": inv["created_at"].isoformat(), "expires_at": inv["expires_at"].isoformat()}
+
+
+def _member_out(m: Dict[str, Any], admin_view: bool, app_ids: List[int],
+                invs: Optional[Dict[int, Any]] = None,
+                joined: Optional[Dict[int, str]] = None) -> Dict[str, Any]:
+    out = {**member_view(m), "in_app": m["id"] in app_ids, "joined": m["id"] in app_ids,
+           "in_telegram": m["telegram_user_id"] is not None, "invitation": None}
+    # Emails are for the owner and admins only (owner, 23.12), the invited
+    # address too, and the address the member joined with (B4: it may
+    # differ from the invited one).
     if admin_view:
         out["email"] = m["email"]
+        out["invitation"] = invitation_view((invs or {}).get(m["id"]))
+        out["joined_email"] = (joined or {}).get(m["id"])
     return out
 
 
@@ -206,8 +220,11 @@ def family_view(member: Dict[str, Any]) -> Dict[str, Any]:
     fam = accounts.family(fid)
     app_ids = accounts.linked_members(fid)
     admin = permissions.is_admin(member)
+    invs = accounts.family_invitations(fid) if admin else {}
+    joined = accounts.linked_emails(fid) if admin else {}
     out = {"family": {"id": fam["id"], "name": fam["name"], "timezone": fam["timezone"]},
-           "members": [_member_out(m, admin, app_ids) for m in accounts.members(fid)]}
+           "members": [_member_out(m, admin, app_ids, invs, joined)
+                       for m in accounts.members(fid)]}
     if admin:
         # Who can still be brought back (POST /family/members/{id}/restore).
         out["removed"] = [{"id": m["id"], "name": m["name"], "kind": m["kind"],
@@ -283,8 +300,10 @@ def _rights(body: Dict[str, Any], kind: str, admin: bool, start: Dict[str, Any],
 
 
 def _out(fid: int, mid: int) -> Dict[str, Any]:
+    """One member as an admin sees it (answers of POST/PATCH and invitations)."""
     m = next(m for m in accounts.members(fid) if m["id"] == mid)
-    return _member_out(m, True, accounts.linked_members(fid))
+    return _member_out(m, True, accounts.linked_members(fid), accounts.family_invitations(fid),
+                       accounts.linked_emails(fid))
 
 
 def add_member(member: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:

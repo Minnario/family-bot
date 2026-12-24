@@ -92,10 +92,12 @@ D. Chat
 
 ## Part E. Sign-up, families, members (stage 3, part A; docs/app-signup.md)
 - `APP_SIGNUP` in .env: `off` (default; also any unknown value), `list` (only `APP_SIGNUP_LIST`,
-  comma separated, case ignored), `open` (works as `list` and logs an error until review finding 6
-  is fixed). Addresses are never committed.
+  comma separated, case ignored), `open` (works as `list` and logs an error until the owner sets
+  `signup.OPEN_ALLOWED`; review finding 6 is fixed). Addresses are never committed.
 - `GET /account` for any verified account: `{email, state: "member" | "invited" | "no_family",
-  can_create_family}`. `invited`: a member has this email and may use the app, not linked yet.
+  can_create_family}`. `invited`: a live invitation to this address (part F), or a member whose
+  address was there before invitations; then also `invitation: {family_name, inviter_name,
+  member_name}`. An address only typed on a member's screen does not make anyone `invited`.
 - `POST /family {name, my_name, relation?, timezone}`: family + owner + sign-in in one
   transaction; answers like `/me`. A repeat by the same account (or a member) answers with
   their family. `invited` → 409 `invited`; not allowed → 403 `signup_closed`; a time zone the
@@ -129,7 +131,39 @@ D. Chat
   series and goals stop, busy times go, the sign-in and email are removed; past tasks keep the
   name. `GET /family` lists `removed: [{id, name, kind, removed_at, restore_until}]` for admins.
   `POST /family/members/{id}/restore` within 30 days brings back the member and what was
-  cancelled, not the sign-in (name taken meanwhile → 409 `name_taken`; later → 404).
+  cancelled, not the sign-in (name taken meanwhile → 409 `name_taken`; later → 404). Admin status
+  and the Telegram link come back too (Telegram only if still free).
 - Families without a Telegram chat: digests and reminders are not sent (nothing fails), their
   series are expanded. Digests and reminders go only to a family's Telegram group (no push yet),
   so `can_see_all` changes nothing there for now.
+
+## Part F. Invitations (stage 3, part B points 1–6; docs/app-signup.md)
+- Who enters by an address alone: since migration 024 only addresses that were there before
+  (the present family). An email written by the API (`POST /family/members`, `PATCH … {email}`)
+  needs an invitation: a typo must not open the family to whoever owns that address.
+- `GET /family` members: `joined: boolean`; for admins also `invitation: null | {status:
+  "pending" | "expired", email, sent_at, expires_at}` and `joined_email` (the address the member
+  joined with; may differ from the invited one). Not admins: `invitation: null`.
+- `POST /family/members/{id}/invitation {email}` (admins) → the member. Sets the email and
+  `can_use_app`, cancels the old invitation, sends a letter with `https://join.ostinai.com/#<token>`
+  (token after `#`: never in a server log; only its sha256 is stored). 7 days, once.
+  A child → 400 `bad_value` `kind`; the owner by an admin → 403 `owner_protected`; already signed
+  in → 409 `already_joined`; address in this or another family → 409 `email_taken` (nothing
+  moves); more than 10 a day per family → 429 `invite_limit` with `retry_after`; no mail key
+  (`RESEND_API_KEY`) → 503 `mail_off` and nothing is created; the provider refused → 503
+  `mail_failed` and nothing stays. Letter in the inviter's app language (en, ru, uk; else English),
+  no tracking.
+- `DELETE /family/members/{id}/invitation` (admins) → the member. A changed email, access taken
+  away, a move to child or a removal cancel the invitation too.
+- `POST /invitations/preview {token}`, no sign-in: `{family_name, inviter_name, member_name, email,
+  has_account}`. `has_account`: this address already signed in to Ostin (sign in, not create a
+  password) — only the holder of a valid token learns it. Any bad token (wrong, used, cancelled,
+  expired, member removed, not a string) → 404 `bad_invitation`. 20 an hour per caller address
+  (behind Caddy: the last `X-Forwarded-For`) → 429 `rate_limited`.
+- `POST /invitations/accept {token}` with a Firebase token → the `/me` body. Links the account to
+  THIS member, never creates a person. Same address as invited: Firebase "not verified" is
+  enough (the letter proved the mailbox) and the account keeps entering without it. Another
+  address: only a Firebase-verified one. Account already in a family → 409 `already_joined`; a
+  repeat by the same account → the same answer. `{}` instead of a token: for a verified address
+  in state `invited` (signed up in the app without opening the letter); nothing to accept → 404
+  `bad_invitation`.

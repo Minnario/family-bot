@@ -9,9 +9,12 @@ Rules, in order:
   1. No token or a bad one                 -> 401 no_token / invalid_token
   2. Email not verified by Firebase        -> 403 email_not_verified
      (anyone can register any address with a password; only a verified
-     address proves it is theirs)
-  3. No member with this uid or email      -> 403 not_invited
-     (no new families from the app yet)
+     address proves it is theirs). Except an account linked by an
+     invitation sent to its own address: the letter proved the mailbox
+     (docs/app-signup.md, B4).
+  3. No member with this uid, and no member whose address signs in by
+     itself (typed before invitations) -> 403 not_invited. An address
+     typed in the app needs an invitation (POST /invitations/accept).
   4. Member without can_use_app, not owner -> 403 no_app_access
      (spec: children without phones do not enter the app)
 
@@ -88,8 +91,8 @@ def _decode(token: str) -> Dict[str, Any]:
                                                clock_skew_in_seconds=10))
 
 
-def claims(authorization: Optional[str]) -> Dict[str, Any]:
-    """Verified token claims, or ApiError."""
+def claims(authorization: Optional[str], verified: bool = True) -> Dict[str, Any]:
+    """Token claims, or ApiError. verified=False: an unverified email passes too (the caller decides)."""
     if not authorization or not authorization.startswith("Bearer "):
         raise ApiError(401, "no_token")
     token = authorization[len("Bearer "):].strip()
@@ -104,19 +107,33 @@ def claims(authorization: Optional[str]) -> Dict[str, Any]:
     # verify_firebase_token checks the audience but not the issuer.
     if c.get("iss") != ISSUER or not c.get("sub"):
         raise ApiError(401, "invalid_token")
-    if not c.get("email") or c.get("email_verified") is not True:
+    if not c.get("email"):
+        raise ApiError(403, "email_not_verified")
+    if verified and c.get("email_verified") is not True:
+        raise ApiError(403, "email_not_verified")
+    return c
+
+
+def _proven(c: Dict[str, Any]) -> Dict[str, Any]:
+    """A verified email, or the account an invitation to this address linked (B4)."""
+    if c.get("email_verified") is not True and not accounts.proven(c["sub"], c["email"]):
         raise ApiError(403, "email_not_verified")
     return c
 
 
 def verified_account(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
     """FastAPI dependency: a verified account, with a family or not (GET /account, POST /family)."""
-    return claims(authorization)
+    return _proven(claims(authorization, verified=False))
+
+
+def any_account(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    """FastAPI dependency: a signed-in account, email verified or not (POST /invitations/accept)."""
+    return claims(authorization, verified=False)
 
 
 def current_member(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
     """FastAPI dependency: the member behind the token."""
-    c = claims(authorization)
+    c = _proven(claims(authorization, verified=False))
     uid, email = c["sub"], c["email"]
     member = accounts.member_by_uid(uid)
     # Review 23.12, finding 10: the owner may unlink this account (email
@@ -125,7 +142,8 @@ def current_member(authorization: Optional[str] = Header(None)) -> Dict[str, Any
     if member is not None and not accounts.touch(uid):
         member = None
     linked = member is not None
-    if member is None:
+    if member is None and c.get("email_verified") is True:
+        # Only an address that signs in by itself (accounts.member_by_email).
         member = accounts.member_by_email(email)
     if member is None:
         raise ApiError(403, "not_invited")

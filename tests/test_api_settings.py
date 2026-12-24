@@ -154,7 +154,14 @@ r = client.get("/me", headers=h("sasha"))
 check("со старым адресом больше не войти", r.status_code == 403
       and r.json()["error"] == "not_invited", f"{r.status_code} {r.text}")
 r = client.get("/me", headers=h("sasha2"))
-check("с новым адресом — вход", r.status_code == 200 and r.json()["member"]["id"] == 2, r.text)
+# Since invitations (migration 024) a typed address alone does not let
+# its owner in: a typo would open the family to a stranger.
+check("с новым адресом без приглашения — не войти", r.status_code == 403
+      and r.json()["error"] == "not_invited", r.text)
+# As if Sasha accepted an invitation to the new address.
+sql("UPDATE members SET email_signs_in = TRUE WHERE id = 2")
+r = client.get("/me", headers=h("sasha2"))
+check("после приглашения — вход", r.status_code == 200 and r.json()["member"]["id"] == 2, r.text)
 r = patch("/family/members/2", {"can_message_agent": False})
 check("права без смены email — вход остаётся", r.status_code == 200
       and sql("SELECT count(*) FROM app_accounts WHERE member_id = 2")[0] == 1, r.text)

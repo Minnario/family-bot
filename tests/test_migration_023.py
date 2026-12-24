@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Migration 023 (series day, chat needs can_see_all, agent_messages index)
+Migrations 023 (series day, chat needs can_see_all, agent_messages index)
+and 024 (invitations)
 on top of the schema as it was before it, with data, the way db/migrate.py
 runs it (one transaction). Then the result is compared with a fresh
 install (db/schema.sql now).
@@ -25,7 +26,7 @@ import db as D  # noqa: E402
 
 failures = []
 MIG = ROOT / "db" / "migrations"
-FILES = ["023_series_day_and_checks.sql"]
+FILES = ["023_series_day_and_checks.sql", "024_invitations.sql"]
 
 
 def check(name, cond, detail=""):

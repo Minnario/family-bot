@@ -21,8 +21,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from api import chat, files, items, limits, people, signup, today
-from api.auth import ApiError, current_member, verified_account
+from api import chat, files, invitations, items, limits, people, signup, today
+from api.auth import ApiError, any_account, current_member, verified_account
 
 app = FastAPI(title="Family Assistant API", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -153,6 +153,46 @@ def remove_member(member_id: int, member: Dict[str, Any] = Depends(current_membe
 def restore_member(member_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
     """Admins: bring a removed member back with what was cancelled; not the sign-in."""
     return people.restore_member(member, member_id)
+
+
+@app.post("/family/members/{member_id}/invitation")
+def invite(member_id: int, body: Dict[str, Any] = Body(...),
+           member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Admins: send an invitation letter {email} to an adult member; a repeat replaces it."""
+    return invitations.invite(member, member_id, body, people._out)
+
+
+@app.delete("/family/members/{member_id}/invitation")
+def cancel_invitation(member_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Admins: cancel the member's invitation."""
+    return invitations.cancel(member, member_id, people._out)
+
+
+def _client_ip(request: Request) -> str:
+    """
+    The caller's address. Behind Caddy the peer is 127.0.0.1 and Caddy
+    puts the real one last in X-Forwarded-For (it does not trust what the
+    client sent). Directly (tests, local runs): the peer itself.
+    """
+    peer = request.client.host if request.client else ""
+    if peer in ("127.0.0.1", "::1"):
+        fwd = request.headers.get("x-forwarded-for", "")
+        if fwd.strip():
+            return fwd.split(",")[-1].strip()
+    return peer
+
+
+@app.post("/invitations/preview")
+def invitation_preview(request: Request, body: Dict[str, Any] = Body(...)) -> dict:
+    """No sign-in: {token} -> what the invitation is; any bad token is 404 bad_invitation."""
+    return invitations.preview(body, _client_ip(request))
+
+
+@app.post("/invitations/accept")
+def invitation_accept(body: Dict[str, Any] = Body(...),
+                      claims: Dict[str, Any] = Depends(any_account)) -> dict:
+    """{token} or {} (invited by a verified address): join the invited member; answers as /me."""
+    return invitations.accept(claims, body, people.me_view)
 
 
 @app.get("/today")

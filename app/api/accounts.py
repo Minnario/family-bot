@@ -25,10 +25,15 @@ def member_by_uid(uid: str) -> Optional[Row]:
 
 
 def member_by_email(email: str) -> Optional[Row]:
-    """Invited member with this address. Case ignored, as in the unique index."""
+    """
+    Member whose address lets its owner in without an invitation (typed
+    before invitations, migration 024). Case ignored, as in the unique
+    index. An address only typed in the app finds nobody: whoever owns a
+    mistyped address would enter the family (review 24.12, finding 1).
+    """
     with connect() as c:
         return c.execute("SELECT * FROM members WHERE lower(email) = lower(%s) "
-                         "AND removed_at IS NULL", (email,)).fetchone()
+                         "AND removed_at IS NULL AND email_signs_in", (email,)).fetchone()
 
 
 def touch(uid: str) -> bool:
@@ -48,7 +53,8 @@ def link_by_email(uid: str, email: str, member_id: int) -> bool:
         return c.execute("""
             INSERT INTO app_accounts (firebase_uid, email, member_id)
             SELECT %(uid)s, %(email)s, id FROM members
-             WHERE id = %(mid)s AND lower(email) = lower(%(email)s)
+             WHERE id = %(mid)s AND lower(email) = lower(%(email)s) AND email_signs_in
+               AND removed_at IS NULL
             ON CONFLICT (firebase_uid) DO UPDATE SET last_seen_at = NOW()
             RETURNING id
         """, {"uid": uid, "email": email, "mid": member_id}).fetchone() is not None
@@ -148,22 +154,31 @@ def rename_member(fid: int, mid: int, name: str) -> Optional[Row]:
 def update_member(fid: int, mid: int, fields: Dict[str, Any]) -> Optional[Row]:
     """
     Email, role and rights. A changed email removes the member's app sign-in link:
-    the old address must not keep entering (owner, 23.12). Raises
+    the old address must not keep entering (owner, 23.12). An email
+    written here does not let its owner in by itself: only an invitation
+    does (migration 024). A changed email or access, or a move to child,
+    cancels the live invitation (docs/app-signup.md, B1). Raises
     UniqueViolation if the email is taken in any family.
     """
     sets = {k: v for k, v in fields.items() if k in MEMBER_COLS}
     with connect() as c:
-        old = c.execute("SELECT email FROM members WHERE id = %s AND family_id = %s",
-                        (mid, fid)).fetchone()
+        old = c.execute("SELECT * FROM members WHERE id = %s AND family_id = %s "
+                        "AND removed_at IS NULL FOR UPDATE", (mid, fid)).fetchone()
         if old is None:
+            # Removed meanwhile: nothing changes, the sign-in included (review 24.12, 18).
             return None
+        changed = "email" in sets and (old["email"] or "").lower() != (sets["email"] or "").lower()
+        if changed:
+            sets["email_signs_in"] = False
         if sets:
             parts = ", ".join(f"{k} = %({k})s" for k in sets)
-            c.execute(f"UPDATE members SET {parts} WHERE id = %(mid)s AND family_id = %(fid)s "
-                      "AND removed_at IS NULL",
+            c.execute(f"UPDATE members SET {parts} WHERE id = %(mid)s AND family_id = %(fid)s",
                       {**sets, "mid": mid, "fid": fid})
-        if "email" in sets and (old["email"] or "").lower() != (sets["email"] or "").lower():
+        if changed:
             c.execute("DELETE FROM app_accounts WHERE member_id = %s", (mid,))
+        if changed or sets.get("can_use_app") is False or sets.get("kind") == "child":
+            c.execute(f"UPDATE invitations i SET cancelled_at = NOW() WHERE member_id = %s "
+                      f"AND {_LIVE}", (mid,))
         return c.execute("SELECT * FROM members WHERE id = %s", (mid,)).fetchone()
 
 
@@ -182,13 +197,6 @@ def linked_members(fid: int) -> List[int]:
 
 TRIAL_DAYS = 7
 RESTORE_DAYS = 30
-
-
-def has_any_member(email: str) -> bool:
-    """Some member (any family, removed too) has this address: it cannot start a family."""
-    with connect() as c:
-        return c.execute("SELECT 1 FROM members WHERE lower(email) = lower(%s)",
-                         (email,)).fetchone() is not None
 
 
 def create_family(uid: str, email: str, name: str, timezone: str, my_name: str,
@@ -218,6 +226,8 @@ def create_family(uid: str, email: str, name: str, timezone: str, my_name: str,
 def add_member(fid: int, name: str, fields: Dict[str, Any]) -> Row:
     """A new member, last in the order. Raises UniqueViolation (name or email taken)."""
     cols = {k: v for k, v in fields.items() if k in MEMBER_COLS}
+    if cols.get("email"):
+        cols["email_signs_in"] = False      # only an invitation lets the address in
     names = ", ".join(cols)
     marks = ", ".join(f"%({k})s" for k in cols)
     with connect() as c:
@@ -303,6 +313,8 @@ def remove_member(fid: int, mid: int, by: int, today: date) -> Optional[Row]:
         # The sign-in goes and does not come back with a restore: the
         # address is cleared, so the old account cannot link again.
         c.execute("DELETE FROM app_accounts WHERE member_id = %(mid)s", q)
+        c.execute(f"UPDATE invitations i SET cancelled_at = NOW() WHERE member_id = %(mid)s "
+                  f"AND {_LIVE}", q)
         return c.execute("""
             UPDATE members SET removed_at = NOW(), removed_by = %(by)s, email = NULL,
                                telegram_user_id = NULL, is_admin = FALSE
@@ -354,3 +366,193 @@ def restore_member(fid: int, mid: int) -> Optional[Row]:
                          ON CONFLICT (id) DO NOTHING""", (json.dumps(b),))
         c.execute("UPDATE member_removals SET restored_at = NOW() WHERE id = %s", (rem["id"],))
         return m
+
+
+# ------------------------------------------------------------------
+# Invitations (docs/app-signup.md, part B; migration 024)
+# ------------------------------------------------------------------
+
+INVITE_DAYS = 7
+# A live invitation (not used, not cancelled); expired or not.
+_LIVE = "i.used_at IS NULL AND i.cancelled_at IS NULL"
+
+
+def proven(uid: str, email: str) -> bool:
+    """This account was linked by an invitation to this very address (no Firebase check needed)."""
+    with connect() as c:
+        return c.execute("""
+            SELECT 1 FROM app_accounts a JOIN members m ON m.id = a.member_id
+             WHERE a.firebase_uid = %s AND a.by_invitation AND lower(a.email) = lower(%s)
+               AND m.removed_at IS NULL
+        """, (uid, email)).fetchone() is not None
+
+
+def email_claimed(email: str) -> bool:
+    """
+    Someone may enter a family with this address: an address that signs in
+    by itself (typed before invitations) or a live, unexpired invitation.
+    Such an address cannot start its own family. An address only typed on
+    a member's screen claims nothing (review 24.12, finding 1).
+    """
+    with connect() as c:
+        return c.execute("""
+            SELECT 1 FROM members WHERE lower(email) = lower(%(e)s) AND email_signs_in
+               AND removed_at IS NULL
+            UNION ALL
+            SELECT 1 FROM invitations i WHERE lower(i.email) = lower(%(e)s) AND """ + _LIVE + """
+               AND i.expires_at > NOW()
+            LIMIT 1
+        """, {"e": email}).fetchone() is not None
+
+
+def family_invitations(fid: int) -> Dict[int, Row]:
+    """Live invitations of the family by member, with `expired`."""
+    with connect() as c:
+        rows = c.execute(f"""
+            SELECT i.*, i.expires_at <= NOW() AS expired FROM invitations i
+             WHERE i.family_id = %s AND {_LIVE}
+        """, (fid,)).fetchall()
+    return {r["member_id"]: r for r in rows}
+
+
+def linked_emails(fid: int) -> Dict[int, str]:
+    """The address each signed-in member joined with (may differ from the invited one)."""
+    with connect() as c:
+        rows = c.execute("""
+            SELECT DISTINCT ON (a.member_id) a.member_id, a.email FROM app_accounts a
+              JOIN members m ON m.id = a.member_id
+             WHERE m.family_id = %s ORDER BY a.member_id, a.id DESC
+        """, (fid,)).fetchall()
+    return {r["member_id"]: r["email"] for r in rows}
+
+
+def invites_last_day(fid: int) -> Row:
+    """How many invitations the family sent in 24 hours, and when the oldest leaves the window."""
+    with connect() as c:
+        return c.execute("""
+            SELECT count(*) AS n,
+                   EXTRACT(EPOCH FROM min(created_at) + INTERVAL '1 day' - NOW()) AS left_s
+              FROM invitations WHERE family_id = %s AND created_at > NOW() - INTERVAL '1 day'
+        """, (fid,)).fetchone()
+
+
+def email_elsewhere(email: str, mid: int) -> bool:
+    """Another member (any family) has this address, or an account with it belongs to another member."""
+    with connect() as c:
+        return c.execute("""
+            SELECT 1 FROM members WHERE lower(email) = lower(%(e)s) AND id <> %(mid)s
+               AND removed_at IS NULL
+            UNION ALL
+            SELECT 1 FROM app_accounts a JOIN members m ON m.id = a.member_id
+             WHERE lower(a.email) = lower(%(e)s) AND a.member_id <> %(mid)s
+               AND m.removed_at IS NULL
+            LIMIT 1
+        """, {"e": email, "mid": mid}).fetchone() is not None
+
+
+def create_invitation(fid: int, mid: int, email: str, by: int, token_hash: str,
+                      deliver: Any) -> Optional[Row]:
+    """
+    The member gets this email and the app; the old live invitation is
+    cancelled and a new one written; then deliver() sends the letter, all
+    in one transaction: if the letter fails, nothing stays. None if the
+    member is gone. Raises UniqueViolation if the email is taken.
+    """
+    with connect() as c:
+        m = c.execute("""SELECT * FROM members WHERE id = %s AND family_id = %s
+                          AND removed_at IS NULL FOR UPDATE""", (mid, fid)).fetchone()
+        if m is None:
+            return None
+        c.execute("""UPDATE members SET email = %s, email_signs_in = FALSE, can_use_app = TRUE
+                      WHERE id = %s""", (email, mid))
+        c.execute(f"UPDATE invitations i SET cancelled_at = NOW() WHERE member_id = %s AND {_LIVE}",
+                  (mid,))
+        inv = c.execute(f"""
+            INSERT INTO invitations (family_id, member_id, email, token_hash, invited_by, expires_at)
+            VALUES (%s, %s, %s, %s, %s, NOW() + INTERVAL '{INVITE_DAYS} days') RETURNING *
+        """, (fid, mid, email, token_hash, by)).fetchone()
+        deliver()
+        return inv
+
+
+def cancel_invitations(fid: int, mid: int) -> int:
+    with connect() as c:
+        return c.execute(f"""UPDATE invitations i SET cancelled_at = NOW()
+                              WHERE family_id = %s AND member_id = %s AND {_LIVE}""",
+                         (fid, mid)).rowcount
+
+
+_INVITATION = f"""
+    SELECT i.*, i.expires_at <= NOW() AS expired, {_LIVE} AS live,
+           f.name AS family_name, m.name AS member_name, m.removed_at AS member_removed,
+           m.can_use_app, m.is_owner, b.name AS inviter_name
+      FROM invitations i
+      JOIN families f ON f.id = i.family_id
+      JOIN members m ON m.id = i.member_id
+      LEFT JOIN members b ON b.id = i.invited_by
+"""
+
+
+def invitation_by_hash(token_hash: str) -> Optional[Row]:
+    with connect() as c:
+        return c.execute(_INVITATION + " WHERE i.token_hash = %s", (token_hash,)).fetchone()
+
+
+def invitation_for_email(email: str) -> Optional[Row]:
+    """The newest live, unexpired invitation to this address, if any."""
+    with connect() as c:
+        return c.execute(_INVITATION + f""" WHERE lower(i.email) = lower(%s) AND {_LIVE}
+                                              AND i.expires_at > NOW()
+                                            ORDER BY i.id DESC LIMIT 1""", (email,)).fetchone()
+
+
+def has_account(email: str) -> bool:
+    """Some account with this address signed in to the app before (sign in, not create a password)."""
+    with connect() as c:
+        return c.execute("SELECT 1 FROM app_accounts WHERE lower(email) = lower(%s) LIMIT 1",
+                         (email,)).fetchone() is not None
+
+
+def accept_invitation(inv_id: int, uid: str, email: str, by_invitation: bool) -> Optional[str]:
+    """
+    Link the account to the invited member and use the invitation, once.
+    Returns None on success, else the reason: "bad_invitation" (used,
+    cancelled, expired, member gone) or "already_joined" (the member has
+    another account, or this account belongs to someone).
+    """
+    with connect() as c:
+        inv = c.execute(f"""SELECT i.*, i.expires_at <= NOW() AS expired FROM invitations i
+                             WHERE i.id = %s AND {_LIVE} FOR UPDATE""", (inv_id,)).fetchone()
+        if inv is None or inv["expired"]:
+            return "bad_invitation"
+        m = c.execute("""SELECT * FROM members WHERE id = %s AND removed_at IS NULL FOR UPDATE""",
+                      (inv["member_id"],)).fetchone()
+        if m is None:
+            return "bad_invitation"
+        if c.execute("SELECT 1 FROM app_accounts WHERE member_id = %s OR firebase_uid = %s",
+                     (m["id"], uid)).fetchone():
+            return "already_joined"
+        c.execute("""INSERT INTO app_accounts (firebase_uid, email, member_id, by_invitation)
+                     VALUES (%s, %s, %s, %s)""", (uid, email, m["id"], by_invitation))
+        c.execute("UPDATE invitations SET used_at = NOW(), used_by_uid = %s WHERE id = %s",
+                  (uid, inv_id))
+        return None
+
+
+PREVIEW_WINDOW_S = 3600
+
+
+def preview_allowed(ip: str, limit: int) -> Optional[int]:
+    """Count this preview; None if allowed, else seconds to wait. Old rows are cleared here."""
+    with connect() as c:
+        c.execute("DELETE FROM invitation_previews WHERE at < NOW() - INTERVAL '1 day'")
+        row = c.execute(f"""
+            SELECT count(*) AS n,
+                   EXTRACT(EPOCH FROM min(at) + INTERVAL '{PREVIEW_WINDOW_S} seconds' - NOW()) AS left_s
+              FROM invitation_previews
+             WHERE ip = %s AND at > NOW() - INTERVAL '{PREVIEW_WINDOW_S} seconds'
+        """, (ip,)).fetchone()
+        if row["n"] >= limit:
+            return max(1, int(row["left_s"] or 1))
+        c.execute("INSERT INTO invitation_previews (ip) VALUES (%s)", (ip,))
+        return None

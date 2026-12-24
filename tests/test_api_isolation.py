@@ -198,7 +198,9 @@ for method, path in [("POST", f"/items/task/{FAMILY_TASK}/done"),
                      ("POST", "/family/members"),
                      ("DELETE", "/family/members/3"),
                      ("GET", "/chat"),
-                     ("POST", "/chat")]:
+                     ("POST", "/chat"),
+                     ("POST", "/family/members/2/invitation"),
+                     ("DELETE", "/family/members/2/invitation")]:
     body = {"text": "x", "client_id": "g1"} if path == "/chat" else (
         {"can_edit_tasks": True} if method == "PATCH" else
         {"name": "x", "kind": "adult"} if path == "/family/members" else

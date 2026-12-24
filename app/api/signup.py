@@ -63,23 +63,46 @@ def signup_allowed(email: str) -> bool:
 
 
 def _state(claims: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    member: the account is linked. invited: a live invitation to this
+    address (docs/app-signup.md, B5), or an address that signs in by
+    itself (typed before invitations). no_family: neither.
+    """
     uid, email = claims["sub"], claims["email"]
     member = accounts.member_by_uid(uid)
     if member is not None:
         return {"state": "member", "member": member}
+    inv = accounts.invitation_for_email(email)
+    if inv is not None and not inv["member_removed"]:
+        return {"state": "invited", "member": None, "invitation": inv}
     invited = accounts.member_by_email(email)
     if invited is not None and (invited["is_owner"] or invited["can_use_app"]):
-        return {"state": "invited", "member": invited}
+        return {"state": "invited", "member": invited, "invitation": None}
     return {"state": "no_family", "member": None}
+
+
+def _invitation_out(st: Dict[str, Any]) -> Dict[str, Any]:
+    inv = st.get("invitation")
+    if inv is not None:
+        return {"family_name": inv["family_name"], "inviter_name": inv["inviter_name"],
+                "member_name": inv["member_name"]}
+    m = st["member"]
+    fam = accounts.family(m["family_id"])
+    owner = next((x for x in accounts.members(m["family_id"]) if x["is_owner"]), None)
+    return {"family_name": fam["name"], "inviter_name": owner["name"] if owner else None,
+            "member_name": m["name"]}
 
 
 def account(claims: Dict[str, Any]) -> Dict[str, Any]:
     """GET /account: for any verified account, with a family or not."""
     st = _state(claims)
     email = claims["email"]
-    can_create = (st["state"] == "no_family" and not accounts.has_any_member(email)
+    can_create = (st["state"] == "no_family" and not accounts.email_claimed(email)
                   and signup_allowed(email))
-    return {"email": email, "state": st["state"], "can_create_family": can_create}
+    out = {"email": email, "state": st["state"], "can_create_family": can_create}
+    if st["state"] == "invited":
+        out["invitation"] = _invitation_out(st)
+    return out
 
 
 @lru_cache(maxsize=1)
@@ -108,7 +131,7 @@ def create_family(claims: Dict[str, Any], body: Dict[str, Any],
     if st["state"] == "invited":
         raise ApiError(409, "invited")
     email = claims["email"]
-    if accounts.has_any_member(email) or not signup_allowed(email):
+    if accounts.email_claimed(email) or not signup_allowed(email):
         raise ApiError(403, "signup_closed")
     for k in ("name", "my_name", "timezone"):
         if k not in body:

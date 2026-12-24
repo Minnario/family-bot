@@ -154,6 +154,11 @@ r = post("/family/members", {"name": "Kate", "kind": "adult", "relation": "partn
 KATE = r.json().get("id")
 check("взрослый: партнёр, права взрослого", r.status_code == 200 and r.json()["relation"] == "partner"
       and r.json()["can_edit_tasks"] is True and r.json()["email"] == "kate@example.com", r.text)
+r = client.get("/me", headers=h("kate"))
+check("вписанный адрес без приглашения не впускает (миграция 024)",
+      r.status_code == 403 and r.json()["error"] == "not_invited", r.text)
+# As if Kate accepted an invitation (tests/test_api_invitations.py).
+sql("UPDATE members SET email_signs_in = TRUE WHERE id = %s", (KATE,))
 r = post("/family/members", {"name": "Tom", "kind": "child", "is_admin": True}, "new")
 check("ребёнок-админ → 400", r.status_code == 400 and r.json()["field"] == "is_admin", r.text)
 r = post("/family/members", {"name": "Tom", "kind": "kid"}, "new")

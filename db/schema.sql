@@ -435,6 +435,10 @@ CREATE TABLE members (
     -- Address the member signs in to the app with (Firebase). Unique across
     -- all families, case ignored (index below). NULL = not invited yet.
     email              TEXT,
+    -- The email alone lets its owner in on the first sign-in (migration
+    -- 024). The API writes FALSE with every email it sets: since then
+    -- only an invitation links an account.
+    email_signs_in     BOOLEAN     NOT NULL DEFAULT TRUE,
 
     created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 
@@ -464,10 +468,43 @@ CREATE TABLE app_accounts (
     email         TEXT        NOT NULL,
     member_id     INTEGER     NOT NULL REFERENCES members(id) ON DELETE CASCADE,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    last_seen_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    last_seen_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    -- Linked by an invitation sent to this very address (migration 024):
+    -- may enter although Firebase says "not verified".
+    by_invitation BOOLEAN     NOT NULL DEFAULT FALSE
 );
 
 CREATE INDEX idx_app_accounts_member ON app_accounts (member_id);
+
+
+-- Invitations to the app (migration 024, docs/app-signup.md part B).
+-- Only the hash of the token is stored.
+CREATE TABLE invitations (
+    id           SERIAL      PRIMARY KEY,
+    family_id    INTEGER     NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+    member_id    INTEGER     NOT NULL REFERENCES members(id)  ON DELETE CASCADE,
+    email        TEXT        NOT NULL,
+    token_hash   TEXT        NOT NULL UNIQUE,         -- sha256 hex of the token
+    invited_by   INTEGER              REFERENCES members(id) ON DELETE SET NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at   TIMESTAMPTZ NOT NULL,
+    used_at      TIMESTAMPTZ,
+    used_by_uid  TEXT,
+    cancelled_at TIMESTAMPTZ
+);
+
+CREATE UNIQUE INDEX idx_invitations_live ON invitations (member_id)
+    WHERE used_at IS NULL AND cancelled_at IS NULL;
+CREATE INDEX idx_invitations_email ON invitations (lower(email))
+    WHERE used_at IS NULL AND cancelled_at IS NULL;
+CREATE INDEX idx_invitations_family ON invitations (family_id, created_at);
+
+-- Who asked to see an invitation without signing in: a limit per address.
+CREATE TABLE invitation_previews (
+    ip  TEXT        NOT NULL,
+    at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX idx_invitation_previews ON invitation_previews (ip, at);
 
 
 -- What removing a member cancelled, for a restore within 30 days
