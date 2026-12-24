@@ -148,5 +148,31 @@ back = sql("SELECT telegram_user_id FROM members WHERE id = 2")
 check("Telegram id занят другим — не возвращается, без ошибки", back == (None,), str(back))
 sql("UPDATE members SET telegram_user_id = NULL WHERE name = 'Глеб'")
 
+print("\nReview 2, finding 8: uploads are parsed off the event loop")
+import asyncio  # noqa: E402
+
+from api import files as F  # noqa: E402
+
+on_loop = []
+orig_parse = F.parse_form
+
+
+def spy(*a):
+    try:
+        asyncio.get_running_loop()
+        on_loop.append(True)
+    except RuntimeError:
+        on_loop.append(False)
+    return orig_parse(*a)
+
+
+F.parse_form = spy
+model("ок")
+client.post("/chat/files", data={"text": "фото", "client_id": "f1"},
+            files=[("files", ("a.png", b"\x89PNG\r\n\x1a\n" + b"0" * 100, "image/png"))],
+            headers=H)
+F.parse_form = orig_parse
+check("разбор файлов не в потоке событий", on_loop == [False], str(on_loop))
+
 print(f"\n{'ПРОВАЛЕНО ' + str(len(failures)) if failures else 'ВСЁ ПРОШЛО'}")
 sys.exit(1 if failures else 0)

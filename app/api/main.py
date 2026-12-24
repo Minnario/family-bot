@@ -233,7 +233,10 @@ async def chat_files(request: Request,
         body += chunk
         if len(body) > files.MAX_BODY_BYTES:
             raise ApiError(413, "too_big")
-    fields, raw = files.parse_form(request.headers.get("content-type", ""), bytes(body))
+    # Up to 13 MB to parse: not on the event loop, or /today and /me of
+    # every family wait for it (review 24.12, finding 8).
+    ctype = request.headers.get("content-type", "")
+    fields, raw = await asyncio.to_thread(lambda: files.parse_form(ctype, bytes(body)))
     del body
     return await _in_chat_pool(chat.send_files, member, fields, raw)
 
