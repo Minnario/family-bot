@@ -369,7 +369,7 @@ m = FakeModel(call("create_task", title="Christmas Party", member="Вова", da
 L.handle_agent_message("Vova - Christmas Party 20.02 7pm", CHAT, user_id=VOVA_TG, client=m)
 hist = sql("SELECT content FROM agent_messages WHERE role = 'assistant' ORDER BY id DESC LIMIT 1")[0]["content"]
 check("в истории: дело сохранено в базе, с днём и временем",
-      "[saved in the database: create_task #" in hist and "«Christmas Party» 2038-02-20 19:00, Вова" in hist,
+      L.RECORD + "create_task #" in hist and "«Christmas Party» 2038-02-20 19:00, Вова" in hist,
       hist)
 m = FakeModel(call("create_task", title="Christmas Party", member="Вова", date="2038-02-20",
                    hour=7, part_of_day="evening"), say("Записал."))

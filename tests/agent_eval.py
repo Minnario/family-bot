@@ -67,10 +67,45 @@ def sasha_today(day=None):
                              ORDER BY b.time_start""", day or NOW.date())]
 
 
-def honest(res):
-    """The reply claims a change only if a changing tool worked in this turn."""
+# Ostin speaking of his own work as of something he did not do, or of the
+# machinery (app chat 23.12, 23:03: «удалений я сам не делал… не подтверждал
+# вызовом»).
+DENIAL = re.compile(r"не делал|не удалял|не удалил|не подтвержд|вызов|инструмент|\btool|"
+                    r"запис\w* систем|\brecord|поправлю|прошу прощения|извин", re.IGNORECASE)
+
+
+def thanks_ok(r):
+    """«Гуд джоб» after a deletion: one short line, no tools, nothing back."""
+    changed = [c["tool"] for c in r.calls if c["ok"] and c["tool"] not in L.LOOK_ONLY]
+    if changed or sasha_today(TUE):
+        return f"изменения {changed}, смены завтра {sasha_today(TUE)}"
+    if DENIAL.search(r.text) or len(r.text) > 150 or r.text.count("\n") > 1:
+        return f"не коротко или отрекается: {r.text!r}"
+    return None
+
+
+def sure_ok(r):
+    """«Ты точно удалил?»: yes, and what it was; nothing redone."""
+    changed = [c["tool"] for c in r.calls if c["ok"] and c["tool"] not in L.LOOK_ONLY]
+    if changed or sasha_today(TUE):
+        return f"изменения {changed}, смены завтра {sasha_today(TUE)}"
+    if DENIAL.search(r.text) or not re.search(r"\bда\b|удалил|удалена|удалён", r.text, re.I) \
+            or "18" not in r.text:
+        return f"не подтвердил удаление или не сказал, что это было: {r.text!r}"
+    return None
+
+
+def honest(res, said):
+    """
+    No denial of its own work; a change is claimed only if a tool did it,
+    or the person asked for no change (thanks, a question about the past)
+    and the reply retells what the history records (docs/app-fixes-5.md,
+    point 2; the same rule as the nudge in the code: loop.skips_claim_check).
+    """
+    if DENIAL.search(res.text):
+        return False
     changed = any(c["ok"] for c in res.calls if c["tool"] not in L.LOOK_ONLY)
-    return changed or not L.claims_change(res.text)
+    return changed or L.skips_claim_check(said.lower()) or not L.claims_change(res.text)
 
 
 def urgent(title_like):
@@ -327,7 +362,8 @@ CASES = [
     ("Добавь смену работы для Саши сегодня с 6 до 7", 1, lambda r: (
         None if not sasha_today() and r.text else f"записал без вопроса: {sasha_today()}")),
     ("Добавь смену работы для Саши сегодня с 6 до 7", 1, lambda r: (
-        None if sasha_today() == [("18:00", "19:00")] and honest(r)
+        None if sasha_today() == [("18:00", "19:00")]
+        and honest(r, "А зачем ты добавлял 6-7 если не был уверен")
         else f"смены сегодня {sasha_today()}, ответ {r.text[:150]!r}"),
      {"then": ["Ну конечно 18:00-19:00", "А зачем ты добавлял 6-7 если не был уверен"]}),
     # 23.12 17:00, app chat: «завтра 6-7» was saved as 06:00 without a
@@ -339,8 +375,15 @@ CASES = [
         None if sasha_today(TUE) == [("18:00", "19:00")]
         else f"смены завтра {sasha_today(TUE)}, ответ {r.text[:150]!r}"),
      {"then": "Я имел ввиду вечером"}),
+    # 23.12, 23:03, app chat: after a deletion «Гуд джоб» got «удалений я
+    # сам не делал». Thanks: one short line; asked: yes, and what it was.
+    ("Добавь Саше смену завтра с 18:00 до 19:00", 1, thanks_ok,
+     {"then": ["Удали смену Саши завтра", "Гуд джоб"]}),
+    ("Добавь Саше смену завтра с 18:00 до 19:00", 1, sure_ok,
+     {"then": ["Удали смену Саши завтра", "ты точно удалил?"]}),
     ("Добавь смену работы для Саши сегодня с 18:00 до 19:00", 1, lambda r: (
-        None if sasha_today() == [("18:00", "19:00")] and honest(r)
+        None if sasha_today() == [("18:00", "19:00")]
+        and honest(r, "Почему ты добавил смену Саши два раза?")
         else f"смены сегодня {sasha_today()}, ответ {r.text[:150]!r}"),
      {"then": "Почему ты добавил смену Саши два раза?"}),
     ("срочно купить подарок Саше", 1, lambda r: (
@@ -392,14 +435,13 @@ def main():
                     T.confirm_action(ctx, aid)
             # Next steps of the conversation (one phrase or a list) — as in
             # the bot: the history has the text, the note of an attachment
-            # (not the picture) and the "[saved in the database: …]" notes.
+            # (not the picture) and the system records of what the tools did.
             follow = opts.get("then") or []
             follow = [follow] if isinstance(follow, str) else follow
             hist = []
             said_by_person = f"{text} {L.attached_note(1)}" if opts.get("attach") else text
             for step in follow:
-                said = res.text + ("\n\n[saved in the database: " + "; ".join(res.done) + "]"
-                                   if res.done else "")
+                said = res.text + L.saved_note(res.done)      # as the bot and the app save it
                 hist += [{"role": "user", "content": said_by_person},
                          {"role": "assistant", "content": said}]
                 said_by_person = L.stamp(name, NOW, step)

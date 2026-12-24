@@ -178,7 +178,8 @@ def keep_done(fid: int, msg_id: int, notes: List[str]) -> None:
             UPDATE app_chat_messages
                SET content = content || %s, updated_at = NOW()
              WHERE family_id = %s AND id = %s
-        """, ("\n\n[already saved in the database before an error, do not repeat: "
+        """, ("\n\n[system record, not written by the person — saved in the database before "
+              "an error, do not repeat: "
               + "; ".join(notes) + "]", fid, msg_id))
 
 

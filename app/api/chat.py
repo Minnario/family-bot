@@ -257,8 +257,9 @@ def _turn(member: Dict[str, Any], msg_id: int, text: str, content: str,
         if answer is not None:
             pending = _open_proposals(fid, member["id"])
             if pending:
+                record = loop.typed_record(ctx, pending, answer)
                 note = loop.typed_notes(ctx, pending, answer, ru)
-                chatdb.insert_reply(fid, msg_id, note, note, [], [], [])
+                chatdb.insert_reply(fid, msg_id, note, note + record, [], [], [])
                 return _answer(fid, msg_id)
 
         history = loop.history_pairs(chatdb.history_rows(fid, loop.HISTORY_MESSAGES))
@@ -332,7 +333,7 @@ def press(member: Dict[str, Any], action_id: int, yes: bool) -> Dict[str, Any]:
 
     ru = loop.is_ru(act["summary"])
     with chatdb.family_turn(fid):     # not in the middle of a chat turn (finding 2)
-        note, _, answered = loop.confirm_note(ctx, action_id, yes, ru)
+        note, ok, answered = loop.confirm_note(ctx, action_id, yes, ru)
     if answered:
         # For the agent's history (hidden in the chat): otherwise on «what
         # about the plan?» it would not know the plan was accepted.
@@ -341,5 +342,6 @@ def press(member: Dict[str, Any], action_id: int, yes: bool) -> Dict[str, Any]:
                              f"(pressed {'Yes' if yes else 'No'} on the confirmation)")
         uid = chatdb.insert_user(fid, member["id"], pressed, pressed, None,
                                  status="running", hidden=True)
-        chatdb.insert_reply(fid, uid, note, note, [], [], [], hidden=True)
+        chatdb.insert_reply(fid, uid, note, note + loop.confirm_record(act["summary"], yes, ok),
+                            [], [], [], hidden=True)
     return {"action": _action_out(chatdb.actions(fid, [action_id])[0]), "note": note}

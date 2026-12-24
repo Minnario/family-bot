@@ -32,7 +32,8 @@ WITH_DB = ["test_agent_tools.py", "test_agent_loop.py", "test_sdk_requests.py",
            "test_api_items.py", "test_api_calendar.py",
            "test_api_tasks.py", "test_api_settings.py", "test_api_chat.py",
            "test_done_notes.py", "test_block_guard.py",
-           "test_api_fixes2.py", "test_api_files.py"]
+           "test_api_fixes2.py", "test_api_files.py",
+           "test_fixes5.py"]
 
 
 def main() -> int:

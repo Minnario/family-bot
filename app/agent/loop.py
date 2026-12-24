@@ -127,6 +127,11 @@ WEEKDAYS_RU = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 WEEKDAYS_EN = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 
+def _task_line(t: Dict[str, Any]) -> str:
+    when = " ".join(x for x in (t.get("date") or "no date", t.get("time") or "") if x)
+    return f"#{t.get('id')} «{t.get('title', '')}» {when}, {t.get('member', 'Family')}"
+
+
 def _block_note(out: Dict[str, Any]) -> str:
     b = out.get("block") or {}
     when = b.get("date") or "weekdays " + ",".join(str(w) for w in b.get("weekdays") or [])
@@ -140,10 +145,12 @@ def _block_note(out: Dict[str, Any]) -> str:
 NOTES = {
     "set_block": lambda o: ("already existed " if o.get("existing") else "set_block ")
     + _block_note(o),
-    "delete_block": lambda o: f"delete_block #{o['deleted']}",
-    "complete_task": lambda o: f"complete_task {o.get('done')}",
-    "cancel_tasks": lambda o: "cancel_tasks " + ", ".join(
-        f"#{t['id']} «{t['title']}»" for t in o.get("cancelled") or []),
+    # Deletions and closings say what it was: person, day, time (fixes 5:
+    # "delete_block #22" alone made the model deny its own deletion).
+    "delete_block": lambda o: "deleted " + _block_note(o),
+    "complete_task": lambda o: "completed " + _task_line(o.get("completed") or {}),
+    "cancel_tasks": lambda o: "cancelled " + ", ".join(
+        _task_line(t) for t in o.get("cancelled") or []),
     "update_series": lambda o: f"update_series #{o.get('series_id')} «{o.get('title', '')}"
     f"» from {o.get('starts') or '-'} until {o.get('ends') or '-'}, "
     f"reminders {o.get('reminders')}",
@@ -160,6 +167,27 @@ NOTES = {
 # Tools whose result is a proposal (needs ✅) or a task/series: noted below.
 NOTED_ELSEWHERE = {"create_task", "create_series", "update_task", "cancel_series",
                    "propose_shifts", "propose_tasks", "set_rule", "plan_week"}
+
+
+# The record of what the tools did, added by the code to Ostin's reply in
+# the history. Says plainly that the system wrote it: models read the old
+# "[saved in the database: …]" as their own words and "corrected" them
+# (app chat 23.12, 17:01 and 22:37). The prompt explains both forms.
+RECORD = "[system record, not written by you — the tools did this: "
+
+
+def confirm_record(summary: str, yes: bool, ok: bool) -> str:
+    """The system record of a ✅ / ✖: what exactly was confirmed or declined."""
+    if not summary:
+        return ""
+    what = ("confirmed and saved" if yes and ok else "declined, nothing saved" if not yes
+            else "not done (expired or already answered)")
+    return saved_note([f"{what}: {summary}"])
+
+
+def saved_note(done: List[str]) -> str:
+    """The record appended to a reply in the history ('' if nothing was done)."""
+    return f"\n\n{RECORD}" + "; ".join(done) + "]" if done else ""
 
 
 def done_note(tool: str, out: Dict[str, Any]) -> str:
@@ -187,7 +215,7 @@ def done_note(tool: str, out: Dict[str, Any]) -> str:
         when = " ".join(x for x in (task.get("date") or "no date", task.get("time") or "") if x)
         tag = ("family task given to the person" if out.get("transferred")
                else "already existed" if out.get("existing") else tool)
-        return f"{tag} #{task['id']} «{task['title']}» {when}, {task.get('member', 'Family')}"
+        return f"{tag} {_task_line(task)}"
     note = NOTES.get(tool)
     return note(out) if note else ""
 
@@ -511,8 +539,8 @@ NUDGE_BUTTON = (
 
 NUDGE_CLAIM = (
     "(system) Your answer says something was added, moved, changed or deleted, but no tool "
-    "has changed anything yet in reply to this message. What earlier turns saved (see "
-    "\"[saved in the database: …]\") is saved: never create it again. If this message asks "
+    "has changed anything yet in reply to this message. What earlier turns saved (see the "
+    "system records in square brackets) is saved: never create it again. If this message asks "
     "for a new change, call the tool now. Otherwise correct your answer: say only what is "
     "already there, and change nothing.")
 
@@ -549,7 +577,65 @@ def claims_change(text: str) -> bool:
                for m in CHANGE_CLAIM.finditer(text))
 
 
-def _nudge(res: "AgentResult", text: str, has_attachment: bool) -> Optional[str]:
+# An explicit request: an imperative or infinitive («добавь», «удалить», "add").
+# Whole words: «удалил» (past tense, as in «ты точно удалил?») is not one.
+REQUEST_VERB = re.compile(
+    r"\b(добавь(те)?|добавить|запиши(те)?|записать|поставь(те)?|поставить|удали(те)?|удалить|"
+    r"убери(те)?|убрать|отмени(те)?|отменить|перенеси(те)?|перенести|измени(те)?|изменить|"
+    r"поменяй(те)?|поменять|сдвинь(те)?|сдвинуть|закрой(те)?|закрыть|создай(те)?|создать|"
+    r"сделай(те)?|напомни(те)?|напомнить|додай(те)?|видали(ть)?|скасуй(те)?|"
+    r"add|delete|remove|cancel|move|change|put|set|schedule|create|book|close)\b",
+    re.IGNORECASE)
+
+# A question about what was already done: «ты точно удалил?», «уже добавил?»,
+# "did you delete it?". Past tense of a changing verb, or did/have you, in a
+# message with "?".
+PAST_CHANGE = re.compile(
+    r"\b(добавил|записал|поставил|удалил|убрал|отменил|перен[её]с|перенесл|изменил|"
+    r"поменял|сдвинул|закрыл|создал|сделал|напомнил|додав|видалив|скасував)\w*|"
+    r"\b(did|have|has)\s+(you|it|that|this)\b|"
+    r"\b(added|deleted|removed|cancel+ed|moved|changed|created|booked|closed)\b",
+    re.IGNORECASE)
+
+# Only thanks or praise, nothing else (fixes 5): «Гуд джоб», «спасибо!», "👍".
+SMALL_TALK = re.compile(
+    r"^\W*((спасибо|спс|благодарю|дякую|thanks?|thank you|thx|ty|гуд джоб|good job|"
+    r"great job|nice|молодец|молодчина|отлично|супер|класс|круто|красава|умница|"
+    r"perfect|great|awesome|cool|👍|🙏|❤️|🔥|😊)\W*)+$", re.IGNORECASE)
+
+
+def current_said(user_text: Any) -> str:
+    """The person's own words of this message, without the "[Name, time]" stamp."""
+    return _recent_user_text(user_text, None)
+
+
+def asks_about_past(said: str) -> bool:
+    """«ты точно удалил?»: a question about a change already made, no new request."""
+    said = said or ""
+    # "did you delete it?": the verb after did is a plain form, not a request.
+    rest = re.sub(r"\bdid\s+(you|it|that|this)\s+(really\s+)?\w+", " ", said,
+                  flags=re.IGNORECASE)
+    return ("?" in said and bool(PAST_CHANGE.search(said))
+            and not REQUEST_VERB.search(rest))
+
+
+def skips_claim_check(said: str) -> bool:
+    """
+    The person asked for no change: thanks, or a question about the past. There
+    a reply saying "deleted" retells what the history records, it is true
+    (fixes 5). Every other message is checked: requests often have no
+    command verb («купить молоко», «Севе бассейн», «нужно к врачу»), and a
+    false "added" there must not pass.
+    """
+    return is_small_talk(said) or asks_about_past(said)
+
+
+def is_small_talk(said: str) -> bool:
+    return bool(SMALL_TALK.match((said or "").strip()))
+
+
+def _nudge(res: "AgentResult", text: str, has_attachment: bool,
+           current: str = "x") -> Optional[str]:
     """
     Модель закончила, ничего не сделав, хотя должна была.
 
@@ -563,6 +649,9 @@ def _nudge(res: "AgentResult", text: str, has_attachment: bool) -> Optional[str]
     if "✅" in text and not res.actions:
         return NUDGE_BUTTON
     changed = any(c["ok"] for c in res.calls if c["tool"] not in LOOK_ONLY)
+    # Thanks or «ты точно удалил?»: no change was asked (skips_claim_check).
+    if skips_claim_check(current):
+        return None
     # A tool asked back (ask / options): the model is passing the question
     # on, pushing it to "call the tool now" would act without an answer
     # (review 23.12, finding 7).
@@ -626,6 +715,9 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
         isinstance(b, dict) and b.get("type") in ("image", "document") for b in user_text)
     # Changing tools refuse in a turn with a file (tools.run_tool, point 7).
     ctx.attachment = has_attachment
+    current = current_said(user_text)
+    # Only thanks: every tool refuses, one short line (fixes 5).
+    ctx.small_talk = not has_attachment and is_small_talk(current)
 
     # An API error mid-turn (timeout, no balance) propagates, but what the
     # turn already did travels with it as exc.partial: the app keeps it,
@@ -653,7 +745,7 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
             # в истории — и API отвечает 400 (agent_eval 15.12: «tool_use ids
             # were found without tool_result blocks» после напоминания).
             if not uses:
-                nudge = None if nudged else _nudge(res, text, has_attachment)
+                nudge = None if nudged else _nudge(res, text, has_attachment, current)
                 if nudge and res.rounds <= MAX_TOOL_ROUNDS:
                     # Один раз возвращаем модели напоминание — и она доделывает.
                     nudged = True
@@ -817,8 +909,7 @@ def agent_turn(ctx: tools.Ctx, member: Dict[str, Any], content: Any,
     # Сам календарь в историю не кладём (длинный и устареет) — только отметку.
     for c in res.calendars:
         saved_reply += f"\n\n[calendar {c['from']}..{c['to']} shown to the person]"
-    if res.done:
-        saved_reply += "\n\n[saved in the database: " + "; ".join(res.done) + "]"
+    saved_reply += saved_note(res.done)
 
     # The one-time introduction survives the trimming next to a calendar
     # below: without this a first «что на неделе» lost it.
@@ -989,7 +1080,7 @@ def on_confirm(chat_id: int, user_id: int, action_id: int, yes: bool,
     store.save_turn(ctx.family_id, chat_id, member["id"],
                     stamp(member["name"], datetime.now(tz),
                           f"(pressed {'Yes' if yes else 'No'} on the confirmation)"),
-                    note)
+                    note + confirm_record(store.pending_summary(ctx.family_id, action_id), yes, ok))
     return note, ok
 
 
@@ -1025,6 +1116,12 @@ def confirm_note(ctx: tools.Ctx, action_id: int, yes: bool, ru: bool) -> Tuple[s
     return note, bool(out.get("ok")), True
 
 
+def typed_record(ctx: tools.Ctx, pending: List[Dict[str, Any]], yes: bool) -> str:
+    """System record for the history of a typed «да» / «нет»: what each proposal was."""
+    return "".join(confirm_record(store.pending_summary(ctx.family_id, a["id"]), yes, True)
+                   for a in pending) if ctx.can_edit() else ""
+
+
 def typed_notes(ctx: tools.Ctx, pending: List[Dict[str, Any]], yes: bool, ru: bool) -> str:
     """A typed «да» / «нет» on the open proposals: the same as pressing ✅ / ✖ on each."""
     notes = []
@@ -1058,7 +1155,8 @@ def _resolve_typed(ctx: tools.Ctx, chat_id: int, member: Dict[str, Any],
     reply = typed_notes(ctx, pending, yes, ru)
     tz = ZoneInfo(store.family(ctx.family_id)["timezone"])
     store.save_turn(ctx.family_id, chat_id, member["id"],
-                    stamp(member["name"], datetime.now(tz), text), reply)
+                    stamp(member["name"], datetime.now(tz), text),
+                    reply + typed_record(ctx, pending, yes))
     return Reply(escape(reply), None, None, True)
 
 

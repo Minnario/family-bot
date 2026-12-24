@@ -257,11 +257,11 @@ check("сбой посреди хода → 503", r.status_code == 503 and r.jso
 check("дело из первого раунда сохранено",
       sql("SELECT count(*) FROM tasks WHERE title = 'купить хлеб'")[0] == 1)
 content = sql("SELECT content FROM app_chat_messages WHERE client_id = 'fail1'")[0]
-check("сделанное записано в сообщение", "already saved" in content and "купить хлеб" in content, content)
+check("сделанное записано в сообщение", "saved in the database before an error" in content and "купить хлеб" in content, content)
 fm = model(say("Хлеб уже записан. Молоко добавить?"))
 r = post("купить хлеб и молоко", "fail1")
 last = str(fm.requests[0]["messages"][-1]["content"]) if fm.requests else ""
-check("при повторе модель видит сделанное", r.status_code == 200 and "already saved" in last, last[:300])
+check("при повторе модель видит сделанное", r.status_code == 200 and "saved in the database before an error" in last, last[:300])
 check("15. расход упавшего хода записан",
       sql("SELECT count(*) FROM message_log WHERE parsed->>'error' = 'agent_timeout' "
           "AND (parsed->>'family_id')::int = 1 AND input_tokens > 0")[0] >= 1

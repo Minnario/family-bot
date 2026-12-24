@@ -67,6 +67,9 @@ class Ctx:
     # changing tools refuse, only proposals with ✅ work (owner, 23.12;
     # docs/app-chat-files.md, point 7). Set by loop.run_agent.
     attachment: bool = False
+    # The message is only thanks or praise («спасибо», «Гуд джоб»): every
+    # tool refuses (fixes 5). Set by loop.run_agent.
+    small_talk: bool = False
 
     @classmethod
     def build(cls, family_id: int, author_id: int,
@@ -854,10 +857,12 @@ def update_task(ctx: Ctx, task_id: int, title: Optional[str] = None,
 
 def complete_task(ctx: Ctx, task_id: int) -> Dict[str, Any]:
     _need_edit(ctx)
+    before = store.get_task(ctx.family_id, int(task_id))
     done = store.set_status(ctx.family_id, [int(task_id)], "done")
     if not done:
         raise ToolError(f"no open task {task_id}")
-    return {"ok": True, "done": done}
+    # What was closed, for the history note (not only the id; see delete_block).
+    return {"ok": True, "done": done, "completed": _task_out(before)}
 
 
 def cancel_tasks(ctx: Ctx, task_ids: List[int]) -> Dict[str, Any]:
@@ -1077,11 +1082,25 @@ def propose_tasks(ctx: Ctx, tasks: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def delete_block(ctx: Ctx, block_id: int) -> Dict[str, Any]:
+    """
+    Returns what was deleted, not only the id. Case 23.12, 23:03 (app chat):
+    the history kept "delete_block #22" only, and on «Гуд джоб» the model
+    could not tie it to "Vova's three shifts are deleted" and denied it.
+    """
     _need_edit(ctx)
     row = store.delete_block(ctx.family_id, int(block_id))
     if row is None:
         raise ToolError(f"no block {block_id}")
-    return {"ok": True, "deleted": block_id}
+    who = next((m["name"] for m in ctx.members if m["id"] == row["member_id"]), "?")
+    s, e = to_min(row["time_start"]), to_min(row["time_end"])
+    out: Dict[str, Any] = {"ok": True, "deleted": block_id,
+                           "block": {"id": block_id, "member": who, "kind": row["kind"],
+                                     "time": f"{fmt(s)}–{fmt(e)}"}}
+    if row["date"]:
+        out["block"]["date"] = row["date"].isoformat()
+    if row["weekdays"]:
+        out["block"]["weekdays"] = list(row["weekdays"])
+    return out
 
 
 def set_rule(ctx: Ctx, kind: str, said: str, start: Optional[str] = None,
@@ -1631,6 +1650,12 @@ def run_tool(ctx: Ctx, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     fn = FUNCS.get(name)
     if fn is None:
         return {"ok": False, "error": f"unknown tool {name}"}
+    if ctx.small_talk:
+        # «Гуд джоб», «спасибо»: one short friendly line, nothing to look up
+        # or change (case 23.12, 23:03: thanks led to a calendar check and
+        # a retelling of old changes).
+        return {"ok": False, "error": "The message is only thanks or praise: answer with one "
+                                      "short friendly line. No tools, no report, no retelling."}
     if ctx.attachment and name not in READ_ONLY and name not in PROPOSING:
         # Text in a photo is data, not a command (point 7): it may lead to
         # a proposal with ✅/✖, never to a change. In code, not the prompt.

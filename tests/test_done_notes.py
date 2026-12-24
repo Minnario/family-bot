@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Every changing tool leaves a note in the history ("[saved in the database: …]").
+Every changing tool leaves a note in the history (loop.saved_note: the system record).
 
 Case 23.12 (app chat): set_block had no note; the next turn the model did
 not know the 18:00–19:00 shift was saved and added it a second time.

@@ -403,6 +403,14 @@ def insert_pending(fid: int, mid: Optional[int], kind: str,
         """, (fid, mid, kind, json.dumps(payload, default=str), summary)).fetchone()["id"]
 
 
+def pending_summary(fid: int, action_id: int) -> str:
+    """What a proposal says («Add work for Vova: Thu 24.12 07:00–13:00 …»), for the history."""
+    with connect() as c:
+        row = c.execute("SELECT summary FROM pending_actions WHERE id = %s AND family_id = %s",
+                        (action_id, fid)).fetchone()
+        return row["summary"] if row else ""
+
+
 def take_pending(fid: int, action_id: int, resolution: str) -> Optional[Row]:
     """
     Закрывает ожидающее действие и возвращает его — один раз.
