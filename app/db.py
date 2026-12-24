@@ -13,7 +13,8 @@ import json
 import os
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional
 
 import psycopg
 from psycopg.rows import dict_row
@@ -23,6 +24,36 @@ ROOT = Path(__file__).parent.parent
 load_dotenv(ROOT / ".env")
 
 DSN = os.environ.get("DATABASE_URL")
+
+
+# Advisory lock namespace (first key of pg_advisory_lock(int, int)): one
+# agent turn per family at a time, in the bot and in the app alike.
+LOCK_TURN = 41
+
+
+@contextmanager
+def family_turn(family_id: Optional[int]) -> Iterator[None]:
+    """
+    One agent turn per family at a time: a second one waits (review
+    23.12, finding 2; review 24.12, finding 3: the bot took no lock, so
+    Vova in Telegram and Sasha in the app at the same second could add the
+    same task twice). A session lock on its own connection, held for the
+    whole turn and released even if the turn fails. The lock lives in the
+    base, so it works across the bot and the API processes. No family: no
+    lock (the turn is refused anyway).
+    """
+    if family_id is None:
+        yield
+        return
+    conn = psycopg.connect(DSN, autocommit=True)
+    try:
+        conn.execute("SELECT pg_advisory_lock(%s, %s)", (LOCK_TURN, family_id))
+        try:
+            yield
+        finally:
+            conn.execute("SELECT pg_advisory_unlock(%s, %s)", (LOCK_TURN, family_id))
+    finally:
+        conn.close()
 
 
 def connect():

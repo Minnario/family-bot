@@ -100,5 +100,35 @@ sql("UPDATE members SET can_edit_tasks = FALSE WHERE name = 'Сева'")
 
 check("APP_SIGNUP=open без OPEN_ALLOWED работает как list", not signup.OPEN_ALLOWED)
 
+print("\nReview 2, finding 3: a bot turn takes the same family lock as the app")
+import os  # noqa: E402
+
+import router  # noqa: E402
+from agent import loop as L  # noqa: E402
+
+held = []
+
+
+def fake_turn(*a, **k):
+    with psycopg.connect(url, autocommit=True) as c:
+        got = c.execute("SELECT pg_try_advisory_lock(41, 1)").fetchone()[0]
+        if got:
+            c.execute("SELECT pg_advisory_unlock(41, 1)")
+    held.append(not got)
+    return "ok"
+
+
+os.environ["MODE"] = "agent"
+orig = (L.handle_agent_message, router.resolve_family, router.try_command)
+L.handle_agent_message = fake_turn
+router.resolve_family = lambda chat_id, user_id: 1
+router.try_command = lambda text, fid: None
+router.route_message("добавь дело", -100, 1, 7)
+router.route_media("фото", -100, 1, 7, [])
+L.handle_agent_message, router.resolve_family, router.try_command = orig
+os.environ["MODE"] = "legacy"
+check("сообщение в боте: ход под блокировкой семьи", held[:1] == [True], str(held))
+check("фото в боте: тоже", held[1:2] == [True], str(held))
+
 print(f"\n{'ПРОВАЛЕНО ' + str(len(failures)) if failures else 'ВСЁ ПРОШЛО'}")
 sys.exit(1 if failures else 0)

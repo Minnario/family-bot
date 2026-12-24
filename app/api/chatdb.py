@@ -7,17 +7,14 @@ Every query is filtered by family_id: one family never sees another's chat.
 
 import json
 import math
-from contextlib import contextmanager
-from typing import Any, Dict, Iterator, List, Optional, Tuple
-
-import psycopg
+from typing import Any, Dict, List, Optional, Tuple
 
 import db
 from api import limits
 from db import connect
 
 # Advisory lock namespaces (first key of pg_advisory_lock(int, int)).
-LOCK_TURN = 41        # one chat turn per family at a time
+LOCK_TURN = db.LOCK_TURN   # one agent turn per family at a time (bot and app)
 LOCK_ADMIT = 42       # limits checked and the message written as one step
 
 Row = Dict[str, Any]
@@ -150,23 +147,9 @@ def claim_retry(fid: int, member_id: int, msg_id: int, stale_s: int) -> str:
         return "ok" if won else "in_progress"
 
 
-@contextmanager
-def family_turn(fid: int) -> Iterator[None]:
-    """
-    One chat turn per family at a time (review finding 2): a second one
-    waits. Two turns reading the same history and calling tools at once
-    could add the same task twice. A session lock on its own connection,
-    held for the whole turn and released even if the turn fails.
-    """
-    conn = psycopg.connect(db.DSN, autocommit=True)
-    try:
-        conn.execute("SELECT pg_advisory_lock(%s, %s)", (LOCK_TURN, fid))
-        try:
-            yield
-        finally:
-            conn.execute("SELECT pg_advisory_unlock(%s, %s)", (LOCK_TURN, fid))
-    finally:
-        conn.close()
+def family_turn(fid: int):
+    """One chat turn per family at a time: the same lock as the bot (db.family_turn)."""
+    return db.family_turn(fid)
 
 
 def touch(fid: int, msg_id: int) -> None:

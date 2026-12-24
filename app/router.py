@@ -59,7 +59,9 @@ def route_message(text: str, chat_id: int,
         return command
 
     from agent.loop import handle_agent_message
-    return handle_agent_message(text, chat_id, message_id, user_id)
+    # One turn per family, as in the app chat (review 24.12, finding 3).
+    with db.family_turn(family_id):
+        return handle_agent_message(text, chat_id, message_id, user_id)
 
 
 def route_media(caption: str, chat_id: int, message_id: Optional[int],
@@ -71,5 +73,6 @@ def route_media(caption: str, chat_id: int, message_id: Optional[int],
     if current_mode() != AGENT:
         return None
     from agent.loop import handle_agent_message
-    return handle_agent_message(caption, chat_id, message_id, user_id,
-                                attachments=attachments)
+    with db.family_turn(resolve_family(chat_id, user_id)):
+        return handle_agent_message(caption, chat_id, message_id, user_id,
+                                    attachments=attachments)
