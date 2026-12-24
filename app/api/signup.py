@@ -4,9 +4,9 @@ Sign-up (docs/app-signup.md, part A): GET /account and POST /family.
 Closed by default: every new family costs AI money. APP_SIGNUP in .env:
   off   nobody creates a family (default, also for an unknown value)
   list  only the addresses in APP_SIGNUP_LIST (comma separated, case ignored)
-  open  anyone — but not before review finding 6 (docs/review-app-1.md)
-        is fixed: until then it works as list and writes an error to the
-        log (owner, 24.12: a wrong setting must not stop the API).
+  open  anyone — only after OPEN_ALLOWED is set to True in code; until
+        then it works as list and writes an error to the log (owner, 24.12:
+        a wrong setting must not stop the API).
 Addresses are never committed: they live in .env only.
 
 An account (Firebase user) is personal; one account = one family.
@@ -27,15 +27,18 @@ from api.auth import ApiError
 
 log = logging.getLogger(__name__)
 
-# Set to True by the commit that fixes review finding 6.
-FINDING_6_FIXED = False
+# Review finding 6 (docs/review-app-1.md) is fixed: the app chat leaves
+# out the words of members who cannot change tasks from the turns of
+# those who can (api/chatdb.history_rows). `open` still works as `list`:
+# the owner opens sign-up himself, by setting this to True after the
+# paid check of that fix (owner, 24.12).
+OPEN_ALLOWED = False
 
 
 def _mode() -> str:
     mode = (os.environ.get("APP_SIGNUP") or "off").strip().lower()
-    if mode == "open" and not FINDING_6_FIXED:
-        _warn("APP_SIGNUP=open is not allowed before review finding 6 is fixed: "
-              "working as list")
+    if mode == "open" and not OPEN_ALLOWED:
+        _warn("APP_SIGNUP=open is not allowed yet (signup.OPEN_ALLOWED): working as list")
         return "list"
     if mode not in ("off", "list", "open"):
         _warn(f"APP_SIGNUP={mode!r} is unknown: working as off")

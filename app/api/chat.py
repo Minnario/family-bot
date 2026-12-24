@@ -251,7 +251,7 @@ def _turn(member: Dict[str, Any], msg_id: int, text: str, content: str,
             blocks = loop.attachment_blocks([(f["media_type"], f["data"]) for f in files])
             turn = loop.agent_turn(ctx, member, blocks + [{"type": "text", "text": live}],
                                    loop.history_pairs(chatdb.history_rows(
-                                       fid, loop.HISTORY_MESSAGES)), ru, _client)
+                                       fid, loop.HISTORY_MESSAGES, member)), ru, _client)
             return _save(member, msg_id, text, turn, ru)
 
         # «да» / «нет» right after a proposal to THIS person: the same as ✅ / ✖,
@@ -266,7 +266,7 @@ def _turn(member: Dict[str, Any], msg_id: int, text: str, content: str,
                 chatdb.insert_reply(fid, msg_id, note, note + record, [], [], [])
                 return _answer(fid, msg_id)
 
-        history = loop.history_pairs(chatdb.history_rows(fid, loop.HISTORY_MESSAGES))
+        history = loop.history_pairs(chatdb.history_rows(fid, loop.HISTORY_MESSAGES, member))
         turn = loop.agent_turn(ctx, member, content, history, ru, _client)
         return _save(member, msg_id, text, turn, ru)
     except ApiError:
