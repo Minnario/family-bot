@@ -95,6 +95,9 @@ CREATE TABLE tasks (
     -- ON DELETE SET NULL: удалили шаблон — уже созданные задачи остаются,
     -- просто теряют связь с правилом. Иначе снос шаблона стёр бы историю.
     template_id  INTEGER     REFERENCES task_templates(id) ON DELETE SET NULL,
+    -- The day of the series this task was made for (migration 023). Set on
+    -- insert by tasks_series_day(), never changed by a move.
+    series_day   DATE,
 
     date         DATE,                          -- NULL = отдельные дела
     deadline     DATE,                          -- «до субботы», подсветка при приближении
@@ -155,9 +158,24 @@ CREATE INDEX idx_tasks_assignee ON tasks (assignee, date)
 --
 -- Индекс не частичный намеренно: у обычных задач template_id равен
 -- NULL, а NULL в уникальном индексе не конфликтует сам с собой.
--- Зато ON CONFLICT (template_id, date) на полном индексе выводится
+-- Зато ON CONFLICT (template_id, series_day) на полном индексе выводится
 -- однозначно, а с частичным Postgres требует повторять предикат.
-CREATE UNIQUE INDEX idx_tasks_template_once ON tasks (template_id, date);
+-- By series_day, not date (migration 023): a moved task keeps its series
+-- day, so the expansion does not create the old day again.
+CREATE UNIQUE INDEX idx_tasks_series_day ON tasks (template_id, series_day);
+
+CREATE FUNCTION tasks_series_day() RETURNS trigger AS $$
+BEGIN
+    IF NEW.template_id IS NOT NULL AND NEW.series_day IS NULL THEN
+        NEW.series_day := NEW.date;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER tasks_series_day
+    BEFORE INSERT ON tasks
+    FOR EACH ROW EXECUTE FUNCTION tasks_series_day();
 
 
 -- ------------------------------------------------------------
@@ -423,7 +441,9 @@ CREATE TABLE members (
     CONSTRAINT age_sane CHECK (age IS NULL OR age BETWEEN 0 AND 120),
     CONSTRAINT child_not_admin CHECK (kind = 'adult' OR NOT is_admin),
     CONSTRAINT owner_is_adult  CHECK (kind = 'adult' OR NOT is_owner),
-    CONSTRAINT adult_sees_all  CHECK (kind = 'child' OR can_see_all)
+    CONSTRAINT adult_sees_all  CHECK (kind = 'child' OR can_see_all),
+    -- The family chat mentions everyone's plans (migration 023).
+    CONSTRAINT chat_sees_all   CHECK (can_see_all OR NOT can_message_agent)
 );
 
 CREATE UNIQUE INDEX member_name_unique ON members (family_id, name) WHERE removed_at IS NULL;
@@ -727,6 +747,7 @@ CREATE TABLE agent_messages (
 );
 
 CREATE INDEX idx_agent_messages_chat ON agent_messages (chat_id, id DESC);
+CREATE INDEX idx_agent_messages_member ON agent_messages (member_id) WHERE role = 'user';
 
 
 CREATE TABLE digest_log (

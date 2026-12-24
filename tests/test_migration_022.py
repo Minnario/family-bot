@@ -100,6 +100,12 @@ with psycopg.connect(url, autocommit=True) as c:
     c.execute("INSERT INTO members (family_id, name) VALUES (1, 'Без роли')")
     check("имя удалённого можно занять снова", c.execute(
         "SELECT count(*) FROM members WHERE name = 'Без роли'").fetchone()[0] == 2)
+with psycopg.connect(url) as c:
+    # The later migrations too: the fresh install below has them.
+    for f in sorted(MIG.glob("*.sql")):
+        if f.name > "022_member_kinds.sql":
+            c.execute(f.read_text())
+with psycopg.connect(url, autocommit=True) as c:
     migrated = (columns(c), constraints(c))
 
 print("\nУстановка с нуля даёт ту же таблицу members")

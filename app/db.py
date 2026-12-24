@@ -785,11 +785,11 @@ def expand_templates(start: date, days: int = EXPAND_DAYS) -> int:
             cur.execute("""
                 INSERT INTO tasks
                     (title, assignee, family_id, member_id, list,
-                     template_id, date,
+                     template_id, date, series_day,
                      time_mode, time_start, time_end, daypart,
                      reminder_lead, reminder_leads, carry_over)
                 SELECT tt.title, tt.assignee, tt.family_id, tt.member_id,
-                       'scheduled', tt.id, d::date,
+                       'scheduled', tt.id, d::date, d::date,
                        tt.time_mode, tt.time_start, tt.time_end, tt.daypart,
                        tt.reminder_lead, tt.reminder_leads, FALSE
                   FROM task_templates tt
@@ -801,7 +801,9 @@ def expand_templates(start: date, days: int = EXPAND_DAYS) -> int:
                    -- a series with a period (migration 013) stays inside it
                    AND (tt.start_date IS NULL OR d::date >= tt.start_date)
                    AND (tt.end_date IS NULL OR d::date <= tt.end_date)
-                ON CONFLICT (template_id, date) DO NOTHING
+                -- series_day, not date (migration 023): a task moved to another
+                -- day still holds its series day, so it is not made again.
+                ON CONFLICT (template_id, series_day) DO NOTHING
             """, {"start": start, "until": until})
             return cur.rowcount
 
