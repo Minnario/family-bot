@@ -211,7 +211,7 @@ async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     # Перезапуск бота их теряет — тогда на нажатие честно ответим,
     # что уточнение устарело.
     if reply.options:
-        ctx.bot_data.setdefault("clarify", {})[sent.message_id] = {
+        ctx.bot_data.setdefault("clarify", {})[(sent.chat_id, sent.message_id)] = {
             "original": text,
             "options": reply.options,
         }
@@ -266,7 +266,7 @@ async def on_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     sent = await send_long(msg.reply_text, reply.text, reply_markup=kb,
                            parse_mode="HTML" if reply.html else None)
     if reply.options:
-        ctx.bot_data.setdefault("clarify", {})[sent.message_id] = {
+        ctx.bot_data.setdefault("clarify", {})[(sent.chat_id, sent.message_id)] = {
             "original": caption, "options": reply.options}
     await _refresh(ctx.bot, msg.chat_id, msg.from_user.id if msg.from_user else None)
 
@@ -473,8 +473,10 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         action, _, rest = data.partition(":")
 
         if action == "cl":
+            # By chat and message: two groups of different families can
+            # have messages with the same number (review 24.12, finding 9).
             pending = ctx.bot_data.get("clarify", {}).pop(
-                query.message.message_id, None)
+                (query.message.chat_id, query.message.message_id), None)
             if not pending:
                 await _answer(query, "Уточнение устарело, повтори фразу")
                 await _safe_edit(
@@ -521,7 +523,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 reply_markup=reply.markup or (clarify_buttons(again) if again else None),
                 parse_mode="HTML" if reply.html else None)
             if again:
-                ctx.bot_data.setdefault("clarify", {})[sent.message_id] = {
+                ctx.bot_data.setdefault("clarify", {})[(sent.chat_id, sent.message_id)] = {
                     "original": choice, "options": again}
             await _refresh(ctx.bot, chat, query.from_user.id)
             return

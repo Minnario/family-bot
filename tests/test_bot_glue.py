@@ -50,7 +50,7 @@ class FakeBot:
     async def send_message(self, chat_id, text, **kw):
         self._next += 1
         self.sent.append(NS(chat_id=chat_id, text=text, **kw))
-        return NS(message_id=self._next)
+        return NS(message_id=self._next, chat_id=chat_id)
 
     async def edit_message_reply_markup(self, chat_id, message_id, reply_markup=None):
         if self.refuse:
@@ -66,7 +66,7 @@ class FakeMessage:
 
     async def reply_text(self, text, **kw):
         self._replies.append(NS(text=text, **kw))
-        return NS(message_id=len(self._replies) + 2000)
+        return NS(message_id=len(self._replies) + 2000, chat_id=CHAT)
 
 
 class FakeQuery:
@@ -180,8 +180,17 @@ async def main():
     kb = replies[0].reply_markup
     check("переспрос — кнопками с вариантами", [r[0].text for r in kb.inline_keyboard]
           == ["09:00", "21:00"], kb)
-    ctx.bot_data["clarify"] = {2001: {"original": "зарядка завтра в 9",
-                                      "options": ["09:00", "21:00"]}}
+    saved = list(ctx.bot_data.get("clarify", {}))
+    check("варианты запомнены по чату и сообщению", saved and all(
+        isinstance(k, tuple) and k[0] == CHAT for k in saved), saved)
+    # Another family's group may have a message with the same number.
+    ctx.bot_data["clarify"] = {(CHAT + 1, 2001): {"original": "чужая фраза",
+                                                  "options": ["x", "y"]}}
+    q = await press("cl:0", 555, b, text=replies[0].text, ctx=ctx)
+    check("вариант из другого чата с тем же номером не берётся",
+          (CHAT + 1, 2001) in ctx.bot_data["clarify"], ctx.bot_data["clarify"])
+    ctx.bot_data["clarify"] = {(CHAT, 2001): {"original": "зарядка завтра в 9",
+                                              "options": ["09:00", "21:00"]}}
     Script.queue = [call("create_task", title="зарядка", day="tomorrow", hour=9,
                          part_of_day="morning"), say("Записал на 09:00.")]
     q = await press("cl:0", 555, b, text=replies[0].text, ctx=ctx)
