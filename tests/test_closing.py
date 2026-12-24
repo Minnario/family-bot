@@ -152,6 +152,10 @@ for who in ("vova", "gran"):
     r = client.get("/today", headers=h(who))
     check(f"{who}: /today -> 403 family_closed", r.status_code == 403 and
           r.json()["error"] == "family_closed", r.text)
+r = client.post("/family", json={"name": "X", "my_name": "Y", "timezone": "Europe/Dublin"},
+                headers=h("gran"))
+check("POST /family (a repeat) shows nothing of it: 403", r.status_code == 403 and
+      r.json()["error"] == "family_closed", r.text)
 r = client.post("/chat", json={"text": "hi", "client_id": "c1"}, headers=h("vova"))
 check("the AI: 403 family_closed", r.status_code == 403, r.text)
 acc = client.get("/account", headers=h("gran")).json()

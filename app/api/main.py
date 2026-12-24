@@ -51,7 +51,13 @@ class JoinCors:
             return await self.inner(scope, receive, send)
         origin = dict(scope["headers"]).get(b"origin", b"").decode("latin-1")
         if origin != JOIN_ORIGIN:
-            return await self.inner(scope, receive, send)
+            async def send_vary(message):
+                # The answer depends on Origin: no cache may reuse it for the page.
+                if message["type"] == "http.response.start":
+                    message = dict(message)
+                    message["headers"] = list(message.get("headers", [])) + [(b"vary", b"Origin")]
+                await send(message)
+            return await self.inner(scope, receive, send_vary)
         allow = [(b"access-control-allow-origin", JOIN_ORIGIN.encode()), (b"vary", b"Origin")]
         if scope["method"] == "OPTIONS":
             # Preflight: POST with a JSON body and the Firebase token.

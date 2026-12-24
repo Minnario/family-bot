@@ -132,6 +132,9 @@ def create_family(claims: Dict[str, Any], body: Dict[str, Any],
     people._only(body, ["name", "my_name", "relation", "timezone"])
     st = _state(claims)
     if st["state"] == "member":
+        # A closed family answers nothing, not even here (review 24.12).
+        if accounts.family_closed(st["member"]["family_id"]) is not None:
+            raise ApiError(403, "family_closed")
         return me(st["member"])
     if st["state"] == "invited":
         raise ApiError(409, "invited")

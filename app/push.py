@@ -272,9 +272,20 @@ def plan_family(fam: Dict[str, Any], now_utc: datetime) -> List[Row]:
     if not people:
         return []
     tz = ZoneInfo(fam["timezone"])
-    now = now_utc.astimezone(tz)
-    today = now.date()
+    # Aware datetimes with the same tzinfo compare by wall clock in Python:
+    # wrong on the night the clocks change. Every comparison below is done
+    # on UTC values (review 24.12); local ones only build the times.
+    now = now_utc.astimezone(timezone.utc)
+    today = now_utc.astimezone(tz).date()
     back = now - timedelta(minutes=LATE_MIN)
+
+    def utc(local: datetime) -> datetime:
+        return local.astimezone(timezone.utc)
+
+    def minute(t: datetime) -> int:
+        """Minute of the day in the family's time zone (for quiet hours)."""
+        loc = t.astimezone(tz)
+        return loc.hour * 60 + loc.minute
     days = T.days(_family_viewer(fid), today, today + timedelta(days=1))
     day_items = [(date.fromisoformat(d["date"]), [i for i in d["items"]
                                                   if i.get("id") and not i["done"]])
@@ -296,15 +307,15 @@ def plan_family(fam: Dict[str, Any], now_utc: datetime) -> List[Row]:
                 ex = extra.get(("block" if item["kind"] == "block" else "task", item["id"]))
                 if ex is None:
                     continue
-                start = _at(day, item["start"], tz)
-                created = ex["created_at"].astimezone(tz)
+                start = utc(_at(day, item["start"], tz))
+                created = utc(ex["created_at"])
                 ref = _item_ref(item, day)
                 src = "block" if item["kind"] == "block" else "task"
                 base = f"{src}:{item['id']}:{day}:{item['start']}"
                 stages = [(lead, start - timedelta(minutes=lead))
                           for lead in _leads(person, item, ex, prefs)]
                 loud = [(lead, due) for lead, due in stages
-                        if quiet.hit(due.hour * 60 + due.minute, windows) is None]
+                        if quiet.hit(minute(due), windows) is None]
                 hushed = [(lead, due) for lead, due in stages if (lead, due) not in loud]
                 # Regular stages: the latest one in the last LATE_MIN minutes,
                 # never one from before the item existed; earlier ones in the
@@ -319,15 +330,15 @@ def plan_family(fam: Dict[str, Any], now_utc: datetime) -> List[Row]:
                 future = [due for _, due in hushed if due > now]
                 if not future:
                     continue
-                qstart = _quiet_start(min(future), quiet.hit(
-                    min(future).hour * 60 + min(future).minute, windows))
+                first = min(future)
+                qstart = utc(_quiet_start(first.astimezone(tz), quiet.hit(minute(first), windows)))
                 notice = qstart - timedelta(minutes=EVE_BEFORE_MIN)
                 if any(notice <= due < start for _, due in loud):
                     continue      # a loud stage comes anyway before the item
                 due = max(notice, created)
                 if due <= now < qstart and now - due <= timedelta(minutes=LATE_MIN):
                     add(person, f"{base}:eve", due,
-                        {"type": "eve", "tomorrow": day > due.date(), "item": ref})
+                        {"type": "eve", "tomorrow": day > due.astimezone(tz).date(), "item": ref})
 
         today_items = [i for i in day_items[0][1] if _mine(person["id"], i)]
         # Morning and evening summaries (the bot's digests).
@@ -340,7 +351,7 @@ def plan_family(fam: Dict[str, Any], now_utc: datetime) -> List[Row]:
                                  [i for i in today_items if i["kind"] != "block"])):
             if at is None:
                 continue
-            due = datetime.combine(today, at, tzinfo=tz)
+            due = utc(datetime.combine(today, at, tzinfo=tz))
             if not due <= now < due + timedelta(minutes=LATE_MIN):
                 continue
             add(person, f"{kind}:{today}", due,
@@ -348,7 +359,7 @@ def plan_family(fam: Dict[str, Any], now_utc: datetime) -> List[Row]:
                 "queued" if items else "skipped")
         # Start of the afternoon and the evening: items without a clock time.
         for part, at in DAYPART_START.items():
-            due = datetime.combine(today, at, tzinfo=tz)
+            due = utc(datetime.combine(today, at, tzinfo=tz))
             if not due <= now < due + timedelta(minutes=LATE_MIN):
                 continue
             items = [i for i in today_items if not i.get("start") and i.get("part_of_day") == part]
@@ -401,7 +412,11 @@ def _post(url: str, payload: Any) -> Dict[str, Any]:
         raise PushError(f"expo {r.status_code}", retry=False)
     if r.status_code != 200:
         raise PushError(f"expo {r.status_code}: {r.text[:200]}")
-    return r.json()
+    try:
+        return r.json()
+    except ValueError:
+        # A 200 with an HTML page (a proxy in between): sent or not is unknown.
+        raise PushError("expo: not JSON")
 
 
 def _devices(member_id: int) -> List[Dict[str, Any]]:
@@ -472,27 +487,53 @@ def _drop_tokens(tokens: Iterable[str]) -> None:
 def send_due(now_utc: datetime) -> int:
     """Send what is due; returns how many notifications went out."""
     rows = _claim(now_utc)
+    try:
+        return _send_rows(rows)
+    finally:
+        # Whatever went wrong above, no claimed row stays 'sending' unless it
+        # may really have reached Expo: those that never got that far are
+        # 'failed' (review 24.12: one bad row lost the whole batch silently).
+        with connect() as c:
+            c.execute("""UPDATE push_outbox SET status = 'failed'
+                          WHERE id = ANY(%s) AND status = 'sending' AND sent_at IS NULL
+                            AND NOT (payload ? 'posted')""", ([r["id"] for r in rows],))
+
+
+def _send_rows(rows: List[Row]) -> int:
     msgs: List[Tuple[int, str, Dict[str, Any]]] = []      # (row id, token, message)
     for r in rows:
-        if not _still_open(r):
-            _finish(r["id"], "skipped")
-            continue
-        devices = _devices(r["member_id"])
-        if not devices:
-            _finish(r["id"], "nobody")
-            continue
-        p = r["payload"]
-        data = {"type": p["type"]}
-        if p["type"] in ("reminder", "eve"):
-            data.update({"screen": "item", "item_kind": p["item"]["kind"],
-                         "item_id": p["item"]["id"], "date": p["item"]["date"]})
-        else:
-            data.update({"screen": "today"})
-        for d in devices:
-            title, body = render(p, d["language"], d["time_format"])
-            msgs.append((r["id"], d["token"], {"to": d["token"], "title": title, "body": body,
-                                               "data": data, "sound": "default",
-                                               "priority": "high"}))
+        try:
+            if not _still_open(r):
+                _finish(r["id"], "skipped")
+                continue
+            devices = _devices(r["member_id"])
+            if not devices:
+                _finish(r["id"], "nobody")
+                continue
+            p = r["payload"]
+            data = {"type": p["type"]}
+            if p["type"] in ("reminder", "eve"):
+                data.update({"screen": "item", "item_kind": p["item"]["kind"],
+                             "item_id": p["item"]["id"], "date": p["item"]["date"]})
+            else:
+                data.update({"screen": "today"})
+            built = []
+            for d in devices:
+                title, body = render(p, d["language"], d["time_format"])
+                built.append((r["id"], d["token"], {"to": d["token"], "title": title,
+                                                    "body": body, "data": data,
+                                                    "sound": "default", "priority": "high"}))
+            msgs.extend(built)
+        except Exception:
+            log.exception("push row %s not prepared", r["id"])
+            _finish(r["id"], "failed")
+    # Rows about to be posted: if the process dies during the call they stay
+    # 'sending' for good (Expo may have them), never 'failed' and never again.
+    posted = sorted({rid for rid, _, _ in msgs})
+    if posted:
+        with connect() as c:
+            c.execute("""UPDATE push_outbox SET payload = payload || '{"posted": true}'::jsonb
+                          WHERE id = ANY(%s)""", (posted,))
     ok_rows, failed_rows, retry_rows, dead = set(), set(), set(), []
     tickets: List[Tuple[str, str]] = []
     for i in range(0, len(msgs), BATCH):

@@ -101,6 +101,48 @@ finally:
 check("family 2 expanded, family 1 missing from the result",
       made.get(2) == 2 and 1 not in made, str(made))
 
+print("\nA failed family is tried again soon, not tomorrow:")
+db.expand_templates = broken
+try:
+    r3 = jobs.Runner()
+    r3.tick(datetime(2026, 12, 29, 9, 0, tzinfo=timezone.utc))
+    check("not marked as expanded", r3.expanded is None and r3.retry_at is not None)
+    r3.tick(datetime(2026, 12, 29, 9, 5, tzinfo=timezone.utc))
+    check("not hammered every minute", r3.expanded is None)
+finally:
+    db.expand_templates = real
+r3.tick(datetime(2026, 12, 29, 9, 16, tzinfo=timezone.utc))
+check("15 minutes later it works", r3.expanded == date(2026, 12, 29))
+real_ids = jobs.family_ids
+
+
+def down():
+    raise RuntimeError("database down")
+
+
+jobs.family_ids = down
+pushed = []
+try:
+    r4 = jobs.Runner(push=lambda now: pushed.append(now))
+    r4.tick(datetime(2026, 12, 29, 10, 0, tzinfo=timezone.utc))
+finally:
+    jobs.family_ids = real_ids
+check("database down: no crash, push still ran", r4.expanded is None and len(pushed) == 1)
+
+print("\nThe real loop starts, ticks and stops on SIGTERM:")
+import os  # noqa: E402
+import signal  # noqa: E402
+import subprocess  # noqa: E402
+import time as clock  # noqa: E402
+env = dict(os.environ, APP_PUSH="off")
+proc = subprocess.Popen([sys.executable, str(Path(jobs.__file__))], env=env,
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+clock.sleep(4)
+proc.send_signal(signal.SIGTERM)
+out, _ = proc.communicate(timeout=20)
+check("exit 0 and 'jobs stopped', no traceback",
+      proc.returncode == 0 and "jobs stopped" in out and "Traceback" not in out, out[-800:])
+
 print("\nA push failure does not stop the expansion:")
 
 

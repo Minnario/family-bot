@@ -603,7 +603,6 @@ PREVIEW_WINDOW_S = 3600
 def preview_allowed(ip: str, limit: int) -> Optional[int]:
     """Count this preview; None if allowed, else seconds to wait. Old rows are cleared here."""
     with connect() as c:
-        c.execute("DELETE FROM invitation_previews WHERE at < NOW() - INTERVAL '1 day'")
         row = c.execute(f"""
             SELECT count(*) AS n,
                    EXTRACT(EPOCH FROM min(at) + INTERVAL '{PREVIEW_WINDOW_S} seconds' - NOW()) AS left_s
@@ -694,8 +693,14 @@ def restore_family(fid: int) -> bool:
     with connect() as c:
         return c.execute(f"""
             UPDATE families SET closed_at = NULL, closed_by = NULL
-             WHERE id = %s AND closed_at > NOW() - INTERVAL '{CLOSE_DAYS} days'
+             WHERE id = %s AND closed_at >= NOW() - INTERVAL '{CLOSE_DAYS} days'
         """, (fid,)).rowcount == 1
+
+
+def purge_previews() -> int:
+    """Preview counts older than a day (jobs.py, daily): not on every anonymous request."""
+    with connect() as c:
+        return c.execute("DELETE FROM invitation_previews WHERE at < NOW() - INTERVAL '1 day'").rowcount
 
 
 def purge_closed_families() -> List[int]:

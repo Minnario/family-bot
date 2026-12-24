@@ -550,6 +550,12 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
         if action == "iam":
             # «Кто ты?» — человек выбрал себя из списка семьи.
+            # Not in a closed family's chat (DELETE /family): a quiet answer,
+            # no new text in the bot (review 24.12).
+            import db as _db
+            if await asyncio.to_thread(_db.family_by_chat, query.message.chat_id) is None:
+                await _answer(query)
+                return
             from agent.loop import is_ru, on_pick_member
             note = await asyncio.to_thread(
                 on_pick_member, query.message.chat_id, query.from_user.id,

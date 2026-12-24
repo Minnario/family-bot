@@ -31,7 +31,10 @@ import os
 import signal
 import sys
 import time
-from datetime import date, datetime, time, timezone
+# datetime's time as dtime: a plain `time` here would hide the time module
+# the loop sleeps with (review 24.12: the service crashed after one tick).
+from datetime import date, datetime, timedelta, timezone
+from datetime import time as dtime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
@@ -50,7 +53,9 @@ log = logging.getLogger("jobs")
 # The same hour as the bot's nightly expansion (scheduler.EXPAND_AT): the
 # tasks of today exist before the first morning digest. Not imported:
 # scheduler pulls in the Telegram library, this process needs none.
-EXPAND_AT = time(3, 30)
+EXPAND_AT = dtime(3, 30)
+# A family whose expansion failed is tried again after this long, not tomorrow.
+RETRY_AFTER = timedelta(minutes=15)
 
 TICK_S = 60
 
@@ -84,6 +89,7 @@ def purge_closed() -> List[int]:
     """Families closed more than 30 days ago are deleted for real (DELETE /family)."""
     from api import accounts
     try:
+        accounts.purge_previews()
         gone = accounts.purge_closed_families()
     except Exception:
         log.exception("closed families not purged")
@@ -105,16 +111,30 @@ class Runner:
 
     def __init__(self, push: Optional[Callable[[datetime], None]] = None) -> None:
         self.expanded: Optional[date] = None
+        self.retry_at: Optional[datetime] = None
         self.push = push
 
     def tick(self, now_utc: Optional[datetime] = None) -> None:
         now_utc = now_utc or datetime.now(timezone.utc)
         local = now_utc.astimezone(TZ)
-        if self.expanded is None or (local.date() != self.expanded
-                                     and local.time() >= EXPAND_AT):
-            expand_all(local.date())
-            purge_closed()
-            self.expanded = local.date()
+        due = self.expanded is None or (local.date() != self.expanded
+                                        and local.time() >= EXPAND_AT)
+        if due and (self.retry_at is None or now_utc >= self.retry_at):
+            # A database outage or one family's bad row: logged, tried again
+            # in RETRY_AFTER, and push still runs below (review 24.12).
+            try:
+                want = family_ids()
+                made = expand_all(local.date())
+                failed = [f for f in want if f not in made]
+            except Exception:
+                log.exception("series expansion failed")
+                failed = ["all"]
+            if failed:
+                self.retry_at = now_utc + RETRY_AFTER
+            else:
+                self.retry_at = None
+                purge_closed()
+                self.expanded = local.date()
         if self.push is not None:
             try:
                 self.push(now_utc)

@@ -310,6 +310,46 @@ finally:
     push.plan_family = real
 check("family 2 still gets its push", any(m["title"] == "Anna yoga" for m in got), str(got))
 
+print("\nA bad row or a bad answer loses nothing else:")
+sql("""INSERT INTO tasks (id, family_id, member_id, title, list, date, time_mode, time_start, created_at)
+       VALUES (170, 2, 5, 'Anna A', 'scheduled', '2026-12-20', 'exact', '12:00', '2026-12-01'),
+              (171, 2, 5, 'Anna B', 'scheduled', '2026-12-20', 'exact', '12:00', '2026-12-01')""")
+for fam in push._families_with_devices():
+    push.enqueue(push.plan_family(fam, at(11, 0, 20)))
+sql("UPDATE push_outbox SET payload = '{\"type\": \"weird\"}' WHERE key LIKE 'task:170:%%'")
+got = tick(at(11, 0, 20))
+check("the broken row failed, the other one went", any(m["title"] == "Anna B" for m in got) and
+      sql("SELECT status FROM push_outbox WHERE key LIKE 'task:170:%%'") == [("failed",)], str(got))
+sql("""INSERT INTO tasks (id, family_id, member_id, title, list, date, time_mode, time_start, created_at)
+       VALUES (172, 2, 5, 'Anna C', 'scheduled', '2026-12-20', 'exact', '14:00', '2026-12-01')""")
+
+
+def not_json(p):
+    raise push.PushError("expo: not JSON")
+
+
+answers.append(not_json)
+tick(at(13, 0, 20))
+check("a non-JSON answer: failed, not stuck in 'sending'",
+      sql("SELECT status FROM push_outbox WHERE key LIKE 'task:172:%%'") == [("failed",)],
+      str(sql("SELECT key, status FROM push_outbox WHERE key LIKE 'task:172:%%'")))
+
+
+def crash(p):
+    raise RuntimeError("bug after posting")
+
+
+sql("""INSERT INTO tasks (id, family_id, member_id, title, list, date, time_mode, time_start, created_at)
+       VALUES (173, 2, 5, 'Anna D', 'scheduled', '2026-12-20', 'exact', '15:00', '2026-12-01')""")
+answers.append(crash)
+try:
+    tick(at(14, 0, 20))
+except RuntimeError:
+    pass
+check("a crash during the call: stays 'sending' (Expo may have it), never sent again",
+      sql("SELECT status FROM push_outbox WHERE key LIKE 'task:173:%%'") == [("sending",)] and
+      not any(m["title"] == "Anna D" for m in tick(at(14, 1, 20))))
+
 print("\nSix languages:")
 p = {"type": "reminder", "lead": 90, "item": {"kind": "event", "id": 1, "date": "2026-12-17",
                                              "title": "Swim", "start": "16:05"}}

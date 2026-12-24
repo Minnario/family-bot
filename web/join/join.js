@@ -52,7 +52,7 @@ function fill(text, vars) {
 // "#abc" -> "abc"; only what a token can be (the API's alphabet), else "".
 function tokenFromHash(hash) {
   var t = String(hash || "").replace(/^#/, "");
-  return /^[A-Za-z0-9_-]{20,200}$/.test(t) ? t : "";
+  return /^[A-Za-z0-9_-]{20,100}$/.test(t) ? t : "";   // TOKEN_MIN..MAX of the API
 }
 
 // Firebase REST error -> our text key.
@@ -238,6 +238,13 @@ if (typeof module !== "undefined") {
   window.addEventListener("hashchange", function () { location.reload(); });
 
   if (!token) { return bad("noToken"); }
+  // config.js missing or not filled in on the server: say so, not "bad invitation"
+  // (review 24.12, join page, 1). Visible to the owner on the first test.
+  if (!cfg.apiBase || !cfg.authBase || !cfg.firebaseApiKey ||
+      String(cfg.firebaseApiKey).indexOf("PUT-") === 0) {
+    if (window.console) { console.error("join page: config.js is missing or not filled in"); }
+    return bad("generic");
+  }
   api("/invitations/preview", { token: token }).then(function (r) {
     if (r.status === 200) { return showInvite(r.data); }
     if (r.status === 429) { return bad("limited"); }
