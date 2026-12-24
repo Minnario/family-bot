@@ -9,7 +9,8 @@ depends on, on its own (deploy/familybot-jobs.service):
     at EXPAND_AT;
   * the app's push notifications every minute (app/push.py), only with
     APP_PUSH=on in .env;
-  * deletes the families closed more than 30 days ago (DELETE /family),
+  * deletes the families closed more than 30 days ago (DELETE /family)
+    and the Telegram history older than 60 days (not the app's chat),
     once a day with the expansion.
 
 Next to the running bot it is harmless: the bot expands too, and the
@@ -95,11 +96,49 @@ def purge_outbox() -> int:
                          f"'{OUTBOX_KEEP_DAYS} days' AND status <> 'queued'").rowcount
 
 
+# The Telegram history is kept this long (owner, 24.12; the agreement of
+# 60 days in db/schema.sql, «Чистка истории»).
+HISTORY_KEEP_DAYS = 60
+
+
+def purge_history() -> Dict[str, int]:
+    """
+    Telegram messages older than HISTORY_KEEP_DAYS: the journal
+    (message_log) and the agent's chat history (agent_messages).
+
+    The app's chat is not touched (owner, 24.12): app_chat_messages is
+    another table, and its turns in message_log have chat_id 0
+    (api/chat.LOG_CHAT_ID).
+
+    The newest message each person wrote stays, however old: Ostin
+    introduces himself once per person (store.has_spoken), not again
+    after two quiet months.
+    """
+    keep = f"INTERVAL '{HISTORY_KEEP_DAYS} days'"
+    with db.connect() as c:
+        log_n = c.execute(f"DELETE FROM message_log WHERE created_at < NOW() - {keep} "
+                          f"AND chat_id <> 0").rowcount
+        msg_n = c.execute(f"""
+            DELETE FROM agent_messages
+             WHERE created_at < NOW() - {keep}
+               AND id NOT IN (SELECT max(id) FROM agent_messages
+                               WHERE role = 'user' AND member_id IS NOT NULL
+                               GROUP BY member_id)
+        """).rowcount
+    if log_n or msg_n:
+        log.info("history purged: message_log %s, agent_messages %s", log_n, msg_n)
+    return {"message_log": log_n, "agent_messages": msg_n}
+
+
 def purge_closed() -> List[int]:
-    """Families closed more than 30 days ago are deleted for real (DELETE /family)."""
+    """
+    The daily clean-ups: old previews, push rows and Telegram history, and
+    the families closed more than 30 days ago, deleted for real (DELETE /family).
+    """
     from api import accounts
     # Each clean-up on its own: one failing never skips the others.
-    for name, fn in (("previews", accounts.purge_previews), ("push outbox", purge_outbox)):
+    for name, fn in (("previews", accounts.purge_previews), ("push outbox", purge_outbox),
+                     ("history", purge_history)):
         try:
             fn()
         except Exception:

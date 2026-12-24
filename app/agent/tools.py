@@ -28,7 +28,8 @@ from zoneinfo import ZoneInfo
 
 from agent import planner, reminders, store
 from agent.timecalc import (DAY, DEFAULT_QUIET, block_minutes_on, fmt,
-                            free_runs, inside, intersect, parse_hhmm, resolve_clock,
+                            daytime_clock, free_runs, inside, intersect, parse_hhmm,
+                            resolve_clock,
                             resolve_day, to_min, to_time)
 
 log = logging.getLogger("agent.tools")
@@ -257,9 +258,43 @@ def _said_24h(ctx: Ctx, hour: int, minute: int) -> bool:
     return any(13 <= h <= 23 for h, _ in times) and (hour, minute) in times
 
 
-def _clock(ctx: Ctx, hour: int, minute: int, part: Optional[str]) -> Dict[str, Any]:
+# Doctors, schools and kindergartens work in the daytime: a bare hour there
+# is read without a question (owner, 24.12). Word starts, six languages.
+DAYTIME_PLACE = re.compile(
+    r"\b(?:врач|доктор|педиатр|стоматолог|дантист|терапевт|поликлиник|клиник"
+    r"|школ|садик|детсад|детск\w*\s+сад|ясл"
+    r"|лікар|садоч|садок|дитсад|дитяч\w*\s+сад"
+    r"|doctor|dentist|gp\b|clinic|school|kindergarten|nursery|daycare|pre-?school"
+    r"|arzt|ärzt|zahnarzt|schule|kita\b"
+    r"|médecin|medecin|dentiste|école|ecole|crèche|creche|maternelle"
+    r"|médico|medico|dentista|escuela|colegio|guarder[ií]a)",
+    re.IGNORECASE)
+# Not such a place even with the word: shifts stay as before (a nurse's
+# shift at the clinic is any time), and a school meeting is often in the
+# evening («родительское собрание в 7»).
+DAYTIME_NOT = re.compile(
+    r"\b(?:смен|змін|shift|schicht|собрани|збор|meeting|elternabend|réunion|reunion|reunión)",
+    re.IGNORECASE)
+
+
+def _daytime_place(title: Optional[str]) -> bool:
+    t = title or ""
+    return bool(DAYTIME_PLACE.search(t)) and not DAYTIME_NOT.search(t)
+
+
+def _clock(ctx: Ctx, hour: int, minute: int, part: Optional[str],
+           title: Optional[str] = None) -> Dict[str, Any]:
     if part and not _part_said(ctx, hour, minute, part):
         part = None
+    if part is None and _daytime_place(title) and not _said_24h(ctx, int(hour), int(minute or 0)):
+        h = int(hour)
+        # The model may turn «врач в 7» into 19 itself: the person wrote 7.
+        if 13 <= h <= 23 and _evening_guessed(ctx, h):
+            h -= 12
+        if 1 <= h <= 12:
+            m = daytime_clock(h, int(minute or 0))
+            return {"ask": False, "min": m,
+                    "in_quiet": any(inside(m, s, e) for s, e in _quiet(ctx))}
     if part is None and _said_24h(ctx, int(hour), int(minute or 0)):
         m = int(hour) * 60 + int(minute or 0)
         return {"ask": False, "min": m,
@@ -570,7 +605,7 @@ def free_time(ctx: Ctx, member: str, week_of: Optional[str] = None) -> Dict[str,
 # ------------------------------------------------------------------
 
 def _time_fields(ctx: Ctx, a: Dict[str, Any], day: Optional[date],
-                 day_named: bool) -> Tuple[Dict[str, Any], Optional[Dict], Optional[date]]:
+                 day_named: bool, title: Optional[str] = None) -> Tuple[Dict[str, Any], Optional[Dict], Optional[date]]:
     """
     Время дела из hour/minute/part_of_day (+ end_hour).
 
@@ -583,7 +618,7 @@ def _time_fields(ctx: Ctx, a: Dict[str, Any], day: Optional[date],
         if a.get("part_of_day") in ("morning", "afternoon", "evening"):
             return ({"time_mode": "daypart", "daypart": a["part_of_day"]}, None, day)
         return ({"time_mode": "allday" if day else "undated"}, None, day)
-    c = _clock(ctx, a["hour"], a.get("minute") or 0, a.get("part_of_day"))
+    c = _clock(ctx, a["hour"], a.get("minute") or 0, a.get("part_of_day"), title)
     if c["ask"]:
         return ({}, {"ok": False, "ask": "Which time?", "options": c["options"]}, day)
     start = c["min"]
@@ -664,7 +699,7 @@ def create_task(ctx: Ctx, title: str, member: Optional[str] = None,
     day = None if daily else _day(ctx, a)
     if day is not None and day < ctx.today:
         return _past_day(day)
-    fields, ask, day = _time_fields(ctx, a, day, day is not None)
+    fields, ask, day = _time_fields(ctx, a, day, day is not None, title)
     if ask:
         return ask
     warning = fields.pop("_warning", None)
@@ -739,12 +774,12 @@ def create_series(ctx: Ctx, title: str, weekdays: List[int],
         m = None
     fields: Dict[str, Any] = {"time_mode": "allday"}
     if a.get("hour") is not None:
-        c = _clock(ctx, a["hour"], a.get("minute") or 0, a.get("part_of_day"))
+        c = _clock(ctx, a["hour"], a.get("minute") or 0, a.get("part_of_day"), title)
         if c["ask"]:
             return {"ok": False, "ask": "Which time?", "options": c["options"]}
         fields = {"time_mode": "exact", "time_start": to_time(c["min"])}
         if a.get("end_hour") is not None:
-            e = _clock(ctx, a["end_hour"], a.get("end_minute") or 0, None)
+            e = _clock(ctx, a["end_hour"], a.get("end_minute") or 0, None, title)
             if not e["ask"] and e["min"] > c["min"]:
                 fields.update(time_mode="range", time_end=to_time(e["min"]))
     leads = _own_leads(a)
@@ -858,7 +893,8 @@ def update_task(ctx: Ctx, task_id: int, title: Optional[str] = None,
             return _past_day(new_day)
         day = new_day or t["date"]
         if a.get("hour") is not None:
-            tf, ask, day = _time_fields(ctx, a, day, day is not None)
+            tf, ask, day = _time_fields(ctx, a, day, day is not None,
+                                        fields.get("title") or t["title"])
             if ask:
                 return ask
             tf.pop("_warning", None)
@@ -971,8 +1007,15 @@ def set_block(ctx: Ctx, member: str, kind: str, start: str, end: str,
     # question.
     if 13 * 60 <= s < e <= DAY and _evening_guessed(ctx, s // 60):
         morning, e = s - 12 * 60, e - 12 * 60
-    if (60 <= morning < e <= 12 * 60 and not _part_said(ctx, morning // 60, morning % 60,
-                                                         "morning")):
+    title = a.get("title")
+    if (60 <= morning < e <= 12 * 60 and not (title and DAYTIME_NOT.search(title))
+            and (kind == "school" or (kind == "other" and _daytime_place(title)))
+            and not _part_said(ctx, morning // 60, morning % 60, "morning")):
+        # School and kindergarten are in the daytime: no question (owner, 24.12).
+        shift = daytime_clock(morning // 60, morning % 60) - morning
+        s, e = morning + shift, e + shift
+    elif (60 <= morning < e <= 12 * 60 and not _part_said(ctx, morning // 60, morning % 60,
+                                                           "morning")):
         s = morning
         am, pm = f"{fmt(s)}–{fmt(e)}", f"{fmt(s + 12 * 60)}–{fmt(e + 12 * 60)}"
         over = day == ctx.today and e <= ctx.now_min

@@ -162,6 +162,45 @@ with db.connect() as c:
               "(1, 1, 'new', NOW(), '{}', 'sent')")
 check("push rows older than 30 days go", jobs.purge_outbox() == 1)
 
+print("\nTelegram history older than 60 days (owner, 24.12):")
+with db.connect() as c:
+    c.execute("DELETE FROM agent_messages; DELETE FROM message_log; DELETE FROM app_chat_messages")
+OLD, NEW = "NOW() - INTERVAL '61 days'", "NOW() - INTERVAL '59 days'"
+with db.connect() as c:
+    for chat, text, at in ((111, "old tg", OLD), (111, "new tg", NEW), (0, "old app", OLD)):
+        c.execute(f"INSERT INTO message_log (chat_id, raw_text, created_at) "
+                  f"VALUES (%s, %s, {at})", (chat, text))
+    # Vova: two old messages (only the newer stays), and an old answer.
+    # Sasha: one new message. Seva: one old message (stays: his only one).
+    for mid, role, text, at in ((1, "user", "vova old 1", OLD), (1, "user", "vova old 2", OLD),
+                                (None, "assistant", "answer old", OLD),
+                                (2, "user", "sasha new", NEW), (3, "user", "seva old", OLD)):
+        c.execute(f"INSERT INTO agent_messages (family_id, chat_id, member_id, role, content, "
+                  f"created_at) VALUES (1, 111, %s, %s, %s, {at})", (mid, role, text))
+    c.execute(f"INSERT INTO app_chat_messages (family_id, member_id, role, text, content, "
+              f"created_at) VALUES (1, 1, 'user', 'app old', 'app old', {OLD})")
+got = jobs.purge_history()
+check("counts", got == {"message_log": 1, "agent_messages": 2}, str(got))
+check("message_log: the old Telegram row goes, the new one and the app's old one stay",
+      sorted(r["raw_text"] for r in q("SELECT raw_text FROM message_log"))
+      == ["new tg", "old app"])
+check("agent_messages: each person's newest message stays, however old",
+      sorted(r["content"] for r in q("SELECT content FROM agent_messages"))
+      == ["sasha new", "seva old", "vova old 2"])
+check("the app's chat is not touched",
+      [r["text"] for r in q("SELECT text FROM app_chat_messages")] == ["app old"])
+from agent import store  # noqa: E402
+check("Ostin still knows Vova has spoken", store.has_spoken(1))
+check("a second run deletes nothing", jobs.purge_history() == {"message_log": 0,
+                                                               "agent_messages": 0})
+real_hist = jobs.purge_history
+jobs.purge_history = lambda: 1 / 0
+try:
+    jobs.purge_closed()
+    check("a failing history purge does not stop the daily clean-ups", True)
+finally:
+    jobs.purge_history = real_hist
+
 print("\nThe real loop starts, ticks and stops on SIGTERM:")
 import os  # noqa: E402
 import signal  # noqa: E402

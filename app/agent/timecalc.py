@@ -170,6 +170,19 @@ def resolve_clock(hour: int, minute: int = 0, part: Optional[str] = None,
                        reason="оба варианта возможны" if alive else "оба в тихих часах")
 
 
+def daytime_clock(hour: int, minute: int = 0) -> int:
+    """
+    A bare hour 1–12 at a doctor, a school or a kindergarten: they work in
+    the daytime, so 7–11 is the morning and 12–6 the day (owner, 24.12:
+    «врач, школа, садик без утра/вечера: 7–11 утро, 12–6 день, не
+    спрашивай»). The caller decides that the task is such a place.
+    """
+    if not (1 <= hour <= 12 and 0 <= minute <= 59):
+        raise ValueError("час 1–12, минуты 0–59")
+    h = hour if hour >= 7 else hour + 12
+    return h * 60 + minute
+
+
 def block_minutes_on(day: date, block_date: Optional[date],
                      weekdays: Optional[Iterable[int]],
                      start: int, end: int) -> List[Tuple[int, int]]:

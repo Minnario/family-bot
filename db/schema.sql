@@ -307,6 +307,9 @@ CREATE INDEX idx_message_log_recent ON message_log (created_at DESC);
 -- ------------------------------------------------------------
 -- Договорились: 60 дней. Запускать раз в сутки.
 -- Ежедневные задачи чистим агрессивнее — их много и они однотипны.
+-- Since 24.12 app/jobs.py (purge_history) deletes message_log and
+-- agent_messages older than 60 days, not the app's chat. The queries
+-- below for tasks and habit_marks are still not run.
 
 -- DELETE FROM tasks
 --  WHERE status IN ('done', 'skipped', 'cancelled')
