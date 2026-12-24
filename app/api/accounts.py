@@ -466,29 +466,69 @@ def email_elsewhere(email: str, mid: int) -> bool:
         """, {"e": email, "mid": mid}).fetchone() is not None
 
 
+LOCK_INVITE = 43          # invitations of one family: the daily limit holds in a race
+
+
 def create_invitation(fid: int, mid: int, email: str, by: int, token_hash: str,
-                      deliver: Any) -> Optional[Row]:
+                      per_day: int) -> Optional[Row]:
     """
     The member gets this email and the app; the old live invitation is
-    cancelled and a new one written; then deliver() sends the letter, all
-    in one transaction: if the letter fails, nothing stays. None if the
+    cancelled and a new one written, and saved. The letter is sent by the
+    caller AFTER this (review 24.12: a letter sent inside the transaction
+    pointed at nothing if the commit then failed); if it fails, the caller
+    calls undo_invitation().
+
+    Under a per-family lock the day's count is checked in the same
+    transaction: two requests at once cannot both take the last place.
+    Returns {"inv", "undo"} or {"wait": seconds} (limit), or None if the
     member is gone. Raises UniqueViolation if the email is taken.
     """
     with connect() as c:
+        c.execute("SELECT pg_advisory_xact_lock(%s, %s)", (LOCK_INVITE, fid))
+        sent = c.execute("""
+            SELECT count(*) AS n,
+                   EXTRACT(EPOCH FROM min(created_at) + INTERVAL '1 day' - NOW()) AS left_s
+              FROM invitations WHERE family_id = %s AND created_at > NOW() - INTERVAL '1 day'
+        """, (fid,)).fetchone()
+        if sent["n"] >= per_day:
+            return {"wait": sent["left_s"]}
         m = c.execute("""SELECT * FROM members WHERE id = %s AND family_id = %s
                           AND removed_at IS NULL FOR UPDATE""", (mid, fid)).fetchone()
         if m is None:
             return None
         c.execute("""UPDATE members SET email = %s, email_signs_in = FALSE, can_use_app = TRUE
                       WHERE id = %s""", (email, mid))
-        c.execute(f"UPDATE invitations i SET cancelled_at = NOW() WHERE member_id = %s AND {_LIVE}",
-                  (mid,))
+        old_ids = [r["id"] for r in c.execute(
+            f"UPDATE invitations i SET cancelled_at = NOW() WHERE member_id = %s AND {_LIVE} "
+            f"RETURNING i.id", (mid,)).fetchall()]
         inv = c.execute(f"""
             INSERT INTO invitations (family_id, member_id, email, token_hash, invited_by, expires_at)
             VALUES (%s, %s, %s, %s, %s, NOW() + INTERVAL '{INVITE_DAYS} days') RETURNING *
         """, (fid, mid, email, token_hash, by)).fetchone()
-        deliver()
-        return inv
+        undo = {"email": m["email"], "email_signs_in": m["email_signs_in"],
+                "can_use_app": m["can_use_app"], "cancelled": old_ids}
+        return {"inv": inv, "undo": undo}
+
+
+def undo_invitation(fid: int, mid: int, inv_id: int, email: str, undo: Row) -> None:
+    """
+    The letter failed: the new invitation goes (it never counted for
+    anyone), the old one comes back, and the member's email and app right
+    return to what they were, unless someone changed the member meanwhile.
+    """
+    with connect() as c:
+        c.execute("SELECT pg_advisory_xact_lock(%s, %s)", (LOCK_INVITE, fid))
+        c.execute("DELETE FROM invitations WHERE id = %s AND family_id = %s AND used_at IS NULL",
+                  (inv_id, fid))
+        c.execute("""UPDATE members SET email = %s, email_signs_in = %s, can_use_app = %s
+                      WHERE id = %s AND family_id = %s AND lower(email) = lower(%s)""",
+                  (undo["email"], undo["email_signs_in"], undo["can_use_app"], mid, fid, email))
+        if undo["cancelled"]:
+            c.execute("""UPDATE invitations SET cancelled_at = NULL
+                          WHERE id = ANY(%s) AND family_id = %s AND used_at IS NULL AND NOT EXISTS (
+                              SELECT 1 FROM invitations x WHERE x.member_id = %s
+                                 AND x.used_at IS NULL AND x.cancelled_at IS NULL)""",
+                      (undo["cancelled"], fid, mid))
 
 
 def cancel_invitations(fid: int, mid: int) -> int:

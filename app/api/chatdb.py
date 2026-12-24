@@ -86,6 +86,28 @@ def _full(c: Any, where: str, args: Tuple[Any, ...], seconds: int, limit: int,
     return max(1, math.ceil(row["left_s"] or 1))
 
 
+def _over_limits(c: Any, fid: int, member_id: int, weight: int) -> Optional[int]:
+    """Seconds to wait if `weight` more does not fit some window (api/limits.py), else None."""
+    windows = [("member_id = %s", (member_id,), 3600, limits.MEMBER_PER_HOUR),
+               ("member_id = %s", (member_id,), 86400, limits.MEMBER_PER_DAY),
+               ("family_id = %s", (fid,), 86400, limits.FAMILY_PER_DAY)]
+    new = c.execute("SELECT trial_ends_at IS NOT NULL AS new FROM families WHERE id = %s",
+                    (fid,)).fetchone()
+    if new and new["new"]:
+        windows.append(("family_id = %s", (fid,), 86400, limits.trial_family_per_day()))
+        # One limit for all new families: one lock for all of them too
+        # (family 0 is never a real id), so two families cannot both
+        # take the last place.
+        c.execute("SELECT pg_advisory_xact_lock(%s, 0)", (LOCK_ADMIT,))
+        windows.append(("family_id IN (SELECT id FROM families WHERE trial_ends_at IS NOT NULL)",
+                        (), 86400, limits.new_families_per_day()))
+    for where, args, seconds, limit in windows:
+        wait = _full(c, where, args, seconds, limit, weight)
+        if wait is not None:
+            return wait
+    return None
+
+
 def admit(fid: int, member_id: int, text: str, content: str, client_id: str,
           stale_s: int, attachments: Optional[List[Dict[str, str]]] = None,
           weight: int = 1) -> Tuple[Optional[int], Optional[int]]:
@@ -100,22 +122,9 @@ def admit(fid: int, member_id: int, text: str, content: str, client_id: str,
         c.execute("SELECT pg_advisory_xact_lock(%s, %s)", (LOCK_ADMIT, fid))
         if _running_others(c, member_id, stale_s) >= limits.MEMBER_RUNNING:
             return None, 5
-        windows = [("member_id = %s", (member_id,), 3600, limits.MEMBER_PER_HOUR),
-                   ("member_id = %s", (member_id,), 86400, limits.MEMBER_PER_DAY),
-                   ("family_id = %s", (fid,), 86400, limits.FAMILY_PER_DAY)]
-        new = c.execute("SELECT trial_ends_at IS NOT NULL AS new FROM families WHERE id = %s",
-                        (fid,)).fetchone()
-        if new and new["new"]:
-            # One limit for all new families: one lock for all of them too
-            # (family 0 is never a real id), so two families cannot both
-            # take the last place.
-            c.execute("SELECT pg_advisory_xact_lock(%s, 0)", (LOCK_ADMIT,))
-            windows.append(("family_id IN (SELECT id FROM families WHERE trial_ends_at IS NOT NULL)",
-                            (), 86400, limits.new_families_per_day()))
-        for where, args, seconds, limit in windows:
-            wait = _full(c, where, args, seconds, limit, weight)
-            if wait is not None:
-                return None, wait
+        wait = _over_limits(c, fid, member_id, weight)
+        if wait is not None:
+            return None, wait
         mid = c.execute("""
             INSERT INTO app_chat_messages
                 (family_id, member_id, role, text, content, client_id, status,
@@ -126,25 +135,36 @@ def admit(fid: int, member_id: int, text: str, content: str, client_id: str,
         return mid, None
 
 
-def claim_retry(fid: int, member_id: int, msg_id: int, stale_s: int) -> str:
+def claim_retry(fid: int, member_id: int, msg_id: int, stale_s: int) -> Tuple[str, Optional[int]]:
     """
     A resend of a message: failed -> running, or a running one stuck longer
-    than stale_s (the process died mid-turn). Returns "ok", "in_progress"
-    (it is still running, or a parallel resend won) or "busy" (another turn
-    of this member is running: one at a time).
+    than stale_s (the process died mid-turn). Returns ("ok", None),
+    ("in_progress", None) (it is still running, or a parallel resend won),
+    ("busy", None) (another turn of this member is running: one at a time)
+    or ("limited", seconds): the resend runs the model again, so it counts
+    its weight once more and must fit the limits (review 24.12, finding 7).
     """
     with connect() as c:
         c.execute("SELECT pg_advisory_xact_lock(%s, %s)", (LOCK_ADMIT, fid))
         if _running_others(c, member_id, stale_s, but=msg_id) >= limits.MEMBER_RUNNING:
-            return "busy"
-        won = c.execute("""
-            UPDATE app_chat_messages SET status = 'running', updated_at = NOW()
+            return "busy", None
+        row = c.execute("""
+            SELECT id, attachments FROM app_chat_messages
              WHERE family_id = %s AND id = %s
                AND (status = 'failed'
                     OR (status = 'running' AND updated_at < NOW() - %s * INTERVAL '1 second'))
-            RETURNING id
+             FOR UPDATE
         """, (fid, msg_id, stale_s)).fetchone()
-        return "ok" if won else "in_progress"
+        if row is None:
+            return "in_progress", None
+        base = limits.FILE_MESSAGE_WEIGHT if row["attachments"] else 1
+        wait = _over_limits(c, fid, member_id, base)
+        if wait is not None:
+            return "limited", wait
+        c.execute("""UPDATE app_chat_messages SET status = 'running', updated_at = NOW(),
+                            weight = weight + %s
+                      WHERE id = %s""", (base, msg_id))
+        return "ok", None
 
 
 def family_turn(fid: int):

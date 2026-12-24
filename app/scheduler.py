@@ -319,7 +319,14 @@ async def _family_reminders_one(bot, fam: Dict[str, Any], now_utc: Optional[date
         if reminder_sent(t["id"], kind, day):
             continue
         text, kb = build_reminder(t, kind)
-        msg = await bot.send_message(chat, text, parse_mode="HTML", reply_markup=kb)
+        # One refused send must not stop the family's other reminders
+        # (review 24.12, finding 15): logged, the next task goes on. Not
+        # recorded, so the stage is tried again while its window lasts.
+        try:
+            msg = await bot.send_message(chat, text, parse_mode="HTML", reply_markup=kb)
+        except Exception:
+            log.exception("напоминание %s по задаче #%s не отправлено", kind, t["id"])
+            continue
         record_reminder(t["id"], chat, msg.message_id, kind, day)
         sent += 1
         log.info("напоминание %s по задаче #%s", kind, t["id"])
@@ -335,7 +342,11 @@ async def _family_reminders_one(bot, fam: Dict[str, Any], now_utc: Optional[date
         if store.block_reminder_sent(b["id"], kind, day):
             continue
         text = f"{R.label(kind)}: {cal.block_line(b)}"
-        msg = await bot.send_message(chat, text, parse_mode="HTML")
+        try:
+            msg = await bot.send_message(chat, text, parse_mode="HTML")
+        except Exception:
+            log.exception("напоминание %s по смене #%s не отправлено", kind, b["id"])
+            continue
         store.record_block_reminder(b["id"], kind, day, chat, msg.message_id)
         sent += 1
         log.info("напоминание %s по смене #%s", kind, b["id"])

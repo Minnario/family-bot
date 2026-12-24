@@ -126,11 +126,13 @@ def send(member: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
         if seen["attachments"]:
             # The files are not stored: a resend must bring them again.
             raise ApiError(400, "files_needed")
-        claim = chatdb.claim_retry(fid, member["id"], seen["id"], RUNNING_STALE_S)
+        claim, wait = chatdb.claim_retry(fid, member["id"], seen["id"], RUNNING_STALE_S)
         if claim == "in_progress":
             raise ApiError(409, "in_progress")
         if claim == "busy":
             raise ApiError(429, "rate_limited", retry_after=5)
+        if claim == "limited":
+            raise ApiError(429, "rate_limited", retry_after=wait)
         return _run(member, seen["id"])
 
     tz = ZoneInfo(store.family(fid)["timezone"])
@@ -167,11 +169,13 @@ def send_files(member: Dict[str, Any], fields: Dict[str, str],
         return _answer(fid, seen["id"])
     checked = F.check(raw_files)
     if seen is not None:
-        claim = chatdb.claim_retry(fid, member["id"], seen["id"], RUNNING_STALE_S)
+        claim, wait = chatdb.claim_retry(fid, member["id"], seen["id"], RUNNING_STALE_S)
         if claim == "in_progress":
             raise ApiError(409, "in_progress")
         if claim == "busy":
             raise ApiError(429, "rate_limited", retry_after=5)
+        if claim == "limited":
+            raise ApiError(429, "rate_limited", retry_after=wait)
         return _run(member, seen["id"], checked)
 
     shown = [{"kind": f["kind"], "name": f["name"]} for f in checked]

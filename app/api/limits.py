@@ -6,7 +6,9 @@ could run the model in a loop and spend without limit.
 Counted in the database (app_chat_messages), so a restart resets
 nothing. Over a limit: 429 rate_limited with retry_after in seconds, and
 the message is not saved. A resend of a failed message with the same
-client_id is not a new message and is not counted again.
+client_id is the same message, but it runs the model again: it counts
+its weight once more (review 24.12, finding 7), within the window of
+the first send.
 
 The paid-plan limit (10 messages a day after the trial) comes with the
 payments stage.
@@ -30,6 +32,12 @@ FAMILY_PER_DAY = 200
 # All new families together, per day (env APP_AI_NEW_FAMILIES_PER_DAY).
 NEW_FAMILIES_PER_DAY_DEFAULT = 200
 
+# One new family (on trial) per day (env APP_AI_TRIAL_FAMILY_PER_DAY):
+# without it one family could take the whole shared limit above and leave
+# every other new family without AI for the day (review 24.12, finding 14).
+# 40 is a guess until the prices are set: a busy family writes 10–20.
+TRIAL_FAMILY_PER_DAY_DEFAULT = 40
+
 
 def new_families_per_day() -> int:
     """Read at each message: a changed .env needs only a restart, a bad value the default."""
@@ -37,6 +45,13 @@ def new_families_per_day() -> int:
         return max(0, int(os.environ.get("APP_AI_NEW_FAMILIES_PER_DAY", NEW_FAMILIES_PER_DAY_DEFAULT)))
     except ValueError:
         return NEW_FAMILIES_PER_DAY_DEFAULT
+
+def trial_family_per_day() -> int:
+    try:
+        return max(0, int(os.environ.get("APP_AI_TRIAL_FAMILY_PER_DAY",
+                                          TRIAL_FAMILY_PER_DAY_DEFAULT)))
+    except ValueError:
+        return TRIAL_FAMILY_PER_DAY_DEFAULT
 
 # A message with photos or files counts as this many messages: it costs
 # the model several times more (docs/app-chat-files.md, point 3).

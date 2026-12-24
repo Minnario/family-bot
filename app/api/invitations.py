@@ -67,6 +67,7 @@ def invite(member: Dict[str, Any], target_id: int, body: Dict[str, Any],
         raise ApiError(409, "email_taken", "email")
     sent = accounts.invites_last_day(fid)
     if sent["n"] >= PER_FAMILY_PER_DAY:
+        # Early answer; the real check is under a lock in create_invitation.
         raise ApiError(429, "invite_limit", retry_after=max(1, math.ceil(sent["left_s"] or 1)))
     if not mailer.configured():
         raise ApiError(503, "mail_off")
@@ -76,20 +77,24 @@ def invite(member: Dict[str, Any], target_id: int, body: Dict[str, Any],
     fam = accounts.family(fid)
     letter = mailer.invitation_letter(lang, member["name"], fam["name"], target["name"],
                                       mailer.join_link(token))
-
-    def deliver() -> None:
-        mailer.send(email, letter)
-
     try:
-        inv = accounts.create_invitation(fid, target["id"], email, member["id"],
-                                         token_hash(token), deliver)
-    except mailer.MailError as exc:
-        log.error("invitation to member %s not sent: %s", target["id"], exc)
-        raise ApiError(503, "mail_failed")
+        made = accounts.create_invitation(fid, target["id"], email, member["id"],
+                                          token_hash(token), PER_FAMILY_PER_DAY)
     except psycopg.errors.UniqueViolation:
         raise ApiError(409, "email_taken", "email")
-    if inv is None:
+    if made is None:
         raise ApiError(404, "not_found")
+    if "wait" in made:
+        raise ApiError(429, "invite_limit", retry_after=max(1, math.ceil(made["wait"] or 1)))
+    inv = made["inv"]
+    # The letter only after the invitation is saved: a link in a letter
+    # always leads to a row (review 24.12, invitations finding 2).
+    try:
+        mailer.send(email, letter)
+    except mailer.MailError as exc:
+        log.error("invitation to member %s not sent: %s", target["id"], exc)
+        accounts.undo_invitation(fid, target["id"], inv["id"], email, made["undo"])
+        raise ApiError(503, "mail_failed")
     log.info("invitation %s sent to member %s", inv["id"], target["id"])
     return out(fid, target["id"])
 
