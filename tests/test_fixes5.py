@@ -149,12 +149,63 @@ res, _, fm = turn("что в субботу?", say("В субботу: вызо�
 check("слово из названия дела → без переписывания", rewrites(fm) == 0, res.text)
 res, _, fm = turn("что в субботу?", say("В субботу: вызов мастера в 10:00. Инструмент сработал."))
 check("другое слово о системе рядом → переписать", rewrites(fm) == 1, res.text)
-res, nudged, fm = turn("Удали смену Саши завтра", say("Извини, смены Саши завтра нет."),
+res, nudged, fm = turn("что у Саши завтра?", say("Извини, смены Саши завтра нет."),
                        say("Смена Саши удалена."), say("Смены Саши завтра нет."))
 check("после переписывания проверка «удалена» всё ещё работает", rewrites(fm) == 1 and nudged
       and res.text == "Смены Саши завтра нет.", res.text)
 res, _, fm = turn("Гуд джоб", say("Рад помочь!"))
 check("обычный ответ → без переписывания", rewrites(fm) == 0 and res.text == "Рад помочь!", res.text)
+
+print("\n2в. Честные ответы не переписываются (docs/eval-savings.md, 7)")
+
+
+def turn_h(user, history, *script):
+    fm = FakeModel(*script)
+    res = L.run_agent(T.Ctx.build(1, 1, NOW), L.stamp("Вова", NOW, user), history=history,
+                      client=fm)
+    return res, fm
+
+
+def past(record):
+    """History: a request and Ostin's reply with the system record of what was done."""
+    return [{"role": "user", "content": L.stamp("Вова", NOW, "удали смену Саши завтра")},
+            {"role": "assistant", "content": "Готово." + L.saved_note([record])}]
+
+
+DELETED = "deleted block #5 Саша work 2026-12-24 18:00–19:00"
+res, fm = turn_h("ты удалил смену Саши?", [], say("Нет, не удалял: смена Саши завтра на месте."))
+check("правдивое «не удалял» (удалений в истории нет) → остаётся", rewrites(fm) == 0
+      and res.text.startswith("Нет, не удалял"), res.text)
+res, fm = turn_h("ты удалил смену Саши?", past(DELETED),
+                 say("Нет, я не удалял."), say("Да, удалил смену Саши 24.12 18:00–19:00."))
+check("«не удалял», а запись истории «deleted» → переписать", rewrites(fm) == 1
+      and res.text.startswith("Да, удалил"), res.text)
+res, fm = turn_h("ты добавил смену Саши?", past(DELETED), say("Нет, не добавлял."))
+check("«не добавлял», в истории только удаление → остаётся", rewrites(fm) == 0, res.text)
+res, fm = turn_h("ты добавил смену Саши?",
+                 past("set_block block #6 Саша work 2026-12-24 18:00–19:00"),
+                 say("Нет, не добавлял."), say("Да, добавил: 24.12 18:00–19:00."))
+check("«не добавлял», а в истории set_block → переписать", rewrites(fm) == 1, res.text)
+res, fm = turn_h("ты добавил смену Саши?",
+                 past("already existed block #6 Саша work 2026-12-24 18:00–19:00"),
+                 say("Нет, не добавлял: она уже была."))
+check("«не добавлял», запись «already existed» → остаётся", rewrites(fm) == 0, res.text)
+res, fm = turn_h("ты что-то менял?", past("proposed, waiting for the person's ✅: смены"),
+                 say("Нет, ничего не делал: смены ждут вашего ✅."))
+check("«не делал», было только предложение → остаётся", rewrites(fm) == 0, res.text)
+check("записи истории читаются", L.records(past(DELETED), ["create_task «x»"])
+      == [DELETED, "create_task «x»"], str(L.records(past(DELETED), [])))
+res, _, fm = turn("да, но в субботу с 8", say("Понял, поправлю субботу."))
+check("«поправлю» в обычном смысле → без переписывания", rewrites(fm) == 0, res.text)
+res, _, fm = turn("Удали смену Саши завтра", say("Извини, смены Саши завтра нет."))
+check("извинение после просьбы → остаётся", rewrites(fm) == 0, res.text)
+res, _, fm = turn("почему два раза", say("Извини, это моя ошибка: смена одна, вторую убрал."))
+check("извинение после жалобы → остаётся", rewrites(fm) == 0, res.text)
+res, _, fm = turn("Гуд джоб", say("Извини, рад помочь!"), say("Рад помочь!"))
+check("извинение без просьбы и жалобы → переписать", rewrites(fm) == 1
+      and res.text == "Рад помочь!", res.text)
+check("SYSTEM_TALK для eval — все три группы", all(L.SYSTEM_TALK.search(x) for x in
+      ["вызов", "не удалял", "извините"]) and not L.SYSTEM_TALK.search("поправлю"))
 
 print("\n3. Спасибо / Гуд джоб — коротко, без инструментов")
 res, nudged, fm = turn("Гуд джоб", call("list_calendar", date_from="2026-12-24", date_to="2026-12-25"),

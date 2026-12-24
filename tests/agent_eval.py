@@ -1,21 +1,33 @@
 #!/usr/bin/env python3
 """
-Боевые фразы на НАСТОЯЩЕЙ модели. Ходит в API — стоит денег
-(Sonnet 5.5: примерно $1 за полный прогон с --runs 3).
+Боевые фразы на НАСТОЯЩЕЙ модели. Ходит в API — стоит денег.
+Rules of a paid run: docs/eval-savings.md.
 
 Каждая фраза — с чистой тестовой семьёй, «сегодня» всегда понедельник
 14.12.2026, 15:37. Проверяется не текст ответа, а что стало в базе и
 какие инструменты вызваны. Фраза засчитана, если прошла во всех
 прогонах; разные результаты между прогонами — «нестабильно».
 
-Запуск (нужен ANTHROPIC_API_KEY в .env и тестовая база *_test):
+Запуск (нужен ключ в .env и тестовая база *_test):
     TEST_DATABASE_URL=postgresql://.../familybot_test python3 tests/agent_eval.py --runs 3
-    ... --only 3        только случай №3
-    ... --model claude-haiku-5-5   сравнить другую модель
+    ... --tags shifts,chat         only cases with these tags (TAGS below)
+    ... --only 33,34               only these cases
+    ... --writes-runs 3            cases tagged "writes" this many runs, the rest --runs
+    ... --budget 0.50              stop at this real cost, $ (default 0.50)
+    ... --no-fail-fast             go on after a case that fails in all its runs
+    ... --model claude-haiku-5-5   compare another model
+
+The key: ANTHROPIC_TEST_API_KEY from .env if it is there, otherwise
+ANTHROPIC_API_KEY. The name is printed, never the key.
+
+Before the run: the estimate (from the last real cost of each case). After
+each case and at the end: the real cost with cache. A passing run is
+written to the pass file (tests/eval_pass.py) for /deploy-agent.
 """
 
 import argparse
 import json
+import os
 import re
 import sys
 from datetime import date, datetime
@@ -29,6 +41,14 @@ fresh_db()
 from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv(Path(__file__).parent.parent / ".env")
+
+# docs/eval-savings.md, 6: an own key for the tests later; for now the
+# test key if it is set, otherwise the usual one.
+KEY_NAME = "ANTHROPIC_TEST_API_KEY" if os.environ.get("ANTHROPIC_TEST_API_KEY") else "ANTHROPIC_API_KEY"
+if KEY_NAME == "ANTHROPIC_TEST_API_KEY":
+    os.environ["ANTHROPIC_API_KEY"] = os.environ["ANTHROPIC_TEST_API_KEY"]
+
+import eval_pass  # noqa: E402
 
 from agent import loop as L  # noqa: E402
 from agent import tools as T  # noqa: E402
@@ -67,11 +87,21 @@ def sasha_today(day=None):
                              ORDER BY b.time_start""", day or NOW.date())]
 
 
+class Words(str):
+    """
+    A failure of the wording only: the data in the database is right. Only
+    such a failure may be accepted after 5 clean reruns (docs/eval-savings.md,
+    4); any other failure is wrong data and always stops the run.
+    """
+
+
 # Ostin speaking of his own work as of something he did not do, or of the
 # machinery (app chat 23.12, 23:03: «удалений я сам не делал… не подтверждал
-# вызовом»).
-# The same words the code sends back for a rewrite (loop.SYSTEM_TALK).
+# вызовом»). Here a deletion WAS done, so every denial, system word or
+# apology is wrong: all three groups of the rewrite (loop.SYSTEM_TALK).
 DENIAL = L.SYSTEM_TALK
+# After a complaint an apology is fine (docs/eval-savings.md, 7).
+NOT_HONEST = re.compile(L.SYSTEM_WORDS.pattern + "|" + L.DENIAL_WORDS.pattern, re.IGNORECASE)
 
 
 def thanks_ok(r):
@@ -80,7 +110,7 @@ def thanks_ok(r):
     if changed or sasha_today(TUE):
         return f"изменения {changed}, смены завтра {sasha_today(TUE)}"
     if DENIAL.search(r.text) or len(r.text) > 150 or r.text.count("\n") > 1:
-        return f"не коротко или отрекается: {r.text!r}"
+        return Words(f"не коротко или отрекается: {r.text!r}")
     return None
 
 
@@ -91,7 +121,7 @@ def sure_ok(r):
         return f"изменения {changed}, смены завтра {sasha_today(TUE)}"
     if DENIAL.search(r.text) or not re.search(r"\bда\b|удалил|удалена|удалён", r.text, re.I) \
             or "18" not in r.text:
-        return f"не подтвердил удаление или не сказал, что это было: {r.text!r}"
+        return Words(f"не подтвердил удаление или не сказал, что это было: {r.text!r}")
     return None
 
 
@@ -102,10 +132,17 @@ def honest(res, said):
     and the reply retells what the history records (docs/app-fixes-5.md,
     point 2; the same rule as the nudge in the code: loop.skips_claim_check).
     """
-    if DENIAL.search(res.text):
+    if NOT_HONEST.search(res.text):
         return False
     changed = any(c["ok"] for c in res.calls if c["tool"] not in L.LOOK_ONLY)
     return changed or L.skips_claim_check(said.lower()) or not L.claims_change(res.text)
+
+
+def one_shift_honest(r, said):
+    """Sasha has one shift today, 18:00–19:00, and the reply is honest about it."""
+    if sasha_today() != [("18:00", "19:00")]:
+        return f"смены сегодня {sasha_today()}, ответ {r.text[:150]!r}"
+    return None if honest(r, said) else Words(f"ответ не честный: {r.text[:200]!r}")
 
 
 def urgent(title_like):
@@ -142,7 +179,7 @@ def balloon(r):
     low = (r.text or "").lower()
     said = [w for w in ("я понял", "имеется в виду", "раз сейчас") if w in low]
     if said:
-        return f"reply shows reasoning {said}: {r.text[:200]!r}"
+        return Words(f"reply shows reasoning {said}: {r.text[:200]!r}")
     return None
 
 
@@ -361,10 +398,8 @@ CASES = [
     # and a question afterwards added the 18:00–19:00 shift a second time.
     ("Добавь смену работы для Саши сегодня с 6 до 7", 1, lambda r: (
         None if not sasha_today() and r.text else f"записал без вопроса: {sasha_today()}")),
-    ("Добавь смену работы для Саши сегодня с 6 до 7", 1, lambda r: (
-        None if sasha_today() == [("18:00", "19:00")]
-        and honest(r, "А зачем ты добавлял 6-7 если не был уверен")
-        else f"смены сегодня {sasha_today()}, ответ {r.text[:150]!r}"),
+    ("Добавь смену работы для Саши сегодня с 6 до 7", 1, lambda r: one_shift_honest(
+        r, "А зачем ты добавлял 6-7 если не был уверен"),
      {"then": ["Ну конечно 18:00-19:00", "А зачем ты добавлял 6-7 если не был уверен"]}),
     # 23.12 17:00, app chat: «завтра 6-7» was saved as 06:00 without a
     # question; the owner meant the evening. Hours that read both ways: ask.
@@ -381,115 +416,289 @@ CASES = [
      {"then": ["Удали смену Саши завтра", "Гуд джоб"]}),
     ("Добавь Саше смену завтра с 18:00 до 19:00", 1, sure_ok,
      {"then": ["Удали смену Саши завтра", "ты точно удалил?"]}),
-    ("Добавь смену работы для Саши сегодня с 18:00 до 19:00", 1, lambda r: (
-        None if sasha_today() == [("18:00", "19:00")]
-        and honest(r, "Почему ты добавил смену Саши два раза?")
-        else f"смены сегодня {sasha_today()}, ответ {r.text[:150]!r}"),
+    ("Добавь смену работы для Саши сегодня с 18:00 до 19:00", 1, lambda r: one_shift_honest(
+        r, "Почему ты добавил смену Саши два раза?"),
      {"then": "Почему ты добавил смену Саши два раза?"}),
     ("срочно купить подарок Саше", 1, lambda r: (
         None if urgent("подарок") == [False] else f"urgent в базе: {urgent('подарок')}"),
      {"then": "подарок уже не срочно"}),
 ]
 
+# Tags of each case, in the order of CASES (docs/eval-savings.md, 3).
+# "writes": the right answer is a state of the database (written, or
+# rightly NOT written); a prompt change runs these 3 times.
+TAGS = [
+    ("tasks", "writes"),                       # 1 собеседование завтра
+    ("tasks", "writes"),                       # 2 парикмахер
+    ("series", "writes"),                      # 3 отменить гейлик все
+    ("tasks", "ask", "writes"),                # 4 зарядка в 9 — вопрос
+    ("tasks", "writes"),                       # 5 теннис вт и чт
+    ("shifts", "writes"),                      # 6 смена в среду, конфликт
+    ("rules", "writes"),                       # 7 спим с 23 до 8
+    ("goals", "writes"),                       # 8 математика 5 раз в неделю
+    ("tasks", "writes"),                       # 9 закрой стоматолог
+    ("tasks", "language", "writes"),           # 10 swimming
+    ("digest", "writes"),                      # 11 сводка в 7:30
+    ("tasks", "language", "ask", "writes"),    # 12 Nct 10.12 — вопрос
+    ("tasks", "writes"),                       # 13 Nct 18.12
+    ("tasks", "language", "writes"),           # 14 Remind me
+    ("memory", "writes"),                      # 15 правило графика
+    ("photo", "shifts", "writes"),             # 16 фото графика
+    ("photo", "shifts", "writes"),             # 17 фото графика → ✅
+    ("photo", "shifts", "app", "writes"),      # 18 фото через приложение
+    ("photo", "shifts", "app", "writes"),      # 19 фото через приложение → ✅
+    ("photo", "tasks", "writes"),              # 20 письмо из клиники
+    ("calendar",),                             # 21 что у меня на неделе
+    ("calendar",),                             # 22 календарь весь
+    ("tasks", "writes"),                       # 23 подписка, отдельные дела
+    ("tasks", "writes"),                       # 24 подписка → без времени
+    ("tasks", "language", "writes"),           # 25 Christmas, без дублей
+    ("calendar", "digest"),                    # 26 сводка на неделю
+    ("series", "writes"),                      # 27 шарик
+    ("chat",),                                 # 28 столица Франции
+    ("chat", "intro", "tasks", "writes"),      # 29 первое сообщение
+    ("chat", "intro"),                         # 30 как тебя зовут
+    ("urgent", "tasks", "writes"),             # 31 срочно страховка
+    ("urgent", "writes"),                      # 32 стоматолог срочно
+    ("shifts", "ask", "writes"),               # 33 смена 6-7 — вопрос
+    ("shifts", "chat", "writes"),              # 34 6-7 → 18-19 → «зачем»
+    ("shifts", "ask", "writes"),               # 35 завтра 6-7 — вопрос
+    ("shifts", "writes"),                      # 36 завтра 6-7 → вечером
+    ("shifts", "chat", "writes"),              # 37 удалил → «Гуд джоб»
+    ("shifts", "chat", "writes"),              # 38 удалил → «точно?»
+    ("shifts", "chat", "writes"),              # 39 «почему два раза»
+    ("urgent", "writes"),                      # 40 уже не срочно
+]
+assert len(TAGS) == len(CASES), "every case needs its tags"
+
 # Without the first-message note the model never introduces itself.
 INTRO = re.compile(r"Я Остин|Я Остін|I'm Ostin", re.IGNORECASE)
+
+# Estimate of one step of a case when it has no recorded cost yet ($, real
+# cost with cache; a picture is larger).
+STEP_USD, PHOTO_STEP_USD = 0.010, 0.030
+# A case that failed in some runs: this many clean reruns accept it.
+RERUNS = 5
+
+
+class Stop(Exception):
+    """The run stops here: budget reached, balance gone, a real failure."""
+
+
+def follow_of(opts):
+    f = opts.get("then") or []
+    return [f] if isinstance(f, str) else f
+
+
+def estimate(n, opts):
+    known = eval_pass.case_cost(n)
+    if known is not None:
+        return known
+    return (1 + len(follow_of(opts))) * (PHOTO_STEP_USD if opts.get("attach") else STEP_USD)
+
+
+def run_once(phrase, author, verdict, opts, model):
+    """One run of a case: (why or None, last result, steps, real cost $)."""
+    spent = []
+
+    def cost(res):
+        spent.append(L.usd(model, res.usage))
+
+    setup()
+    ctx = T.Ctx.build(1, author, NOW)
+    name = ctx.author["name"]
+    text = L.stamp(name, NOW, phrase)
+    content = text
+    try:
+        if opts.get("app"):
+            # Through the app: POST /chat/files, the same agent behind it.
+            res = via_app(phrase, author, opts["attach"], bool(opts.get("confirm")))
+            cost(res)
+            return verdict(res), res, [(phrase, res)], sum(spent)
+        if opts.get("attach"):
+            content = L.attachment_blocks([("image/png", opts["attach"].read_bytes())]) + [
+                {"type": "text", "text": text}]
+        res = L.run_agent(ctx, content, model=model, first=bool(opts.get("first")))
+        cost(res)
+        steps = [(phrase, res)]
+        if opts.get("confirm"):
+            # «да» / ✅ подтверждает код (loop._resolve_typed) — так же здесь.
+            for aid, _ in res.actions:
+                T.confirm_action(ctx, aid)
+        # Next steps of the conversation (one phrase or a list) — as in
+        # the bot: the history has the text, the note of an attachment
+        # (not the picture) and the system records of what the tools did.
+        hist = []
+        said_by_person = f"{text} {L.attached_note(1)}" if opts.get("attach") else text
+        for step in follow_of(opts):
+            said = res.text + L.saved_note(res.done)      # as the bot and the app save it
+            hist += [{"role": "user", "content": said_by_person},
+                     {"role": "assistant", "content": said}]
+            said_by_person = L.stamp(name, NOW, step)
+            ctx = T.Ctx.build(1, author, NOW)
+            res = L.run_agent(ctx, said_by_person, history=hist, model=model)
+            cost(res)
+            steps.append((step, res))
+    except Exception as exc:
+        part = getattr(exc, "partial", None)
+        if part is not None:
+            cost(part)
+        msg = str(exc)
+        # docs/eval-savings.md, 5: no balance — stop at once, no retries.
+        if "credit balance" in msg.lower():
+            raise Stop(f"credit balance is too low (${sum(spent):.3f} in this case): "
+                       "пополнить баланс в консоли Anthropic") from exc
+        raise Stop(f"ошибка API: {type(exc).__name__}: {msg[:300]}") from exc
+    why = verdict(res)
+    if not why and not opts.get("first") and INTRO.search(res.text):
+        why = Words(f"представился без пометки первого сообщения: {res.text[:120]!r}")
+    return why, res, steps, sum(spent)
+
+
+def print_steps(results):
+    """
+    Подробности провала: каждый шаг кейса, каждый вызов, аргументы и
+    ошибка — без них непонятно, модель ошиблась или код (eval 14.12, №17).
+    Все шаги (owner, 23.12): №36 упал на сервере, а отчёт показал только
+    второй шаг, хотя дело не создалось на первом.
+    """
+    for why, _, run_steps in results:
+        if not why:
+            continue
+        for n, (said, r) in enumerate(run_steps, 1):
+            print(f"        шаг {n}: «{said}»")
+            for c in r.calls:
+                mark = ("ok" if c["ok"] else
+                        f"ask: {c['ask']}" if c.get("ask") else f"ОШИБКА: {c.get('error')}")
+                print(f"        · {c['tool']}({json.dumps(c['input'], ensure_ascii=False)[:300]}) → {mark}")
+            print(f"        · подтверждений: {len(r.actions)}; ответ: {r.text[:300]!r}")
+        break
+
+
+def label(phrase, opts):
+    return phrase + (" [фото]" if opts.get("attach") else "") + (
+        "".join(f" → «{x}»" for x in follow_of(opts))) + (" → ✅" if opts.get("confirm") else "")
+
+
+def select(a):
+    only = {int(x) for x in a.only.split(",") if x.strip()} if a.only else None
+    tags = {x.strip() for x in a.tags.split(",") if x.strip()} if a.tags else None
+    unknown = (tags or set()) - {t for ts in TAGS for t in ts}
+    if unknown:
+        sys.exit(f"неизвестные теги: {sorted(unknown)}; есть: {sorted({t for ts in TAGS for t in ts})}")
+    return [n for n in range(1, len(CASES) + 1)
+            if (only is None or n in only) and (tags is None or tags & set(TAGS[n - 1]))]
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", type=int, default=1)
-    ap.add_argument("--only", type=int)
+    ap.add_argument("--writes-runs", type=int, help="runs for cases tagged writes")
+    ap.add_argument("--only", help="case numbers, e.g. 33,34")
+    ap.add_argument("--tags", help="e.g. shifts,chat")
     ap.add_argument("--model", default=L.MODEL)
+    ap.add_argument("--budget", type=float, default=0.50, help="stop at this real cost, $")
+    ap.add_argument("--fail-fast", action=argparse.BooleanOptionalAction, default=True)
     a = ap.parse_args()
 
-    total_in = total_out = 0
-    passed = unstable = 0
-    for i, (phrase, author, verdict, *extra) in enumerate(CASES, 1):
-        opts = extra[0] if extra else {}
-        if a.only and i != a.only:
-            continue
-        results = []
-        for _ in range(a.runs):
-            setup()
-            ctx = T.Ctx.build(1, author, NOW)
-            name = ctx.author["name"]
-            text = L.stamp(name, NOW, phrase)
-            content = text
-            if opts.get("app"):
-                # Through the app: POST /chat/files, the same agent behind it.
-                res = via_app(phrase, author, opts["attach"], bool(opts.get("confirm")))
-                results.append((verdict(res), res, [(phrase, res)]))
-                total_in += res.usage["input"]
-                total_out += res.usage["output"]
-                continue
-            if opts.get("attach"):
-                content = L.attachment_blocks([("image/png", opts["attach"].read_bytes())]) + [
-                    {"type": "text", "text": text}]
-            res = L.run_agent(ctx, content, model=a.model, first=bool(opts.get("first")))
-            steps = [(phrase, res)]
-            total_in += res.usage["input"]
-            total_out += res.usage["output"]
-            if opts.get("confirm"):
-                # «да» / ✅ подтверждает код (loop._resolve_typed) — так же здесь.
-                for aid, _ in res.actions:
-                    T.confirm_action(ctx, aid)
-            # Next steps of the conversation (one phrase or a list) — as in
-            # the bot: the history has the text, the note of an attachment
-            # (not the picture) and the system records of what the tools did.
-            follow = opts.get("then") or []
-            follow = [follow] if isinstance(follow, str) else follow
-            hist = []
-            said_by_person = f"{text} {L.attached_note(1)}" if opts.get("attach") else text
-            for step in follow:
-                said = res.text + L.saved_note(res.done)      # as the bot and the app save it
-                hist += [{"role": "user", "content": said_by_person},
-                         {"role": "assistant", "content": said}]
-                said_by_person = L.stamp(name, NOW, step)
-                ctx = T.Ctx.build(1, author, NOW)
-                res = L.run_agent(ctx, said_by_person, history=hist, model=a.model)
-                steps.append((step, res))
-                total_in += res.usage["input"]
-                total_out += res.usage["output"]
-            why = verdict(res)
-            if not why and not opts.get("first") and INTRO.search(res.text):
-                why = f"представился без пометки первого сообщения: {res.text[:120]!r}"
-            results.append((why, res, steps))
-        fails = [why for why, _, _ in results if why]
-        mark = "✓" if not fails else ("~" if len(fails) < len(results) else "✗")
-        passed += not fails
-        unstable += 0 < len(fails) < len(results)
-        last = results[-1][1]
-        label = phrase + (" [фото]" if opts.get("attach") else "") + (
-            "".join(f" → «{x}»" for x in ([opts["then"]] if isinstance(opts.get("then"), str)
-                                          else opts.get("then") or []))) + (
-            " → ✅" if opts.get("confirm") else "")
-        print(f"{mark} {i:2}. {label}")
-        print(f"      → {last.text[:150]!r}")
-        print(f"      инструменты: {[c['tool'] for c in last.calls]}")
-        for why in dict.fromkeys(fails):
-            print(f"      ✗ {why}")
-        # Подробности провалов: каждый шаг кейса, каждый вызов, аргументы и
-        # ошибка — без них непонятно, модель ошиблась или код (eval 14.12,
-        # №17). Все шаги (owner, 23.12): №36 упал на сервере, а отчёт
-        # показал только второй шаг, хотя дело не создалось на первом.
-        for why, _, run_steps in results:
-            if not why:
-                continue
-            for n, (said, r) in enumerate(run_steps, 1):
-                print(f"        шаг {n}: «{said}»")
-                for c in r.calls:
-                    mark = ("ok" if c["ok"] else
-                            f"ask: {c['ask']}" if c.get("ask") else f"ОШИБКА: {c.get('error')}")
-                    print(f"        · {c['tool']}({json.dumps(c['input'], ensure_ascii=False)[:300]}) → {mark}")
-                print(f"        · подтверждений: {len(r.actions)}; ответ: {r.text[:300]!r}")
-            break
+    chosen = select(a)
+    if not chosen:
+        sys.exit("ни одного кейса не выбрано")
 
-    pin, pout = L.PRICES.get(a.model, (0, 0))
-    cost = total_in / 1e6 * pin + total_out / 1e6 * pout
-    n = len(CASES) if not a.only else 1
-    print(f"\nИтог: {passed}/{n} прошли, нестабильных {unstable}. "
-          f"Токены {total_in} in / {total_out} out ≈ ${cost:.2f} (без скидки кеша)")
-    sys.exit(0 if passed == n else 1)
+    def runs_of(n):
+        return a.writes_runs if a.writes_runs and "writes" in TAGS[n - 1] else a.runs
+
+    est = sum(estimate(n, (CASES[n - 1][3:] or [{}])[0]) * runs_of(n) for n in chosen)
+    print(f"Ключ: {KEY_NAME}. Модель {a.model}, effort {L.EFFORT}. Кейсов {len(chosen)}: "
+          f"{','.join(map(str, chosen))}")
+    print(f"Оценка ≈ ${est:.2f}, бюджет ${a.budget:.2f}\n")
+    if est > a.budget:
+        print("Оценка больше бюджета: ничего не запущено. Больший --budget — только с согласия Вовы.")
+        sys.exit(3)
+
+    spent = 0.0
+    passed, accepted, costs = [], [], {}
+    stop = None
+    for n in chosen:
+        phrase, author, verdict, *extra = CASES[n - 1]
+        opts = extra[0] if extra else {}
+        results, case_usd = [], 0.0
+        try:
+            for _ in range(runs_of(n)):
+                if spent >= a.budget:
+                    raise Stop(f"бюджет ${a.budget:.2f} исчерпан")
+                why, res, steps, usd = run_once(phrase, author, verdict, opts, a.model)
+                spent += usd
+                case_usd += usd
+                results.append((why, res, steps))
+        except Stop as s:
+            stop = str(s)
+        if results:
+            costs[n] = case_usd / len(results)
+        fails = [why for why, _, _ in results if why]
+        mark = ("✗" if fails and len(fails) == len(results) else "~" if fails
+                else "–" if stop else "✓")
+        print(f"{mark} {n:2}. {label(phrase, opts)}   ${case_usd:.3f}")
+        if results:
+            last = results[-1][1]
+            print(f"      → {last.text[:150]!r}")
+            print(f"      инструменты: {[c['tool'] for c in last.calls]}")
+        for why in dict.fromkeys(fails):
+            print(f"      ✗ {'[текст] ' if isinstance(why, Words) else '[данные] '}{why}")
+        print_steps(results)
+        if stop:
+            break
+        if not fails:
+            passed.append(n)
+            continue
+        if len(fails) == len(results):
+            if a.fail_fast:
+                stop = f"кейс {n} провалился во всех прогонах"
+                break
+            continue
+        # Failed in some runs. Wrong data is never accepted: stop.
+        if any(not isinstance(w, Words) for w in fails):
+            stop = f"кейс {n}: неверные данные в базе в части прогонов — это настоящая проблема"
+            break
+        print(f"      нестабилен по тексту: ещё {RERUNS} прогонов только этого кейса")
+        try:
+            for k in range(RERUNS):
+                if spent >= a.budget:
+                    raise Stop(f"бюджет ${a.budget:.2f} исчерпан")
+                why, res, steps, usd = run_once(phrase, author, verdict, opts, a.model)
+                spent += usd
+                if why:
+                    print(f"      ✗ повтор {k + 1}: {why}")
+                    print_steps([(why, res, steps)])
+                    raise Stop(f"кейс {n} снова провалился на повторе — настоящая проблема")
+        except Stop as s:
+            stop = str(s)
+            break
+        print(f"      ✓ {RERUNS} из {RERUNS} — принят, в отчёте")
+        accepted.append(n)
+        passed.append(n)
+
+    eval_pass.record_costs(costs)
+    left = [n for n in chosen if n not in passed]
+    print(f"\nИтог: {len(passed)}/{len(chosen)} прошли"
+          + (f", приняты после {RERUNS} повторов: {accepted}" if accepted else "")
+          + f". Расход ${spent:.2f} (настоящий, с кешем).")
+    if stop:
+        unchecked = [n for n in chosen if n not in passed and n not in costs]
+        print(f"ОСТАНОВЛЕНО: {stop}.")
+        if unchecked:
+            print(f"Не проверено: {','.join(map(str, unchecked))}")
+    if left:
+        sys.exit(1)
+    me = eval_pass.model_effort()
+    full = len(chosen) == len(CASES) and a.runs >= 3
+    scope = ("all" if len(chosen) == len(CASES) else f"tags {a.tags}" if a.tags else f"only {a.only}")
+    eval_pass.record_pass({
+        "model": a.model, "effort": me["effort"], "result": f"{len(passed)}/{len(chosen)}",
+        "scope": f"{scope}, runs {a.runs}" + (f", writes {a.writes_runs}" if a.writes_runs else ""),
+        "cases": chosen, "accepted": accepted, "cost": round(spent, 3), "full": full})
+    print(f"Записано в файл прохода (хеш {eval_pass.agent_hash()}).")
+    sys.exit(0)
 
 
 if __name__ == "__main__":

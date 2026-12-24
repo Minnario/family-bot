@@ -69,13 +69,22 @@ TELEGRAM_LIMIT = 4000
 
 PROMPT = (Path(__file__).parent / "system_prompt.md").read_text(encoding="utf-8")
 
-# Цены за миллион токенов, $: вход / выход. Для отчёта о расходах.
+# Prices per million tokens, $: input, cache write, cache read, output.
+# All four count (docs/eval-savings.md, 1): input_tokens does not include
+# the cached part, so input and output alone showed too LITTLE.
 PRICES = {
-    "claude-sonnet-5-5": (2.0, 10.0),
-    "claude-haiku-5-5": (0.10, 0.50),
-    "claude-opus-5-5": (4.0, 20.0),
-    "claude-haiku-4-5-20251001": (1.0, 5.0),
+    "claude-sonnet-5-5": (2.0, 2.5, 0.10, 10.0),
+    "claude-haiku-5-5": (0.10, 0.125, 0.01, 0.50),
+    "claude-opus-5-5": (4.0, 5.0, 0.40, 20.0),
+    "claude-haiku-4-5-20251001": (1.0, 1.25, 0.10, 5.0),
 }
+
+
+def usd(model: str, usage: Dict[str, int]) -> float:
+    """Real cost of `usage` ({input, cache_write, cache_read, output}), $."""
+    pin, pwrite, pread, pout = PRICES.get(model, (0, 0, 0, 0))
+    return ((usage.get("input") or 0) * pin + (usage.get("cache_write") or 0) * pwrite
+            + (usage.get("cache_read") or 0) * pread + (usage.get("output") or 0) * pout) / 1e6
 
 
 # ------------------------------------------------------------------
@@ -550,29 +559,87 @@ NUDGE_SYSTEM_TALK = (
     "and no apologies or admitted mistakes for what did not happen. Say plainly what is in "
     "the calendar and what was done.")
 
-# Words about the machinery, apologies, denials of own work. Case
-# agent_eval 24.12, №34: to «А зачем ты добавлял 6-7» the reply ended
+# What the rewrite looks for (commit 40924f8, split in docs/eval-savings.md, 7).
+# Case agent_eval 24.12, №34: to «А зачем ты добавлял 6-7» the reply ended
 # with «Ошибка в моём ответе: «Добавил смену» я написал до того, как
 # инструмент подтвердил результат» — a mistake that never happened.
-# tests/agent_eval.py checks replies with the same pattern.
-SYSTEM_TALK = re.compile(
-    r"не делал|не удалял|не удалил|не подтвержд|вызов|инструмент|\btool|"
-    r"запис\w* систем|\brecord|поправлю|прошу прощения|извин", re.IGNORECASE)
+# One list for everything also caught honest replies: to «ты удалил
+# смену?» the true answer «нет, не удалял» was sent back and the push to
+# rewrite could bend it into a false "yes". So three groups:
+#
+# words about the machinery: always rewritten;
+SYSTEM_WORDS = re.compile(
+    r"вызов|инструмент|\btool|запис\w* систем|\brecord", re.IGNORECASE)
+# denials of own work: only when the system records show exactly that was
+# done (DENIED_KIND); otherwise the denial is true and stays;
+DENIAL_WORDS = re.compile(
+    r"не (?:делал|удалял|удалил|добавлял|добавил|подтвержд)\w*", re.IGNORECASE)
+# apologies: only when the person neither asked for something nor
+# complained (then there is nothing to apologize for). «Поправлю» is not
+# here: «Понял, поправлю субботу» is an ordinary answer.
+APOLOGY = re.compile(r"прошу прощения|извин", re.IGNORECASE)
+# All three, for the eval's wording checks (tests/agent_eval.py).
+SYSTEM_TALK = re.compile("|".join(x.pattern for x in (SYSTEM_WORDS, DENIAL_WORDS, APOLOGY)),
+                         re.IGNORECASE)
+
+# Which records make a denial false: the denied verb -> record kinds.
+# Records: done_note / confirm_record ("deleted block…", "cancelled «…»",
+# "set_block …", "create_task …", "confirmed and saved: …").
+_DELETED = r"^(deleted|cancelled|forget|stop_goal)\b|^confirmed and saved: .*(отмен|удал|cancel|delet)"
+_ADDED = (r"^(set_block|create_task|create_series|set_goal|remember|set_rule|plan_week|"
+          r"family task given)\b|^confirmed and saved: ")
+DENIED_KIND = [
+    (re.compile(r"удал", re.IGNORECASE), re.compile(_DELETED, re.IGNORECASE)),
+    (re.compile(r"добав", re.IGNORECASE), re.compile(_ADDED, re.IGNORECASE)),
+    (re.compile(r"подтвержд", re.IGNORECASE), re.compile(r"^confirmed and saved", re.IGNORECASE)),
+    # «не делал»: any change at all.
+    (re.compile(r"делал", re.IGNORECASE),
+     re.compile(r"^(?!proposed|already existed|declined|not done)", re.IGNORECASE)),
+]
+# The person's message is a complaint: an apology may answer it.
+COMPLAINT = re.compile(
+    r"ошиб|неправильн|не так|не то\b|опять|снова|зачем|почему|чому|навіщо|"
+    r"wrong|mistake|again|why\b", re.IGNORECASE)
 
 
-def system_talk(ctx: "tools.Ctx", text: str, said: str) -> bool:
+def records(history: Optional[List[Dict[str, Any]]], done: List[str]) -> List[str]:
+    """What the tools did: the system records of the history and of this turn."""
+    out = []
+    for m in history or []:
+        if m["role"] != "assistant" or not isinstance(m["content"], str):
+            continue
+        for rec in re.findall(re.escape(RECORD) + r"(.*?)\]", m["content"], re.DOTALL):
+            out += [x.strip() for x in rec.split("; ")]
+    return out + [x.strip() for x in done]
+
+
+def _false_denial(word: str, recs: List[str]) -> bool:
+    for verb, kind in DENIED_KIND:
+        if verb.search(word):
+            return any(kind.search(r) for r in recs)
+    return False
+
+
+def system_talk(ctx: "tools.Ctx", text: str, said: str,
+                recs: Optional[List[str]] = None) -> bool:
     """
-    The reply has SYSTEM_TALK words that are not the person's own and not
-    from a task title («вызов сантехника» is a task, not machinery).
+    The reply needs a rewrite: words about the machinery that are not the
+    person's own and not from a task title («вызов сантехника» is a task);
+    a denial the records contradict; an apology nobody asked for.
     """
     said = (said or "").lower()
-    for m in SYSTEM_TALK.finditer(text or ""):
+    text = text or ""
+    for m in SYSTEM_WORDS.finditer(text):
         word = m.group(0).lower()
-        if word in said:
-            continue
-        if store.title_mentions(ctx.family_id, word.strip()):
+        if word in said or store.title_mentions(ctx.family_id, word.strip()):
             continue
         return True
+    if any(_false_denial(m.group(0), recs or []) for m in DENIAL_WORDS.finditer(text)):
+        return True
+    if APOLOGY.search(text) and not APOLOGY.search(said):
+        asked = bool(REQUEST_VERB.search(said)) or asks_about_past(said)
+        if not asked and not COMPLAINT.search(said):
+            return True
     return False
 
 
@@ -797,7 +864,7 @@ def run_agent(ctx: tools.Ctx, user_text: Any,
                 # Talk about tools or an apology for nothing: one rewrite per
                 # turn, separate from the nudges above (SYSTEM_TALK).
                 if (not nudge and not rewritten and text
-                        and system_talk(ctx, text, current)):
+                        and system_talk(ctx, text, current, records(history, res.done))):
                     nudge, rewritten = NUDGE_SYSTEM_TALK, True
                 if nudge and res.rounds <= MAX_TOOL_ROUNDS:
                     # Один раз возвращаем модели напоминание — и она доделывает.
@@ -996,12 +1063,12 @@ def log_turn(chat_id: int, text: str, member: Dict[str, Any], res: AgentResult,
         {"agent": True, "member": member["name"], "calls": res.calls,
          "attachments": attachments, "rounds": res.rounds, "stop": res.stop,
          "cache_read": res.usage["cache_read"], "cache_write": res.usage["cache_write"],
-         **(extra or {})},
+         "usd": round(usd(MODEL, res.usage), 5), **(extra or {})},
         parse_ok=not any(c["error"] for c in res.calls),
         model=MODEL, input_tokens=res.usage["input"], output_tokens=res.usage["output"],
         message_id=message_id)
-    log.info("агент: %s раунд(ов), вызовы %s, токены %s",
-             res.rounds, [c["tool"] for c in res.calls], res.usage)
+    log.info("агент: %s раунд(ов), вызовы %s, токены %s, $%.4f",
+             res.rounds, [c["tool"] for c in res.calls], res.usage, usd(MODEL, res.usage))
 
 
 def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = None,

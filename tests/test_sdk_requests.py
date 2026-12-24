@@ -100,6 +100,11 @@ marks = sum("cache_control" in b for m in second["messages"] if isinstance(m["co
             for b in m["content"])
 check("меток кеша в переписке ровно одна", marks == 1, marks)
 check("кешированные токены посчитаны", res.usage["cache_read"] == 6, res.usage)
+# docs/eval-savings.md, 1: all four parts of the price (Sonnet 5.5: input $2,
+# cache write $2.50, cache read $0.10, output $10 per million).
+cost = L.usd("claude-sonnet-5-5", {"input": 1_000_000, "cache_write": 1_000_000,
+                                   "cache_read": 1_000_000, "output": 1_000_000})
+check("цена: вход, запись и чтение кеша, выход", abs(cost - 14.6) < 1e-9, cost)
 
 print("\nКартинка через SDK")
 c, sent = client_with(message([{"type": "text", "text": "Вижу график."}], "end_turn"),

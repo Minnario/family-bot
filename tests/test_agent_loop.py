@@ -276,9 +276,9 @@ m = FakeModel(call("propose_shifts", member="Вова", shifts=[{"date": "2038-0
                                                           {"date": "2038-01-21", "start": "08:00", "end": "16:00"}]),
               say("2 смены. Добавить?"))
 L.handle_agent_message("ещё график", CHAT, user_id=VOVA_TG, client=m, attachments=[("image/png", PNG)])
-m = FakeModel(say("Понял, суббота с 8."))
+m = FakeModel(say("Понял, поправлю субботу."))
 r = L.handle_agent_message("да, но в субботу с 8", CHAT, user_id=VOVA_TG, client=m)
-check("«да, но…» — не подтверждение, уходит модели", len(m.requests) == 1 and r.text == "Понял, суббота с 8.")
+check("«да, но…» — не подтверждение, уходит модели", len(m.requests) == 1 and r.text == "Понял, поправлю субботу.")
 m = FakeModel(say("Хорошо, не трогаю."))
 L.handle_agent_message("нет", CHAT, user_id=VOVA_TG, client=m)
 check("«нет» через ход после вопроса — уже не ответ на кнопки, уходит модели",

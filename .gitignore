@@ -3,3 +3,4 @@ parser/.env
 .env
 __pycache__/
 .claude/agent-memory/
+.eval_pass.json
