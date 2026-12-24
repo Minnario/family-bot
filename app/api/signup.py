@@ -98,7 +98,7 @@ def account(claims: Dict[str, Any]) -> Dict[str, Any]:
     st = _state(claims)
     email = claims["email"]
     can_create = (st["state"] == "no_family" and not accounts.email_claimed(email)
-                  and signup_allowed(email))
+                  and not accounts.email_used(email) and signup_allowed(email))
     out = {"email": email, "state": st["state"], "can_create_family": can_create}
     if st["state"] == "invited":
         out["invitation"] = _invitation_out(st)
@@ -133,6 +133,10 @@ def create_family(claims: Dict[str, Any], body: Dict[str, Any],
     email = claims["email"]
     if accounts.email_claimed(email) or not signup_allowed(email):
         raise ApiError(403, "signup_closed")
+    if accounts.email_used(email):
+        # Typed on a member's screen in some family, not invited: ask that
+        # family for an invitation, or for the address to be removed.
+        raise ApiError(409, "email_taken", "email")
     for k in ("name", "my_name", "timezone"):
         if k not in body:
             raise ApiError(400, "bad_value", k)

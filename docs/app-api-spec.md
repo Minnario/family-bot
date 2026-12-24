@@ -100,7 +100,8 @@ D. Chat
   member_name}`. An address only typed on a member's screen does not make anyone `invited`.
 - `POST /family {name, my_name, relation?, timezone}`: family + owner + sign-in in one
   transaction; answers like `/me`. A repeat by the same account (or a member) answers with
-  their family. `invited` → 409 `invited`; not allowed → 403 `signup_closed`; a time zone the
+  their family. `invited` → 409 `invited`; not allowed → 403 `signup_closed`; the address is typed on a
+  member of some family (not invited) → 409 `email_taken` (`can_create_family` is false); a time zone the
   server does not know → 400 `bad_value` `timezone`. `trial_ends_at` = 7 days (not enforced).
 - Member fields (`/me.member`, `GET /family`, member answers): `kind`, `relation`, `role` (copy of
   `relation`), `is_owner`, `is_admin` (true for the owner), `can_use_app`, `can_get_reminders`,

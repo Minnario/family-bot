@@ -387,6 +387,18 @@ def proven(uid: str, email: str) -> bool:
         """, (uid, email)).fetchone() is not None
 
 
+def email_used(email: str) -> bool:
+    """
+    Some member (not removed) has this address, invited or only typed. It
+    cannot start a family: the address is unique across all members, and
+    the owner row would fail (invitation review 24.12, finding 1). Nothing
+    of the other family is changed to free it.
+    """
+    with connect() as c:
+        return c.execute("SELECT 1 FROM members WHERE lower(email) = lower(%s) "
+                         "AND removed_at IS NULL", (email,)).fetchone() is not None
+
+
 def email_claimed(email: str) -> bool:
     """
     Someone may enter a family with this address: an address that signs in

@@ -157,10 +157,10 @@ def accept(claims: Dict[str, Any], body: Any,
             # Another address (Google, Apple): only one Firebase verified.
             raise ApiError(403, "email_not_verified")
     else:
-        if not verified:
-            raise ApiError(403, "email_not_verified")
         if linked is not None:
             return me(linked)
+        if not verified:
+            raise ApiError(403, "email_not_verified")
         inv = accounts.invitation_for_email(email)
         if inv is None:
             # An address that signs in by itself (typed before invitations).

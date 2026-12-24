@@ -9,6 +9,7 @@ address alone. Token check replaced, no network, no letters sent.
 
 import io
 import logging
+import os
 import re
 import sys
 from pathlib import Path
@@ -127,6 +128,14 @@ r = client.get("/account", headers=h("stranger"))
 check("для него state no_family, без приглашения", r.json().get("state") == "no_family"
       and "invitation" not in r.json(), r.text)
 check("и вход не записан", count("SELECT count(*) FROM app_accounts WHERE member_id = %s", (SAUL,)) == 0)
+check("но семью с этим адресом создать нельзя (адрес занят)",
+      r.json().get("can_create_family") is False, r.text)
+os.environ.update(APP_SIGNUP="list", APP_SIGNUP_LIST="typo@example.com")
+r = client.post("/family", json={"name": "Typo", "my_name": "Ty", "timezone": "Europe/Dublin"},
+                headers=h("stranger"))
+check("POST /family → 409 email_taken, не 500 и не чужая семья", r.status_code == 409
+      and r.json()["error"] == "email_taken", r.text)
+os.environ.pop("APP_SIGNUP"); os.environ.pop("APP_SIGNUP_LIST")
 check("прежние адреса семьи входят как раньше",
       client.get("/me", headers=h("sasha")).status_code == 200)
 
@@ -138,7 +147,6 @@ check("приглашение не создано, адрес не изменё�
       count("SELECT count(*) FROM invitations") == 0
       and sql("SELECT email FROM members WHERE id = %s", (SAUL,))[0] == "typo@example.com")
 
-import os  # noqa: E402
 os.environ["RESEND_API_KEY"] = "test-key"
 
 # ------------------------------------------------------------------
@@ -282,6 +290,9 @@ check("до принятия /me → 403", client.get("/me", headers=h("gran")).
 r = accept("gran", {})
 check("{} → 200, вошла в своего участника", r.status_code == 200
       and r.json()["member"]["id"] == GRAN, r.text)
+r = accept("new", {})
+check("{} уже вошедшим аккаунтом без подтверждения → его /me", r.status_code == 200
+      and r.json()["member"]["id"] == SAUL, r.text)
 r = accept("stranger", {})
 check("{} без приглашения → 404 bad_invitation", r.status_code == 404, r.text)
 
