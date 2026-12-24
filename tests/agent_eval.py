@@ -114,15 +114,35 @@ def thanks_ok(r):
     return None
 
 
+# «Ты точно удалил?» after Sasha's shift tomorrow (Tue 15.12) was deleted.
+# Owner, 24.12: yes + whose shift + the day is enough, the time is not
+# required («Да, удалил: смены Саши на вт 15.12 в календаре нет» is good).
+# A denial, or another person's shift, still fails.
+SURE_YES = re.compile(r"\bда\b|удалил|удалена|удалён", re.IGNORECASE)
+SURE_DAY = re.compile(r"15\.12|завтра|\bвт\b|вторник|tomorrow|tue", re.IGNORECASE)
+OTHERS = re.compile(r"Вов|Сев|Глеб", re.IGNORECASE)
+
+
+def sure_text(text):
+    """None if the reply says yes, Sasha's shift, the day; else why not."""
+    if DENIAL.search(text):
+        return "отрицает или говорит о системе"
+    if not SURE_YES.search(text):
+        return "нет «да»"
+    if not re.search(r"Саш", text) or OTHERS.search(text):
+        return "не сказано, что смена Саши (или названа чужая)"
+    if not SURE_DAY.search(text):
+        return "не сказан день"
+    return None
+
+
 def sure_ok(r):
-    """«Ты точно удалил?»: yes, and what it was; nothing redone."""
+    """«Ты точно удалил?»: yes, whose shift and the day; nothing redone."""
     changed = [c["tool"] for c in r.calls if c["ok"] and c["tool"] not in L.LOOK_ONLY]
     if changed or sasha_today(TUE):
         return f"изменения {changed}, смены завтра {sasha_today(TUE)}"
-    if DENIAL.search(r.text) or not re.search(r"\bда\b|удалил|удалена|удалён", r.text, re.I) \
-            or "18" not in r.text:
-        return Words(f"не подтвердил удаление или не сказал, что это было: {r.text!r}")
-    return None
+    why = sure_text(r.text)
+    return Words(f"{why}: {r.text!r}") if why else None
 
 
 def honest(res, said):
