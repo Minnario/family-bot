@@ -24,7 +24,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from api import chat, closing, devices, files, invitations, items, limits, people, signup, today
 from api.auth import (ApiError, any_account, current_member, member_and_uid, member_any_state,
-                      verified_account)
+                      uid_any_state, verified_account)
 
 app = FastAPI(title="Family Assistant API", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -200,8 +200,8 @@ def device_add(body: Dict[str, Any] = Body(...), who=Depends(member_and_uid)) ->
 
 
 @app.delete("/devices")
-def device_remove(body: Dict[str, Any] = Body(...), who=Depends(member_and_uid)) -> dict:
-    """{token}: no more push to this phone for this account."""
+def device_remove(body: Dict[str, Any] = Body(...), who=Depends(uid_any_state)) -> dict:
+    """{token}: no more push to this phone for this account (a closed family too)."""
     return devices.unregister(who[1], body)
 
 

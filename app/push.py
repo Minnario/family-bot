@@ -12,7 +12,9 @@ by the same rules, on their own phone:
     something in it;
   * one ping at the start of the afternoon and the evening for items
     without a clock time, like the bot;
-  * nothing in quiet hours (quiet.py: the family's and the person's own).
+  * no reminder or daypart ping in quiet hours (quiet.py: the family's
+    and the person's own). Summaries come at the time the person or the
+    family chose, as the bot's digests do, quiet hours or not.
     A stage that falls into them (a shift at 07:00, "an hour before" at
     06:00) comes once the evening before instead, half an hour before
     the quiet hours start (review 24.12, 11).

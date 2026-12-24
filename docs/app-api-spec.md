@@ -191,7 +191,7 @@ D. Chat
   (400 `bad_platform`), `language` one of the six or null (400 `bad_language`). A token belongs to
   the account that registered it last; at most 10 per account (the oldest go).
 - `DELETE /devices {token}` → `{ok: true}`: only a token of this account; the same answer if it
-  was not there.
+  was not there. Works in a closed family too (signing out).
 - A device goes when its account goes (member removed, email changed, `DELETE /account`) and when
   the member loses the app (`can_use_app` off).
 - Sending: `app/jobs.py` (service `familybot-jobs`), only with `APP_PUSH=on`. Who: not removed,
@@ -224,7 +224,7 @@ D. Chat
 - `DELETE /family {confirm: "<family name>"}` (owner; spaces around ignored) → `{closed: true,
   closed_at, restore_until, can_restore}`. Wrong name → 400 `bad_value` `confirm`. At once: every
   route of everybody in the family → 403 `family_closed` (except `DELETE /account` and
-  `POST /family/restore`), the chat with Ostin stops, invitations are cancelled, no reminder,
+  `POST /family/restore`, `DELETE /devices`), the chat with Ostin stops, invitations are cancelled, no reminder,
   digest, push or series; the Telegram bot treats its chats as unknown.
 - `GET /account` of a member of a closed family: `family_closed: {closed: true, closed_at,
   restore_until, can_restore}`.

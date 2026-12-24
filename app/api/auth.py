@@ -149,6 +149,12 @@ def member_and_uid(authorization: Optional[str] = Header(None)) -> Tuple[Dict[st
     return _member(c), c["sub"]
 
 
+def uid_any_state(authorization: Optional[str] = Header(None)) -> Tuple[Dict[str, Any], str]:
+    """(member, uid), also in a closed family: signing out must always drop the phone."""
+    c = _proven(claims(authorization, verified=False))
+    return _member(c, allow_closed=True), c["sub"]
+
+
 def _member(c: Dict[str, Any], allow_closed: bool = False) -> Dict[str, Any]:
     uid, email = c["sub"], c["email"]
     member = accounts.member_by_uid(uid)

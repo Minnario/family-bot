@@ -189,6 +189,8 @@ check("the bot's digest: only the open family", bot.sent == [-200], str(bot.sent
 made = jobs.expand_all(date(2026, 12, 21))
 check("series: only the open family", 1 not in made and made.get(2, 0) > 0, str(made))
 check("no push planned for it", [f["id"] for f in push._families_with_devices()] == [2])
+r = client.request("DELETE", "/devices", json={"token": "ExpoPushToken[x]"}, headers=h("vova"))
+check("DELETE /devices works in a closed family (sign-out)", r.status_code == 200, r.text)
 r = client.delete("/account", headers=h("gran"))
 check("DELETE /account works in a closed family", r.status_code == 200, r.text)
 
