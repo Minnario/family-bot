@@ -85,11 +85,26 @@ def expand_all(today: date, only: Optional[List[int]] = None) -> Dict[int, int]:
     return made
 
 
+OUTBOX_KEEP_DAYS = 30
+
+
+def purge_outbox() -> int:
+    """Push rows older than OUTBOX_KEEP_DAYS: their keys (a day and a time) never come again."""
+    with db.connect() as c:
+        return c.execute(f"DELETE FROM push_outbox WHERE due_at < NOW() - INTERVAL "
+                         f"'{OUTBOX_KEEP_DAYS} days' AND status <> 'queued'").rowcount
+
+
 def purge_closed() -> List[int]:
     """Families closed more than 30 days ago are deleted for real (DELETE /family)."""
     from api import accounts
+    # Each clean-up on its own: one failing never skips the others.
+    for name, fn in (("previews", accounts.purge_previews), ("push outbox", purge_outbox)):
+        try:
+            fn()
+        except Exception:
+            log.exception("%s not purged", name)
     try:
-        accounts.purge_previews()
         gone = accounts.purge_closed_families()
     except Exception:
         log.exception("closed families not purged")
@@ -113,6 +128,7 @@ class Runner:
         self.expanded: Optional[date] = None
         self.retry_at: Optional[datetime] = None
         self.failed: Optional[List[int]] = None     # families to try again
+        self.failed_day: Optional[date] = None
         self.purged: Optional[date] = None
         self.push = push
 
@@ -125,6 +141,9 @@ class Runner:
             # A database outage or one family's bad row: logged, tried again
             # in RETRY_AFTER, and push still runs below (review 24.12).
             # A retry the same day: only the families that failed.
+            # The next day starts over with every family, whatever still fails.
+            if self.failed_day != local.date():
+                self.failed = None
             retry = self.failed if self.retry_at is not None else None
             try:
                 want = retry if retry is not None else family_ids()
@@ -136,6 +155,7 @@ class Runner:
             if failed is None or failed:
                 self.retry_at = now_utc + RETRY_AFTER
                 self.failed = failed
+                self.failed_day = local.date()
             else:
                 self.retry_at = None
                 self.failed = None

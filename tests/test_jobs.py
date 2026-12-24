@@ -144,6 +144,24 @@ finally:
     db.expand_templates = real
     jobs.purge_closed = real_purge
 
+print("\nThe next day starts over with every family:")
+db.expand_templates = broken
+try:
+    r6 = jobs.Runner()
+    r6.tick(datetime(2027, 1, 5, 9, 0, tzinfo=timezone.utc))
+    check("day 1: family 1 failed", r6.failed == [1])
+    seen = []
+    db.expand_templates = lambda start, days=14, family_id=None: seen.append(family_id) or 0
+    r6.tick(datetime(2027, 1, 6, 9, 0, tzinfo=timezone.utc))
+    check("day 2: all families, not only the old failure", sorted(seen) == [1, 2], str(seen))
+finally:
+    db.expand_templates = real
+with db.connect() as c:
+    c.execute("INSERT INTO push_outbox (family_id, member_id, key, due_at, payload, status) "
+              "VALUES (1, 1, 'old', NOW() - INTERVAL '40 days', '{}', 'sent'), "
+              "(1, 1, 'new', NOW(), '{}', 'sent')")
+check("push rows older than 30 days go", jobs.purge_outbox() == 1)
+
 print("\nThe real loop starts, ticks and stops on SIGTERM:")
 import os  # noqa: E402
 import signal  # noqa: E402

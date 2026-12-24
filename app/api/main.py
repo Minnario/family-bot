@@ -71,9 +71,13 @@ class JoinCors:
         async def send_with_cors(message):
             if message["type"] == "http.response.start":
                 message = dict(message)
-                message["headers"] = [h for h in message.get("headers", [])
-                                      if h[0].lower() not in (b"access-control-allow-origin",
-                                                              b"vary")] + allow
+                old = list(message.get("headers", []))
+                vary = [v for k, v in old if k.lower() == b"vary"]
+                message["headers"] = [h for h in old if h[0].lower() not in (
+                    b"access-control-allow-origin", b"vary")] + [
+                    (b"access-control-allow-origin", JOIN_ORIGIN.encode()),
+                    # Origin added to what an inner layer may have set, not replacing it.
+                    (b"vary", b", ".join(vary + [b"Origin"]))]
             await send(message)
 
         await self.inner(scope, receive, send_with_cors)
