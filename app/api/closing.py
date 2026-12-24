@@ -82,6 +82,15 @@ def restore(member: Dict[str, Any], me: Callable[[Dict[str, Any]], Dict[str, Any
     if not accounts.restore_family(member["family_id"]):
         raise ApiError(410, "too_late")
     log.info("family %s restored", member["family_id"])
+    # The nightly expansion skipped it while closed: today's and the next
+    # days' series now, not tomorrow at 03:30 (review 24.12, round 3).
+    import db
+    from api import today as T
+    try:
+        day = T.family_now(accounts.family(member["family_id"])).date()
+        db.expand_templates(day, db.EXPAND_DAYS, family_id=member["family_id"])
+    except Exception:
+        log.exception("series of restored family %s not expanded", member["family_id"])
     return me(member)
 
 

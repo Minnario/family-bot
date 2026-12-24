@@ -199,6 +199,8 @@ r = client.post("/family/restore", headers=h("vova"))
 check("the owner within 30 days: open again", r.status_code == 200 and
       client.get("/today", headers=h("vova")).status_code == 200, r.text)
 check("the bot knows the chat again", router.resolve_family(-100, 111) == 1)
+check("its series are expanded at once", sql(
+    "SELECT count(*) FROM tasks WHERE family_id = 1 AND template_id IS NOT NULL")[0][0] > 0)
 r = client.post("/family/restore", headers=h("vova"))
 check("again: the same answer", r.status_code == 200)
 client.request("DELETE", "/family", json={"confirm": "Test Family"}, headers=h("vova"))
