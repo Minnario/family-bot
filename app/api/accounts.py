@@ -292,8 +292,11 @@ def remove_member(fid: int, mid: int, by: int, today: date) -> Optional[Row]:
         blocks = [r["row"] for r in c.execute("""
             DELETE FROM blocks WHERE family_id = %(fid)s AND member_id = %(mid)s
             RETURNING to_jsonb(blocks.*) AS row""", q).fetchall()]
+        # Admin status and the Telegram link are cleared below and come back
+        # with a restore (review 24.12, finding 4); the email does not.
         undo = {"tasks": tasks, "templates": templates, "goals": goals, "blocks": blocks,
-                "moved": [dict(r) for r in moved]}
+                "moved": [dict(r) for r in moved], "is_admin": bool(m["is_admin"]),
+                "telegram_user_id": m["telegram_user_id"]}
         c.execute("""INSERT INTO member_removals (family_id, member_id, removed_by, undo)
                      VALUES (%(fid)s, %(mid)s, %(by)s, %(undo)s::jsonb)""",
                   {**q, "undo": json.dumps(undo, default=str)})
@@ -323,8 +326,16 @@ def restore_member(fid: int, mid: int) -> Optional[Row]:
         if rem is None:
             return None
         undo = rem["undo"]
-        m = c.execute("""UPDATE members SET removed_at = NULL, removed_by = NULL
-                          WHERE id = %(mid)s AND family_id = %(fid)s RETURNING *""", q).fetchone()
+        # The Telegram id only if nobody took it meanwhile (it is unique).
+        m = c.execute("""
+            UPDATE members SET removed_at = NULL, removed_by = NULL,
+                   is_admin = %(admin)s AND kind = 'adult',
+                   telegram_user_id = CASE WHEN EXISTS (
+                       SELECT 1 FROM members o WHERE o.telegram_user_id = %(tg)s AND o.id <> %(mid)s)
+                       THEN NULL ELSE %(tg)s END
+             WHERE id = %(mid)s AND family_id = %(fid)s RETURNING *""",
+                      {**q, "admin": bool(undo.get("is_admin")),
+                       "tg": undo.get("telegram_user_id")}).fetchone()
         c.execute("""UPDATE tasks SET status = 'pending'
                       WHERE family_id = %(fid)s AND id = ANY(%(ids)s) AND status = 'cancelled'""",
                   {**q, "ids": undo.get("tasks") or []})

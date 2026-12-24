@@ -130,5 +130,23 @@ os.environ["MODE"] = "legacy"
 check("сообщение в боте: ход под блокировкой семьи", held[:1] == [True], str(held))
 check("фото в боте: тоже", held[1:2] == [True], str(held))
 
+print("\nReview 2, finding 4: a restore brings back admin status and Telegram")
+H = {"Authorization": "Bearer vova"}
+sql("UPDATE members SET is_admin = TRUE, telegram_user_id = 555 WHERE name = 'Саша'")
+r1 = client.delete("/family/members/2", headers=H)
+gone = sql("SELECT is_admin, telegram_user_id FROM members WHERE id = 2")
+r2 = client.post("/family/members/2/restore", headers=H)
+back = sql("SELECT is_admin, telegram_user_id FROM members WHERE id = 2")
+check("удаление снимает админа и Telegram", r1.status_code == 200 and gone == (False, None),
+      f"{r1.status_code} {gone}")
+check("восстановление возвращает их", r2.status_code == 200 and back == (True, 555),
+      f"{r2.status_code} {back}")
+client.delete("/family/members/2", headers=H)
+sql("UPDATE members SET telegram_user_id = 555 WHERE name = 'Глеб'")
+client.post("/family/members/2/restore", headers=H)
+back = sql("SELECT telegram_user_id FROM members WHERE id = 2")
+check("Telegram id занят другим — не возвращается, без ошибки", back == (None,), str(back))
+sql("UPDATE members SET telegram_user_id = NULL WHERE name = 'Глеб'")
+
 print(f"\n{'ПРОВАЛЕНО ' + str(len(failures)) if failures else 'ВСЁ ПРОШЛО'}")
 sys.exit(1 if failures else 0)
