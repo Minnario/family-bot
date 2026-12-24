@@ -8,7 +8,9 @@ depends on, on its own (deploy/familybot-jobs.service):
   * expands the weekly series of every family: at start and every day
     at EXPAND_AT;
   * the app's push notifications every minute (app/push.py), only with
-    APP_PUSH=on in .env.
+    APP_PUSH=on in .env;
+  * deletes the families closed more than 30 days ago (DELETE /family),
+    once a day with the expansion.
 
 Next to the running bot it is harmless: the bot expands too, and the
 unique index (template_id, series_day) lets only one insert of a day
@@ -57,7 +59,7 @@ def family_ids() -> List[int]:
     """Families whose series are expanded and who may get push (closed ones not)."""
     with db.connect() as c:
         return [r["id"] for r in c.execute(
-            "SELECT id FROM families ORDER BY id").fetchall()]
+            "SELECT id FROM families WHERE closed_at IS NULL ORDER BY id").fetchall()]
 
 
 def expand_all(today: date) -> Dict[int, int]:
@@ -76,6 +78,19 @@ def expand_all(today: date) -> Dict[int, int]:
     if total:
         log.info("series expanded: %d tasks", total)
     return made
+
+
+def purge_closed() -> List[int]:
+    """Families closed more than 30 days ago are deleted for real (DELETE /family)."""
+    from api import accounts
+    try:
+        gone = accounts.purge_closed_families()
+    except Exception:
+        log.exception("closed families not purged")
+        return []
+    if gone:
+        log.info("closed families deleted for good: %s", gone)
+    return gone
 
 
 def push_on() -> bool:
@@ -98,6 +113,7 @@ class Runner:
         if self.expanded is None or (local.date() != self.expanded
                                      and local.time() >= EXPAND_AT):
             expand_all(local.date())
+            purge_closed()
             self.expanded = local.date()
         if self.push is not None:
             try:

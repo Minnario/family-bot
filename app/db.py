@@ -98,7 +98,10 @@ def _need_family(family_id: Optional[int]) -> int:
 def family_by_chat(chat_id: int) -> Optional[int]:
     """Family the Telegram chat is linked to (family_chats), or None."""
     with connect() as conn:
-        row = conn.execute("SELECT family_id FROM family_chats WHERE chat_id = %s",
+        # A closed family (DELETE /family) has no chat: the agent answers as
+        # to an unknown chat, with no new text in the bot.
+        row = conn.execute("SELECT fc.family_id FROM family_chats fc JOIN families f "
+                           "ON f.id = fc.family_id WHERE fc.chat_id = %s AND f.closed_at IS NULL",
                            (chat_id,)).fetchone()
         return row["family_id"] if row else None
 
@@ -120,7 +123,8 @@ def has_legacy_members(family_id: int) -> bool:
 def family_by_user(tg_user_id: int) -> Optional[int]:
     """Family of the member linked to this Telegram user, or None."""
     with connect() as conn:
-        row = conn.execute("SELECT family_id FROM members WHERE telegram_user_id = %s",
+        row = conn.execute("SELECT m.family_id FROM members m JOIN families f ON f.id = m.family_id "
+                           "WHERE m.telegram_user_id = %s AND f.closed_at IS NULL",
                            (tg_user_id,)).fetchone()
         return row["family_id"] if row else None
 
@@ -839,6 +843,8 @@ def expand_templates(start: date, days: int = EXPAND_DAYS,
                    AND (tt.start_date IS NULL OR d::date >= tt.start_date)
                    AND (tt.end_date IS NULL OR d::date <= tt.end_date)
                    AND (%(fid)s::int IS NULL OR tt.family_id = %(fid)s::int)
+                   AND NOT EXISTS (SELECT 1 FROM families f
+                                    WHERE f.id = tt.family_id AND f.closed_at IS NOT NULL)
                 -- series_day, not date (migration 023): a task moved to another
                 -- day still holds its series day, so it is not made again.
                 ON CONFLICT (template_id, series_day) DO NOTHING

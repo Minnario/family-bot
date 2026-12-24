@@ -102,6 +102,11 @@ def account(claims: Dict[str, Any]) -> Dict[str, Any]:
     out = {"email": email, "state": st["state"], "can_create_family": can_create}
     if st["state"] == "invited":
         out["invitation"] = _invitation_out(st)
+    if st["state"] == "member":
+        from api import closing
+        closed = closing.status(st["member"])
+        if closed["closed"]:
+            out["family_closed"] = closed
     return out
 
 

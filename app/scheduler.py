@@ -155,6 +155,8 @@ async def family_digests(bot, now_utc: Optional[datetime] = None) -> int:
 
     sent = 0
     for fam in store.main_chats():
+        if fam.get("closed_at"):
+            continue                      # closed (DELETE /family): silent
         # One family's error (bad data, Telegram refusing its chat) must
         # not stop the others: before, an exception ended the whole loop.
         try:
@@ -272,6 +274,8 @@ async def family_reminders(bot, now_utc: Optional[datetime] = None) -> int:
 
     sent = 0
     for fam in store.main_chats():
+        if fam.get("closed_at"):
+            continue                      # closed (DELETE /family): silent
         # Each family separately: an error in one must not stop the others.
         try:
             sent += await _family_reminders_one(bot, fam, now_utc)
@@ -460,6 +464,8 @@ async def family_dayparts(bot, now_utc: Optional[datetime] = None) -> int:
 
     sent = 0
     for fam in store.main_chats():
+        if fam.get("closed_at"):
+            continue                      # closed (DELETE /family): silent
         try:
             now = _family_now(fam, now_utc)
             minutes = now.hour * 60 + now.minute

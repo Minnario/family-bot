@@ -177,6 +177,7 @@ def recipients(fid: int) -> List[Dict[str, Any]]:
               LEFT JOIN app_settings s ON s.member_id = m.id
              WHERE m.family_id = %s AND m.removed_at IS NULL AND m.can_get_reminders
                AND (m.is_owner OR m.can_use_app) AND coalesce(s.notifications_on, TRUE)
+               AND f.closed_at IS NULL
                AND EXISTS (SELECT 1 FROM app_accounts a JOIN devices d ON d.account_id = a.id
                             WHERE a.member_id = m.id)
              ORDER BY m.id
@@ -190,7 +191,7 @@ def _families_with_devices() -> List[Dict[str, Any]]:
               JOIN members m ON m.family_id = f.id
               JOIN app_accounts a ON a.member_id = m.id
               JOIN devices d ON d.account_id = a.id
-             ORDER BY f.id
+             WHERE f.closed_at IS NULL ORDER BY f.id
         """).fetchall()
 
 
@@ -416,6 +417,7 @@ def _devices(member_id: int) -> List[Dict[str, Any]]:
               LEFT JOIN app_settings s ON s.member_id = m.id
              WHERE m.id = %s AND m.removed_at IS NULL AND m.can_get_reminders
                AND (m.is_owner OR m.can_use_app) AND coalesce(s.notifications_on, TRUE)
+               AND f.closed_at IS NULL
              ORDER BY d.id
         """, (member_id,)).fetchall()
 

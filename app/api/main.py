@@ -22,8 +22,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from api import chat, devices, files, invitations, items, limits, people, signup, today
-from api.auth import ApiError, any_account, current_member, member_and_uid, verified_account
+from api import chat, closing, devices, files, invitations, items, limits, people, signup, today
+from api.auth import (ApiError, any_account, current_member, member_and_uid, member_any_state,
+                      verified_account)
 
 app = FastAPI(title="Family Assistant API", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -158,6 +159,32 @@ def patch_settings(body: Dict[str, Any] = Body(...),
                    member: Dict[str, Any] = Depends(current_member)) -> dict:
     """Change only the sent settings."""
     return people.patch_settings(member, body)
+
+
+@app.delete("/account")
+def delete_account(member: Dict[str, Any] = Depends(member_any_state)) -> dict:
+    """The sign-in, the email and the phones go; the person stays. The owner: 409 owner_must_choose."""
+    return closing.delete_account(member)
+
+
+@app.post("/family/owner")
+def hand_over(body: Dict[str, Any] = Body(...),
+              member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Owner: {member_id} of a joined adult admin becomes the owner; answers as /me."""
+    return closing.hand_over(member, body, people.me_view)
+
+
+@app.delete("/family")
+def close_family(body: Dict[str, Any] = Body(...),
+                 member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Owner: {confirm: "<family name>"} closes the family; deleted for real after 30 days."""
+    return closing.close(member, body)
+
+
+@app.post("/family/restore")
+def restore_family(member: Dict[str, Any] = Depends(member_any_state)) -> dict:
+    """Owner of a closed family, within 30 days: open again; answers as /me."""
+    return closing.restore(member, people.me_view)
 
 
 @app.post("/devices")

@@ -502,7 +502,8 @@ _INVITATION = f"""
     SELECT i.*, i.expires_at <= NOW() AS expired, {_LIVE} AS live,
            f.name AS family_name, m.name AS member_name, m.removed_at AS member_removed,
            m.can_use_app, m.is_owner, m.role AS member_relation,
-           m.is_admin AS member_is_admin, b.name AS inviter_name
+           m.is_admin AS member_is_admin, b.name AS inviter_name,
+           f.closed_at AS family_closed_at
       FROM invitations i
       JOIN families f ON f.id = i.family_id
       JOIN members m ON m.id = i.member_id
@@ -519,7 +520,7 @@ def invitation_for_email(email: str) -> Optional[Row]:
     """The newest live, unexpired invitation to this address, if any."""
     with connect() as c:
         return c.execute(_INVITATION + f""" WHERE lower(i.email) = lower(%s) AND {_LIVE}
-                                              AND i.expires_at > NOW()
+                                              AND i.expires_at > NOW() AND f.closed_at IS NULL
                                             ORDER BY i.id DESC LIMIT 1""", (email,)).fetchone()
 
 
@@ -573,3 +574,94 @@ def preview_allowed(ip: str, limit: int) -> Optional[int]:
             return max(1, int(row["left_s"] or 1))
         c.execute("INSERT INTO invitation_previews (ip) VALUES (%s)", (ip,))
         return None
+
+
+# ------------------------------------------------------------------
+# Deleting an account, handing a family over, closing it (migration 026)
+# ------------------------------------------------------------------
+
+CLOSE_DAYS = 30
+
+
+def family_closed(fid: int) -> Optional[Row]:
+    """closed_at and restore_until of a closed family, None if it is open."""
+    with connect() as c:
+        return c.execute(f"""
+            SELECT closed_at, closed_at + INTERVAL '{CLOSE_DAYS} days' AS restore_until
+              FROM families WHERE id = %s AND closed_at IS NOT NULL
+        """, (fid,)).fetchone()
+
+
+def delete_account(fid: int, mid: int) -> bool:
+    """
+    The member stays in the family as someone without sign-in: the app
+    accounts (and with them the phones), the email and any invitation go.
+    False if the member is the owner (checked again under the lock).
+    """
+    with connect() as c:
+        m = c.execute("SELECT * FROM members WHERE id = %s AND family_id = %s FOR UPDATE",
+                      (mid, fid)).fetchone()
+        if m is None or m["is_owner"]:
+            return False
+        c.execute("DELETE FROM app_accounts WHERE member_id = %s", (mid,))
+        c.execute("UPDATE members SET email = NULL, email_signs_in = FALSE WHERE id = %s", (mid,))
+        c.execute(f"UPDATE invitations i SET cancelled_at = NOW() WHERE member_id = %s AND {_LIVE}",
+                  (mid,))
+        return True
+
+
+def hand_over(fid: int, owner_id: int, new_id: int) -> Optional[str]:
+    """
+    The owner makes a joined adult admin the owner and stays an admin.
+    None on success, else why not: not_found, not_admin, not_joined, not_owner.
+    """
+    with connect() as c:
+        rows = {r["id"]: r for r in c.execute("""
+            SELECT * FROM members WHERE family_id = %s AND id = ANY(%s) AND removed_at IS NULL
+             ORDER BY id FOR UPDATE""", (fid, [owner_id, new_id])).fetchall()}
+        old, new = rows.get(owner_id), rows.get(new_id)
+        if old is None or not old["is_owner"]:
+            return "not_owner"
+        if new is None or new_id == owner_id:
+            return "not_found"
+        if not new["is_admin"] or new["kind"] != "adult":
+            return "not_admin"
+        if c.execute("SELECT 1 FROM app_accounts WHERE member_id = %s", (new_id,)).fetchone() is None:
+            return "not_joined"
+        # Two statements: one owner per family (idx_members_one_owner).
+        c.execute("UPDATE members SET is_owner = FALSE, is_admin = TRUE WHERE id = %s", (owner_id,))
+        c.execute("""UPDATE members SET is_owner = TRUE, can_use_app = TRUE, can_message_agent = TRUE,
+                            can_edit_tasks = TRUE, can_mark_done = TRUE, can_see_all = TRUE
+                      WHERE id = %s""", (new_id,))
+        return None
+
+
+def close_family(fid: int, by: int) -> bool:
+    """Closed for everybody at once: invitations and queued push go now."""
+    with connect() as c:
+        ok = c.execute("UPDATE families SET closed_at = NOW(), closed_by = %s "
+                       "WHERE id = %s AND closed_at IS NULL", (by, fid)).rowcount == 1
+        if ok:
+            c.execute(f"UPDATE invitations i SET cancelled_at = NOW() WHERE family_id = %s "
+                      f"AND {_LIVE}", (fid,))
+            c.execute("UPDATE push_outbox SET status = 'skipped' WHERE family_id = %s "
+                      "AND status = 'queued'", (fid,))
+        return ok
+
+
+def restore_family(fid: int) -> bool:
+    """Open again, within CLOSE_DAYS. Cancelled invitations stay cancelled."""
+    with connect() as c:
+        return c.execute(f"""
+            UPDATE families SET closed_at = NULL, closed_by = NULL
+             WHERE id = %s AND closed_at > NOW() - INTERVAL '{CLOSE_DAYS} days'
+        """, (fid,)).rowcount == 1
+
+
+def purge_closed_families() -> List[int]:
+    """Delete for real the families closed more than CLOSE_DAYS ago (jobs.py, daily)."""
+    with connect() as c:
+        return [r["id"] for r in c.execute(f"""
+            DELETE FROM families WHERE closed_at < NOW() - INTERVAL '{CLOSE_DAYS} days'
+            RETURNING id
+        """).fetchall()]

@@ -375,6 +375,11 @@ CREATE TABLE families (
 
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 
+    -- Migration 026: closed by the owner (DELETE /family); restorable for
+    -- 30 days, then deleted for real by app/jobs.py.
+    closed_at        TIMESTAMPTZ,
+    closed_by        INTEGER,
+
     CONSTRAINT theme_known CHECK (
         theme IN ('sky', 'matcha', 'lilac', 'mono', 'latte')
     )
@@ -994,3 +999,15 @@ CREATE TABLE push_tickets (
     token       TEXT        NOT NULL,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+
+-- ------------------------------------------------------------
+-- Closing a family (migration 026)
+-- ------------------------------------------------------------
+-- closed_by refers to members, which is created after families.
+
+ALTER TABLE families
+    ADD CONSTRAINT families_closed_by_fkey FOREIGN KEY (closed_by)
+    REFERENCES members(id) ON DELETE SET NULL;
+
+CREATE INDEX idx_families_closed ON families (closed_at) WHERE closed_at IS NOT NULL;

@@ -107,7 +107,7 @@ def cancel(member: Dict[str, Any], target_id: int,
 
 def _usable(inv: Optional[Dict[str, Any]]) -> bool:
     return (inv is not None and inv["live"] and not inv["expired"]
-            and inv["member_removed"] is None)
+            and inv["member_removed"] is None and inv["family_closed_at"] is None)
 
 
 def preview(body: Any, ip: str) -> Dict[str, Any]:
