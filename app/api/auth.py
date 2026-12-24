@@ -109,6 +109,11 @@ def claims(authorization: Optional[str]) -> Dict[str, Any]:
     return c
 
 
+def verified_account(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    """FastAPI dependency: a verified account, with a family or not (GET /account, POST /family)."""
+    return claims(authorization)
+
+
 def current_member(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
     """FastAPI dependency: the member behind the token."""
     c = claims(authorization)

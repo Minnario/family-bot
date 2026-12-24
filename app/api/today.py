@@ -19,6 +19,11 @@ kind:
   task   task without a clock time (part of day or none), dailies
   block  shift, school, other busy time; never Next (owner, 23.12)
 
+Who asks matters (docs/app-signup.md, A6): every item has can_mark for
+that person (permissions.can_mark), and a child with can_see_all off gets
+only own and family items: other people's tasks, shifts and busy times
+are left out completely, with no "something hidden" mark.
+
 Python 3.9: no "X | Y" annotations.
 """
 
@@ -27,6 +32,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import calendar_view as cv
+import permissions
 from agent import store
 from db import marked_habits
 
@@ -40,7 +46,7 @@ def _hm(t: Any) -> Optional[str]:
     return t.strftime("%H:%M") if t else None
 
 
-def task_item(t: Dict[str, Any], done: bool) -> Dict[str, Any]:
+def task_item(t: Dict[str, Any], done: bool, viewer: Dict[str, Any]) -> Dict[str, Any]:
     members = []
     if t.get("member_id"):
         members.append({"id": t["member_id"], "name": t["member"]})
@@ -58,6 +64,7 @@ def task_item(t: Dict[str, Any], done: bool) -> Dict[str, Any]:
         "series": bool(t.get("template_id")) or t.get("list") == "daily",
         "deadline": t["deadline"].isoformat() if t.get("deadline") else None,
         "urgent": bool(t.get("urgent")),
+        "can_mark": permissions.can_mark(viewer, t),
     }
 
 
@@ -76,6 +83,7 @@ def _block_item(b: Dict[str, Any]) -> Dict[str, Any]:
         "series": b.get("date") is None,
         "deadline": None,
         "urgent": False,
+        "can_mark": False,
     }
 
 
@@ -99,8 +107,9 @@ def _since(row: Dict[str, Any], tz: ZoneInfo) -> date:
     return row["created_at"].astimezone(tz).date()
 
 
-def days(family_id: int, d1: date, d2: date) -> List[Dict[str, Any]]:
-    """[{date, items}] for every day d1..d2, empty days included."""
+def days(viewer: Dict[str, Any], d1: date, d2: date) -> List[Dict[str, Any]]:
+    """[{date, items}] for every day d1..d2, empty days included, as `viewer` may see them."""
+    family_id = viewer["family_id"]
     fam = store.family(family_id)
     tz = ZoneInfo(fam["timezone"])
     today = family_now(fam).date()
@@ -109,6 +118,10 @@ def days(family_id: int, d1: date, d2: date) -> List[Dict[str, Any]]:
         cv.rule_tasks_after_window(d1, d2, today, family_id)
     dailies = [t for t in store.undated_tasks(family_id) if t["list"] == "daily"]
     blocks = cv.blocks_for_range(d1, d2, family_id)
+    if not permissions.sees_all(viewer):
+        tasks = [t for t in tasks if permissions.can_see(viewer, t)]
+        dailies = [t for t in dailies if permissions.can_see(viewer, t)]
+        blocks = [b for b in blocks if permissions.can_see(viewer, b, block=True)]
 
     out = []
     d = d1
@@ -130,9 +143,9 @@ def days(family_id: int, d1: date, d2: date) -> List[Dict[str, Any]]:
         for t in tasks:
             if t["date"] == d:
                 rows.append((cv._minutes(t), 1, t.get("id") or 0,
-                             task_item(t, t.get("status") == "done")))
+                             task_item(t, t.get("status") == "done", viewer)))
         for t in day_dailies:
-            rows.append((cv._minutes(t), 1, t["id"], task_item(t, t["id"] in marked)))
+            rows.append((cv._minutes(t), 1, t["id"], task_item(t, t["id"] in marked, viewer)))
         rows.sort(key=lambda r: r[:3])
         out.append({"date": d.isoformat(), "items": [r[3] for r in rows]})
         d += timedelta(days=1)
@@ -148,9 +161,9 @@ def head(family_id: int) -> Tuple[Dict[str, Any], date]:
             "min_date": min_date(now.date()).isoformat()}, now.date()
 
 
-def build(family_id: int) -> Dict[str, Any]:
-    h, day = head(family_id)
-    return {"date": day.isoformat(), **h, "items": days(family_id, day, day)[0]["items"]}
+def build(viewer: Dict[str, Any]) -> Dict[str, Any]:
+    h, day = head(viewer["family_id"])
+    return {"date": day.isoformat(), **h, "items": days(viewer, day, day)[0]["items"]}
 
 
 MAX_DAYS = 62
@@ -164,7 +177,7 @@ def two_years_ahead(today: date) -> date:
         return today.replace(year=today.year + 2, day=28)
 
 
-def calendar(family_id: int, d_from: Optional[str], d_to: Optional[str]) -> Dict[str, Any]:
+def calendar(viewer: Dict[str, Any], d_from: Optional[str], d_to: Optional[str]) -> Dict[str, Any]:
     """GET /calendar: both dates included, at most MAX_DAYS days."""
     from api.auth import ApiError
     try:
@@ -173,8 +186,8 @@ def calendar(family_id: int, d_from: Optional[str], d_to: Optional[str]) -> Dict
         raise ApiError(400, "bad_range")
     if d2 < d1 or (d2 - d1).days + 1 > MAX_DAYS:
         raise ApiError(400, "bad_range")
-    h, today = head(family_id)
+    h, today = head(viewer["family_id"])
     # Review 23.12, finding 11: a range near 9999-12-31 overflowed (500).
     if d2 > two_years_ahead(today):
         raise ApiError(400, "bad_range")
-    return {**h, "days": days(family_id, d1, d2)}
+    return {**h, "days": days(viewer, d1, d2)}

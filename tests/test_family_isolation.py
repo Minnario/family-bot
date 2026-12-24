@@ -624,8 +624,11 @@ async def group_habit_marks():
     def setup(seva_app=True):
         reset()
         with connect() as c:
+            # Since migration 022 a tick is its own right, given to everyone
+            # who had the app (can_mark_done = can_edit_tasks OR can_use_app).
             c.execute("UPDATE members SET telegram_user_id = %s, can_use_app = %s, "
-                      "can_edit_tasks = FALSE WHERE name = 'Сева'", (SEVA_TG, seva_app))
+                      "can_mark_done = %s, can_edit_tasks = FALSE WHERE name = 'Сева'",
+                      (SEVA_TG, seva_app, seva_app))
             c.execute("UPDATE members SET telegram_user_id = %s WHERE name = 'Саша'", (SASHA_TG,))
             c.execute("""INSERT INTO tasks (family_id, member_id, title, list, time_mode, carry_over)
                          VALUES (1, 3, 'F1-seva-habit', 'daily', 'allday', FALSE),

@@ -313,10 +313,17 @@ CREATE INDEX idx_message_log_recent ON message_log (created_at DESC);
 -- Типы
 -- ------------------------------------------------------------
 
+-- The relation only (migration 021 added partner, relative): it changes
+-- no rights. Offered: adult partner/mother/father/grandparent/relative/
+-- other, child son/daughter/relative/other; brother, sister stay valid.
 CREATE TYPE member_role AS ENUM (
     'father', 'mother', 'son', 'daughter',
-    'brother', 'sister', 'grandparent', 'other'
+    'brother', 'sister', 'grandparent', 'other',
+    'partner', 'relative'
 );
+
+-- Adult or child (migration 022): decides the default rights.
+CREATE TYPE member_kind AS ENUM ('adult', 'child');
 
 -- Твёрдые блоки времени: поверх них агент дело не ставит,
 -- а предупреждает о конфликте.
@@ -372,7 +379,9 @@ CREATE TABLE members (
     -- «с Севой») агент понимает сам, сюда их не пишем.
     aliases            TEXT[]      NOT NULL DEFAULT '{}',
 
-    role               member_role NOT NULL,
+    -- Relation, optional (migration 022).
+    role               member_role,
+    kind               member_kind NOT NULL DEFAULT 'adult',
     age                SMALLINT,
     sort_order         SMALLINT    NOT NULL DEFAULT 0,
 
@@ -385,6 +394,18 @@ CREATE TABLE members (
     can_get_reminders  BOOLEAN     NOT NULL DEFAULT FALSE,
     can_message_agent  BOOLEAN     NOT NULL DEFAULT FALSE,
     can_edit_tasks     BOOLEAN     NOT NULL DEFAULT FALSE,
+
+    -- Migration 022 (docs/app-signup.md): admins have the owner's rights
+    -- except deleting the family, payment and ownership; tick tasks; see
+    -- everyone's tasks (only a child's can be off).
+    is_admin           BOOLEAN     NOT NULL DEFAULT FALSE,
+    can_mark_done      BOOLEAN     NOT NULL DEFAULT FALSE,
+    can_see_all        BOOLEAN     NOT NULL DEFAULT TRUE,
+
+    -- Removed by an admin: hidden, not deleted (history keeps the name);
+    -- restorable for 30 days from member_removals.
+    removed_at         TIMESTAMPTZ,
+    removed_by         INTEGER     REFERENCES members(id) ON DELETE SET NULL,
 
     -- Кто этот участник в Telegram. NULL = ещё не привязан.
     telegram_user_id   BIGINT      UNIQUE,
@@ -399,9 +420,13 @@ CREATE TABLE members (
 
     created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 
-    CONSTRAINT member_name_unique UNIQUE (family_id, name),
-    CONSTRAINT age_sane CHECK (age IS NULL OR age BETWEEN 0 AND 120)
+    CONSTRAINT age_sane CHECK (age IS NULL OR age BETWEEN 0 AND 120),
+    CONSTRAINT child_not_admin CHECK (kind = 'adult' OR NOT is_admin),
+    CONSTRAINT owner_is_adult  CHECK (kind = 'adult' OR NOT is_owner),
+    CONSTRAINT adult_sees_all  CHECK (kind = 'child' OR can_see_all)
 );
+
+CREATE UNIQUE INDEX member_name_unique ON members (family_id, name) WHERE removed_at IS NULL;
 
 CREATE UNIQUE INDEX idx_members_one_owner ON members (family_id) WHERE is_owner;
 CREATE UNIQUE INDEX idx_members_email ON members (lower(email)) WHERE email IS NOT NULL;
@@ -423,6 +448,21 @@ CREATE TABLE app_accounts (
 );
 
 CREATE INDEX idx_app_accounts_member ON app_accounts (member_id);
+
+
+-- What removing a member cancelled, for a restore within 30 days
+-- (migration 022; undo is described there).
+CREATE TABLE member_removals (
+    id           SERIAL      PRIMARY KEY,
+    family_id    INTEGER     NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+    member_id    INTEGER     NOT NULL REFERENCES members(id)  ON DELETE CASCADE,
+    removed_by   INTEGER              REFERENCES members(id)  ON DELETE SET NULL,
+    removed_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    restored_at  TIMESTAMPTZ,
+    undo         JSONB       NOT NULL
+);
+
+CREATE INDEX idx_member_removals_member ON member_removals (member_id) WHERE restored_at IS NULL;
 
 
 -- ------------------------------------------------------------

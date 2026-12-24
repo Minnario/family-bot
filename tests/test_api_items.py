@@ -56,8 +56,9 @@ def sql(q, args=()):
 
 # Вова=1 owner, Сева=3: in the app, but may not edit tasks. Anna=5, family 2.
 sql("UPDATE members SET email = 'vova@example.com' WHERE name = 'Вова'")
-sql("UPDATE members SET email = 'seva@example.com', can_use_app = TRUE, can_edit_tasks = FALSE "
-    "WHERE name = 'Сева'")
+# can_mark_done: as migration 022 gives it to who has the app.
+sql("UPDATE members SET email = 'seva@example.com', can_use_app = TRUE, can_mark_done = TRUE, "
+    "can_edit_tasks = FALSE WHERE name = 'Сева'")
 sql("UPDATE members SET email = 'anna@example.com' WHERE name = 'Anna'")
 
 auth._decode = lambda tok: {"iss": auth.ISSUER, "sub": "uid-" + tok,
@@ -145,11 +146,18 @@ check("снять отметку → done = false", r.status_code == 200 and r.j
 r = call("DELETE", "seva", "task", h_seva)
 check("повторное снятие — не ошибка", r.status_code == 200 and marks(h_seva) == 0, r.text)
 
-# --- permissions: same rule as the Telegram buttons
-r = call("POST", "seva", "event", t_pool)
-check("без can_edit_tasks дело не закрыть → 403",
-      r.status_code == 403 and r.json() == {"error": "forbidden"} and status(t_pool)[0] == "pending",
+# --- permissions (permissions.can_mark). Since 24.12 (docs/app-signup.md,
+# answer 3): can_mark_done without can_edit_tasks ticks own and family
+# items, tasks too, never someone else's.
+t_vova = task("отчёт Вовы", time_mode="exact", time_start="11:00", member_id=1)
+r = call("POST", "seva", "event", t_vova)
+check("без can_edit_tasks чужое дело не закрыть → 403",
+      r.status_code == 403 and r.json() == {"error": "forbidden"} and status(t_vova)[0] == "pending",
       f"{r.status_code} {r.text}")
+r = call("POST", "seva", "event", t_pool)
+check("своё дело (вдвоём с Вовой) с can_mark_done → закрыто", r.status_code == 200
+      and status(t_pool)[0] == "done" and r.json()["can_mark"] is True, f"{r.status_code} {r.text}")
+call("DELETE", "seva", "event", t_pool)
 r = call("POST", "seva", "task", h_vova)
 check("чужую привычку без can_edit_tasks → 403",
       r.status_code == 403 and marks(h_vova) == 0, f"{r.status_code} {r.text}")

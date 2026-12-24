@@ -91,7 +91,9 @@ class Ctx:
         return self._members
 
     def can_edit(self) -> bool:
-        return self.author["is_owner"] or self.author["can_edit_tasks"]
+        # Admins have the owner's rights (docs/app-signup.md).
+        return (self.author["is_owner"] or self.author.get("is_admin")
+                or self.author["can_edit_tasks"])
 
 
 def _need_edit(ctx: Ctx) -> None:
@@ -391,20 +393,26 @@ def get_family(ctx: Ctx) -> Dict[str, Any]:
         "weekday": WEEKDAYS_EN[ctx.today.weekday()],
         "now": fmt(ctx.now_min),
         "you": ctx.author["name"],
-        "members": [{"name": m["name"], "aliases": m["aliases"], "role": m["role"],
+        # adult or child, and the relation only if the family gave one: a
+        # family need not have children (docs/app-signup.md, A7).
+        "members": [{"name": m["name"], "aliases": m["aliases"], "kind": m["kind"],
+                     **({"relation": m["role"]} if m["role"] else {}),
                      "age": m["age"], "owner": m["is_owner"]} for m in ctx.members],
         "rules": [{"id": r["id"], "kind": r["kind"],
                    "member": names.get(r["member_id"], "Family"),
                    "from": r["time_start"].strftime("%H:%M") if r["time_start"] else None,
                    "to": r["time_end"].strftime("%H:%M") if r["time_end"] else None,
-                   "weekdays": r["weekdays"], "said": r["source_text"]} for r in rules],
+                   "weekdays": r["weekdays"], "said": r["source_text"]} for r in rules
+                  # A removed member's rule is not the family's.
+                  if r["member_id"] is None or r["member_id"] in names],
         "goals": [{"id": g["id"], "title": g["title"],
                    "with": names.get(g["member_id"]), "lead": names.get(g["lead_member_id"]),
                    "per_week": g["per_week"], "minutes": g["duration_min"],
                    "flexible": g["flexible"]} for g in goals],
         "reminders": _reminders_view(ctx),
         "remembered": [{"id": n["id"], "about": names.get(n["member_id"], "Family"),
-                        "fact": n["text"]} for n in notes],
+                        "fact": n["text"]} for n in notes
+                       if n["member_id"] is None or n["member_id"] in names],
         "summaries": {"morning": fam["morning_digest"].strftime("%H:%M") if fam["morning_digest"] else None,
                       "evening": fam["evening_digest"].strftime("%H:%M") if fam["evening_digest"] else None},
     }
@@ -1192,9 +1200,9 @@ def set_goal(ctx: Ctx, title: str, per_week: int, duration_min: int,
 
 def update_member(ctx: Ctx, member: str, age: Optional[int] = None,
                   aliases: Optional[List[str]] = None) -> Dict[str, Any]:
-    """Возраст и другие написания имени. Только владелец."""
-    if not ctx.author["is_owner"]:
-        raise ToolError("only the family owner can change member details")
+    """Возраст и другие написания имени. Только владелец и админы."""
+    if not (ctx.author["is_owner"] or ctx.author.get("is_admin")):
+        raise ToolError("only the family owner or an admin can change member details")
     m = _member(ctx, member)
     fields: Dict[str, Any] = {}
     if age is not None:

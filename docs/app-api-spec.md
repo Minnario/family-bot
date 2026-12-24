@@ -23,7 +23,7 @@ One commit per part. Each part has its own tests.
 - They are separate from the digest and reminder settings of the bot and must not change them. Notification settings are only stored for now; push comes later.
 - `GET /settings`, `PATCH /settings` (only the sent fields, validated).
 - `PATCH /me`: change own name.
-- `GET /family`: members with rights. `PATCH /family/members/{id}`: name, email, rights; owner only, else 403. The owner cannot remove their own rights.
+- `GET /family`: members with rights. `PATCH /family/members/{id}`: name, email, rights; owner only, else 403. The owner cannot remove their own rights. (Stage 3: admins too, see part E.)
 - Delete account is NOT part of this stage: no endpoint.
 
 ## Part D. Chat with Ostin
@@ -63,8 +63,8 @@ C. Settings
   apostrophe, dot (400 otherwise). It must differ, case ignored, from the names and aliases of
   the other members (409 `name_taken`); the member's own aliases stay theirs. The old name goes
   to `aliases`, so the agent still knows who is meant. `role` too (owner only, own role
-  included); it never changes rights or ownership.
-- `GET /family`: emails are shown to the owner only.
+  included); it never changes rights or ownership. (Stage 3: admins, `relation`; part E.)
+- `GET /family`: emails are shown to the owner only (stage 3: and admins).
 - Email of a member changed: their app sign-in link is removed, so the old address no
   longer enters. The owner cannot change their own email here (400), nor remove their own
   rights (400). Email taken in any family: 409 `email_taken`.
@@ -84,7 +84,52 @@ D. Chat
   saved is shown to the model as done, so the resend does not repeat it.
 - One chat turn per family at a time: a second one waits. Chat turns have their own threads.
 - Limits (`app/api/limits.py`, counted in the database): per member 20 messages an hour, 100 a
-  day, one running turn; per family 200 a day. Over a limit: 429 `rate_limited` with
+  day, one running turn; per family 200 a day; all new families (with a trial) together
+  `APP_AI_NEW_FAMILIES_PER_DAY` a day (default 200; the owner's family is not counted). Over a limit: 429 `rate_limited` with
   `retry_after` (seconds, also the `Retry-After` header); the message is not saved.
 - `/calendar`: `to` at most two years ahead (400 `bad_range`).
 - FastAPI's own validation errors are 422 `{"error": "bad_request", "field"}`.
+
+## Part E. Sign-up, families, members (stage 3, part A; docs/app-signup.md)
+- `APP_SIGNUP` in .env: `off` (default; also any unknown value), `list` (only `APP_SIGNUP_LIST`,
+  comma separated, case ignored), `open` (works as `list` and logs an error until review finding 6
+  is fixed). Addresses are never committed.
+- `GET /account` for any verified account: `{email, state: "member" | "invited" | "no_family",
+  can_create_family}`. `invited`: a member has this email and may use the app, not linked yet.
+- `POST /family {name, my_name, relation?, timezone}`: family + owner + sign-in in one
+  transaction; answers like `/me`. A repeat by the same account (or a member) answers with
+  their family. `invited` → 409 `invited`; not allowed → 403 `signup_closed`; a time zone the
+  server does not know → 400 `bad_value` `timezone`. `trial_ends_at` = 7 days (not enforced).
+- Member fields (`/me.member`, `GET /family`, member answers): `kind`, `relation`, `role` (copy of
+  `relation`), `is_owner`, `is_admin` (true for the owner), `can_use_app`, `can_get_reminders`,
+  `can_message_agent`, `can_edit_tasks`, `can_mark_done`, `can_see_all`. For admins
+  `can_use_app`, `can_message_agent`, `can_edit_tasks`, `can_mark_done`, `can_see_all` are always
+  true (400 `admin_rights` / `own_rights` on false); reminders stay a personal choice.
+- `POST /family/members {name, kind, relation?, email?, age?, is_admin?, rights…}` (admins):
+  defaults by kind — adult: all rights on; child: view-only (no app, no reminders, no chat, no
+  change, no ticks; sees all). Answers with the member.
+- `PATCH /family/members/{id}` (admins): + `kind`, `relation`, `age`, `is_admin`,
+  `can_mark_done`, `can_see_all`. An admin cannot change the owner's rights, email, kind or admin
+  status (403 `owner_protected`); the owner's kind never changes (400 `owner_kind`). Adult →
+  child: not admin, a child's rights (app and email stay); a relation that does not fit is
+  cleared. Child → adult: `can_see_all` true. Admin status taken away: the rights stay on.
+  A child is never an admin (400). `can_see_all: false` only for a child (else 400); it turns
+  the chat off; chat on together or later → 400 `bad_value` `can_message_agent`.
+- Relations: adult partner, mother, father, grandparent, relative, other; child son, daughter,
+  relative, other. A member's old value (brother, sister…) stays valid for them.
+- Items in `/today`, `/calendar`, `/tasks`: `can_mark` for the person asking. Done: owner,
+  admins and `can_edit_tasks` any item; `can_mark_done` own and family items (also an item for
+  two where the person is one of them). Urgent: the right to change tasks. A child with
+  `can_see_all: false` gets only own and family items (no other people's tasks or busy times,
+  no "hidden" marks); any other item by id → 404. Their chat (read and write) → 403.
+- Removing a member (admins; not the owner, not oneself):
+  `GET /family/members/{id}/removal` → `{member_id, tasks, shared_tasks, series, blocks, goals}`
+  for the app's question; `DELETE /family/members/{id}` → `{removed, cancelled, restore_days}`.
+  Future and undated tasks of the member are cancelled, shared tasks stay for the other person,
+  series and goals stop, busy times go, the sign-in and email are removed; past tasks keep the
+  name. `GET /family` lists `removed: [{id, name, kind, removed_at, restore_until}]` for admins.
+  `POST /family/members/{id}/restore` within 30 days brings back the member and what was
+  cancelled, not the sign-in (name taken meanwhile → 409 `name_taken`; later → 404).
+- Families without a Telegram chat: digests and reminders are not sent (nothing fails), their
+  series are expanded. Digests and reminders go only to a family's Telegram group (no push yet),
+  so `can_see_all` changes nothing there for now.

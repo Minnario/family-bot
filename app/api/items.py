@@ -18,9 +18,10 @@ POST/DELETE /items/{kind}/{id}/urgent sets the urgent flag (same checks).
 GET /tasks: the Tasks tab (tasks_tab).
 
 Repeating a request is not an error: the result is the same item.
-Errors: 404 not_found (unknown kind, no such item in YOUR family),
-409 cancelled, 403 forbidden (permissions.edit_refusal, same rule as
-the Telegram buttons).
+Errors: 404 not_found (unknown kind, no such item in YOUR family, or an
+item the person may not see: permissions.can_see), 409 cancelled, 403
+forbidden: done needs permissions.can_mark, urgent the right to change
+tasks (permissions.can_edit).
 """
 
 from datetime import date
@@ -54,7 +55,7 @@ def _habit_day(today: date, day: Optional[str]) -> date:
     return d
 
 
-def _changeable(member: Dict[str, Any], kind: str, item_id: int) -> Dict[str, Any]:
+def _changeable(member: Dict[str, Any], kind: str, item_id: int, mark: bool) -> Dict[str, Any]:
     """The task behind /items/{kind}/{id}/..., after every check (shared by done and urgent)."""
     if kind not in KINDS:
         raise ApiError(404, "not_found")
@@ -66,29 +67,32 @@ def _changeable(member: Dict[str, Any], kind: str, item_id: int) -> Dict[str, An
         raise ApiError(404, "not_found")
     if t["status"] == "cancelled":
         raise ApiError(409, "cancelled")
-    habit = t["list"] == "daily"
-    if permissions.edit_refusal(member, fid, item_id if habit else None):
+    # What a child cannot see does not exist for them, also by id (A6).
+    if not permissions.can_see(member, t):
+        raise ApiError(404, "not_found")
+    if not (permissions.can_mark(member, t) if mark else permissions.can_edit(member)):
         raise ApiError(403, "forbidden")
     return t
 
 
-def _item(fid: int, item_id: int, day: Optional[date] = None) -> Dict[str, Any]:
+def _item(viewer: Dict[str, Any], item_id: int, day: Optional[date] = None) -> Dict[str, Any]:
     """The task as /today shows it: a habit's done is its mark on day."""
+    fid = viewer["family_id"]
     t = store.get_task(fid, item_id)
     if t["list"] == "daily":
         d = day or family_now(store.family(fid)).date()
-        return task_item(t, item_id in marked_habits(d, fid))
-    return task_item(t, t["status"] == "done")
+        return task_item(t, item_id in marked_habits(d, fid), viewer)
+    return task_item(t, t["status"] == "done", viewer)
 
 
 def set_done(member: Dict[str, Any], kind: str, item_id: int, on: bool,
              day: Optional[str] = None) -> Dict[str, Any]:
-    t = _changeable(member, kind, item_id)
+    t = _changeable(member, kind, item_id, mark=True)
     fid = member["family_id"]
     if t["list"] == "daily":
         d = _habit_day(family_now(store.family(fid)).date(), day)
         set_habit_mark(item_id, d, on, family_id=fid)
-        return _item(fid, item_id, d)
+        return _item(member, item_id, d)
     if t["date"] is not None and t["date"] < family_now(store.family(fid)).date():
         raise ApiError(400, "past_day")
     # Both return None when there is nothing to change (already done /
@@ -97,32 +101,34 @@ def set_done(member: Dict[str, Any], kind: str, item_id: int, on: bool,
         complete_task(item_id, family_id=fid)
     else:
         reopen_task(item_id, family_id=fid)
-    return _item(fid, item_id)
+    return _item(member, item_id)
 
 
 def set_urgent(member: Dict[str, Any], kind: str, item_id: int, on: bool) -> Dict[str, Any]:
     """POST/DELETE /items/{kind}/{id}/urgent: same checks and rights as done."""
-    _changeable(member, kind, item_id)
+    _changeable(member, kind, item_id, mark=False)
     store.set_urgent(member["family_id"], item_id, on)
-    return _item(member["family_id"], item_id)
+    return _item(member, item_id)
 
 
-def tasks_tab(family_id: int) -> Dict[str, Any]:
+def tasks_tab(viewer: Dict[str, Any]) -> Dict[str, Any]:
     """
     GET /tasks: open tasks without a date (no dailies, no series), urgent
     first, then the usual order (deadline, id); and the same kind of
-    tasks closed today in the family's timezone.
+    tasks closed today in the family's timezone. Only what viewer may see.
     """
+    family_id = viewer["family_id"]
     fam = store.family(family_id)
     now = family_now(fam)
 
     def plain(t: Dict[str, Any]) -> bool:
-        return t["list"] == "backlog" and not t.get("template_id")
+        return (t["list"] == "backlog" and not t.get("template_id")
+                and permissions.can_see(viewer, t))
 
     todo = [t for t in store.undated_tasks(family_id) if plain(t)]
     todo.sort(key=lambda t: not t["urgent"])        # stable: keeps deadline, id
     done = [t for t in store.undated_tasks(family_id, statuses=("done",)) if plain(t)
             and t["completed_at"] and t["completed_at"].astimezone(now.tzinfo).date() == now.date()]
     return {"now": now.replace(microsecond=0).isoformat(), "timezone": fam["timezone"],
-            "todo": [task_item(t, False) for t in todo],
-            "done_today": [task_item(t, True) for t in done]}
+            "todo": [task_item(t, False, viewer) for t in todo],
+            "done_today": [task_item(t, True, viewer) for t in done]}

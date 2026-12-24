@@ -30,14 +30,15 @@ def family(fid: int) -> Optional[Row]:
 def members(fid: int) -> List[Row]:
     with connect() as c:
         return c.execute("""
-            SELECT * FROM members WHERE family_id = %s ORDER BY sort_order, id
+            SELECT * FROM members WHERE family_id = %s AND removed_at IS NULL
+             ORDER BY sort_order, id
         """, (fid,)).fetchall()
 
 
 def member_by_telegram(tg_user_id: int) -> Optional[Row]:
     with connect() as c:
-        return c.execute("SELECT * FROM members WHERE telegram_user_id = %s",
-                         (tg_user_id,)).fetchone()
+        return c.execute("SELECT * FROM members WHERE telegram_user_id = %s "
+                         "AND removed_at IS NULL", (tg_user_id,)).fetchone()
 
 
 def update_member(fid: int, mid: int, fields: Dict[str, Any]) -> Optional[Row]:
@@ -534,6 +535,7 @@ def unlinked_members(fid: int) -> List[Row]:
         return c.execute("""
             SELECT * FROM members
              WHERE family_id = %s AND telegram_user_id IS NULL AND can_message_agent
+               AND removed_at IS NULL
              ORDER BY sort_order, id
         """, (fid,)).fetchall()
 
@@ -553,7 +555,7 @@ def claim_member(fid: int, mid: int, tg_user_id: int) -> Optional[Row]:
         return c.execute("""
             UPDATE members SET telegram_user_id = %s
              WHERE id = %s AND family_id = %s
-               AND telegram_user_id IS NULL AND can_message_agent
+               AND telegram_user_id IS NULL AND can_message_agent AND removed_at IS NULL
             RETURNING *
         """, (tg_user_id, mid, fid)).fetchone()
 

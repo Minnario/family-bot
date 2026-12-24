@@ -8,8 +8,10 @@ drawing differ. Replies are plain text; a calendar the agent shows comes
 as {from, to, member_id} for the app's own calendar. Nothing is sent to
 Telegram.
 
-Rights: can_message_agent for everything here (403). Confirm/cancel also
-need the right to change tasks, as the bot buttons.
+Rights: can_message_agent for everything here, reading too (403). The
+chat mentions everyone's plans, so a child with can_see_all off has no
+chat at all (docs/app-signup.md, A6). Confirm/cancel also need the right
+to change tasks, as the bot buttons.
 
 POST /chat is safe to repeat with the same client_id: answered -> the
 saved reply; still running -> 409 in_progress; failed -> run again, with
@@ -33,6 +35,7 @@ import anthropic
 import psycopg
 
 import db
+import permissions
 from agent import loop, store, tools
 from api import chatdb, limits
 from api.auth import ApiError
@@ -56,7 +59,8 @@ _client: Optional[Any] = None
 
 
 def need_chat(member: Dict[str, Any]) -> None:
-    if not member["can_message_agent"]:
+    if not (permissions.is_admin(member)
+            or (member["can_message_agent"] and member["can_see_all"])):
         raise ApiError(403, "forbidden")
 
 

@@ -1,6 +1,11 @@
 """
 Settings and people: GET/PATCH /settings, GET/PATCH /me, GET /family,
-PATCH /family/members/{id}.
+POST /family/members, PATCH /family/members/{id}, removing and restoring
+a member (docs/app-signup.md, part A).
+
+Admins (the owner and is_admin) manage people and rights; an admin
+cannot change the owner's rights or email, remove the owner or take
+their admin status. Rights rules: permissions.py.
 
 App settings are personal and separate from the bot's digest and
 reminder settings: nothing here changes what the bot sends. Notification
@@ -18,6 +23,7 @@ from typing import Any, Dict, List
 
 import psycopg
 
+import permissions
 from api import accounts
 from api.auth import ApiError
 
@@ -31,8 +37,22 @@ FLAGS = ("notifications_on", "morning_summary_on")
 # The bot's allowed reminder leads (reminder_prefs, tools.reminders).
 LEADS = (0, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180)
 NAME_MAX = 40
-# Values of the member_role type (db/schema.sql).
-ROLES = ("father", "mother", "son", "daughter", "brother", "sister", "grandparent", "other")
+# Values of the member_role type (db/schema.sql): every one stays valid for
+# who has it; only these are offered (and accepted as a new value).
+ROLES = ("father", "mother", "son", "daughter", "brother", "sister", "grandparent", "other",
+         "partner", "relative")
+RELATIONS = {"adult": ("partner", "mother", "father", "grandparent", "relative", "other"),
+             "child": ("son", "daughter", "relative", "other")}
+KINDS = ("adult", "child")
+# Rights of a new member, and of an adult who becomes a child (then
+# can_use_app and the email stay as they were). A child starts view-only
+# (docs/app-signup.md): sees the family, ticks and changes nothing.
+DEFAULTS = {
+    "adult": {"can_use_app": True, "can_get_reminders": True, "can_message_agent": True,
+              "can_edit_tasks": True, "can_mark_done": True, "can_see_all": True},
+    "child": {"can_use_app": False, "can_get_reminders": False, "can_message_agent": False,
+              "can_edit_tasks": False, "can_mark_done": False, "can_see_all": True},
+}
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
@@ -134,13 +154,24 @@ def patch_settings(member: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, An
 # Me and the family
 # ------------------------------------------------------------------
 
+def member_view(m: Dict[str, Any]) -> Dict[str, Any]:
+    """The member's kind, relation, admin status and rights as the app reads them."""
+    admin = permissions.is_admin(m)
+    return {"id": m["id"], "name": m["name"],
+            # The old field, a copy of relation until the app stops reading it.
+            "role": m["role"], "relation": m["role"], "kind": m["kind"], "age": m["age"],
+            "is_owner": m["is_owner"], "is_admin": admin,
+            # Admin rights are always on (permissions.ADMIN_RIGHTS).
+            **{k: True if admin and k in permissions.ADMIN_RIGHTS else m[k] for k in accounts.RIGHTS}}
+
+
 def me_view(member: Dict[str, Any]) -> Dict[str, Any]:
     fam = accounts.family(member["family_id"])
     return {
-        "member": {"id": member["id"], "name": member["name"], "role": member["role"],
-                   "is_owner": member["is_owner"], "email": member["email"]},
+        "member": {**member_view(member), "email": member["email"]},
         "family": {"id": fam["id"], "name": fam["name"], "timezone": fam["timezone"]},
-        "members": [{"id": m["id"], "name": m["name"], "role": m["role"], "age": m["age"]}
+        "members": [{"id": m["id"], "name": m["name"], "role": m["role"], "relation": m["role"],
+                     "kind": m["kind"], "age": m["age"]}
                     for m in accounts.members(member["family_id"])],
     }
 
@@ -161,14 +192,11 @@ def patch_me(member: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
     return me_view(member)
 
 
-def _member_out(m: Dict[str, Any], owner_view: bool, app_ids: List[int]) -> Dict[str, Any]:
-    out = {"id": m["id"], "name": m["name"], "role": m["role"], "age": m["age"],
-           "is_owner": m["is_owner"],
-           **{k: m[k] for k in accounts.RIGHTS},
-           "in_app": m["id"] in app_ids,
+def _member_out(m: Dict[str, Any], admin_view: bool, app_ids: List[int]) -> Dict[str, Any]:
+    out = {**member_view(m), "in_app": m["id"] in app_ids,
            "in_telegram": m["telegram_user_id"] is not None}
-    # Emails are the owner's business only (owner, 23.12).
-    if owner_view:
+    # Emails are for the owner and admins only (owner, 23.12).
+    if admin_view:
         out["email"] = m["email"]
     return out
 
@@ -177,55 +205,228 @@ def family_view(member: Dict[str, Any]) -> Dict[str, Any]:
     fid = member["family_id"]
     fam = accounts.family(fid)
     app_ids = accounts.linked_members(fid)
-    return {"family": {"id": fam["id"], "name": fam["name"], "timezone": fam["timezone"]},
-            "members": [_member_out(m, member["is_owner"], app_ids)
-                        for m in accounts.members(fid)]}
+    admin = permissions.is_admin(member)
+    out = {"family": {"id": fam["id"], "name": fam["name"], "timezone": fam["timezone"]},
+           "members": [_member_out(m, admin, app_ids) for m in accounts.members(fid)]}
+    if admin:
+        # Who can still be brought back (POST /family/members/{id}/restore).
+        out["removed"] = [{"id": m["id"], "name": m["name"], "kind": m["kind"],
+                           "removed_at": m["removed_at"].isoformat(),
+                           "restore_until": m["restore_until"].isoformat()}
+                          for m in accounts.removed_members(fid)]
+    return out
+
+
+def _need_admin(member: Dict[str, Any]) -> None:
+    if not permissions.is_admin(member):
+        raise ApiError(403, "forbidden")
+
+
+def _target(member: Dict[str, Any], target_id: int) -> Dict[str, Any]:
+    """A member of the admin's own family; any other id is 404, as if it did not exist."""
+    t = next((m for m in accounts.members(member["family_id"]) if m["id"] == target_id), None)
+    if t is None:
+        raise ApiError(404, "not_found")
+    return t
+
+
+def _relation(body: Dict[str, Any], kind: str, current: Any = None) -> Any:
+    """relation (or the old name role): offered for the kind, or the member's own old value, or null."""
+    keys = [k for k in ("relation", "role") if k in body]
+    if len(keys) == 2 and body["relation"] != body["role"]:
+        raise _bad("relation")
+    v = body[keys[0]]
+    if v is None or v in RELATIONS[kind] or (v == current and v in ROLES):
+        return v
+    raise _bad(keys[0])
+
+
+def _email(body: Dict[str, Any]) -> Any:
+    v = body["email"]
+    if v is not None and (not isinstance(v, str) or not EMAIL_RE.match(v.strip())):
+        raise _bad("email")
+    return v.strip() if v else None
+
+
+def _age(body: Dict[str, Any]) -> Any:
+    v = body["age"]
+    if v is not None and (type(v) is not int or not 0 <= v <= 120):
+        raise _bad("age")
+    return v
+
+
+def _rights(body: Dict[str, Any], kind: str, admin: bool, start: Dict[str, Any],
+            owner_self: bool) -> Dict[str, Any]:
+    """
+    The rights after this request: start (current or defaults) with the
+    sent values, checked together (docs/app-signup.md, API names).
+    """
+    r = dict(start)
+    for k in accounts.RIGHTS:
+        if k in body:
+            v = _bool(body, k)
+            if admin and k in permissions.ADMIN_RIGHTS and not v:
+                # The owner keeps every right: without them nobody could fix
+                # the family's settings. An admin's are always on.
+                raise ApiError(400, "own_rights" if owner_self else "admin_rights", k)
+            r[k] = v
+    if admin:
+        r.update({k: True for k in permissions.ADMIN_RIGHTS})
+    if not r["can_see_all"]:
+        if kind == "adult":
+            raise _bad("can_see_all")
+        # The family chat mentions everyone's plans (docs/app-signup.md, A6).
+        if body.get("can_message_agent") is True:
+            raise _bad("can_message_agent")
+        r["can_message_agent"] = False
+    return r
+
+
+def _out(fid: int, mid: int) -> Dict[str, Any]:
+    m = next(m for m in accounts.members(fid) if m["id"] == mid)
+    return _member_out(m, True, accounts.linked_members(fid))
+
+
+def add_member(member: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
+    """POST /family/members: admins only."""
+    _need_admin(member)
+    _only(body, ["name", "kind", "relation", "role", "email", "age", "is_admin"]
+          + list(accounts.RIGHTS))
+    fid = member["family_id"]
+    if "name" not in body:
+        raise _bad("name")
+    name = _name(body["name"])
+    kind = body.get("kind")
+    if kind not in KINDS:
+        raise _bad("kind")
+    fields: Dict[str, Any] = {"kind": kind}
+    if "relation" in body or "role" in body:
+        fields["role"] = _relation(body, kind)
+    if "email" in body:
+        fields["email"] = _email(body)
+    if "age" in body:
+        fields["age"] = _age(body)
+    admin = False
+    if "is_admin" in body:
+        admin = _bool(body, "is_admin")
+        if admin and kind == "child":
+            raise _bad("is_admin")
+        fields["is_admin"] = admin
+    fields.update(_rights(body, kind, admin, DEFAULTS[kind], False))
+    _name_free(fid, 0, name)
+    try:
+        m = accounts.add_member(fid, name, fields)
+    except psycopg.errors.UniqueViolation as e:
+        raise ApiError(409, "email_taken" if "email" in str(e) else "name_taken",
+                       "email" if "email" in str(e) else "name")
+    return _out(fid, m["id"])
 
 
 def patch_member(member: Dict[str, Any], target_id: int, body: Dict[str, Any]) -> Dict[str, Any]:
-    """Owner only: name, email, role, rights of any member of the own family."""
-    if not member["is_owner"]:
-        raise ApiError(403, "forbidden")
-    _only(body, ["name", "email", "role"] + list(accounts.RIGHTS))
+    """Admins: name, email, relation, kind, admin status, rights of a member of the own family."""
+    _need_admin(member)
+    _only(body, ["name", "email", "role", "relation", "kind", "age", "is_admin"]
+          + list(accounts.RIGHTS))
     fid = member["family_id"]
-    target = next((m for m in accounts.members(fid) if m["id"] == target_id), None)
-    if target is None:
-        raise ApiError(404, "not_found")
+    target = _target(member, target_id)
     self_edit = target["id"] == member["id"]
+    owner = target["is_owner"]
+    if owner and not member["is_owner"]:
+        # An admin cannot change the owner's rights, email or admin status.
+        for k in ["email", "is_admin", "kind"] + list(accounts.RIGHTS):
+            if k in body:
+                raise ApiError(403, "owner_protected", k)
 
     fields: Dict[str, Any] = {}
-    for k in accounts.RIGHTS:
-        if k in body:
-            fields[k] = _bool(body, k)
-            # The owner keeps every right: without them nobody could fix
-            # the family's settings.
-            if self_edit and not fields[k]:
-                raise ApiError(400, "own_rights", k)
+    kind = target["kind"]
+    start = {k: target[k] for k in accounts.RIGHTS}
+    admin = bool(target["is_admin"]) or owner
+    if "kind" in body:
+        if body["kind"] not in KINDS:
+            raise _bad("kind")
+        if owner:
+            raise ApiError(400, "owner_kind", "kind")
+        if body["kind"] != kind:
+            kind = body["kind"]
+            if kind == "child":
+                # Adult -> child: no admin; a child's rights, app and email stay.
+                start = {**DEFAULTS["child"], "can_use_app": target["can_use_app"]}
+                admin = False
+                fields["is_admin"] = False
+            else:
+                start["can_see_all"] = True
+        fields["kind"] = kind
+    if "is_admin" in body:
+        v = _bool(body, "is_admin")
+        if owner and not v:
+            raise ApiError(400, "own_rights" if self_edit else "owner_protected", "is_admin")
+        if v and kind == "child":
+            raise _bad("is_admin")
+        if not owner:
+            # Taken away: the rights stay on and can be changed one by one.
+            admin = v
+            fields["is_admin"] = v
+    fields.update(_rights(body, kind, admin, start, owner and self_edit))
     if "email" in body:
         if self_edit:
-            # Changing it here would unlink the owner's own sign-in.
+            # Changing it here would unlink the member's own sign-in.
             raise ApiError(400, "own_email", "email")
-        v = body["email"]
-        if v is not None and (not isinstance(v, str) or not EMAIL_RE.match(v.strip())):
-            raise _bad("email")
-        fields["email"] = v.strip() if v else None
-    if "role" in body:
-        # Only the family relation: rights and ownership never follow from it.
-        # The owner may change their own role too.
-        if body["role"] not in ROLES:
-            raise _bad("role")
-        fields["role"] = body["role"]
+        fields["email"] = _email(body)
+    if "relation" in body or "role" in body:
+        # Only the relation: rights and ownership never follow from it.
+        fields["role"] = _relation(body, kind, target["role"])
+    elif "kind" in body and target["role"] and target["role"] not in RELATIONS[kind] \
+            and target["role"] not in ("brother", "sister"):
+        fields["role"] = None          # «son» does not fit an adult any more
+    if "age" in body:
+        fields["age"] = _age(body)
     name = _name(body["name"]) if "name" in body else None
     # Checked before any write: a taken name must not leave a half-done change.
     if name is not None:
         _name_free(fid, target_id, name)
 
     try:
-        if fields:
-            accounts.update_member(fid, target_id, fields)
+        accounts.update_member(fid, target_id, fields)
     except psycopg.errors.UniqueViolation:
         raise ApiError(409, "email_taken", "email")
     if name is not None:
         _rename(fid, target_id, name)
-    m = next(m for m in accounts.members(fid) if m["id"] == target_id)
-    return _member_out(m, True, accounts.linked_members(fid))
+    return _out(fid, target_id)
+
+
+def _removable(member: Dict[str, Any], target_id: int) -> Dict[str, Any]:
+    _need_admin(member)
+    target = _target(member, target_id)
+    if target["is_owner"]:
+        raise ApiError(403, "owner_protected")
+    if target["id"] == member["id"]:
+        raise ApiError(400, "remove_self")
+    return target
+
+
+def removal_preview(member: Dict[str, Any], target_id: int, today: Any) -> Dict[str, Any]:
+    """GET /family/members/{id}/removal: what a removal would cancel."""
+    _removable(member, target_id)
+    return {"member_id": target_id,
+            **accounts.removal_preview(member["family_id"], target_id, today)}
+
+
+def remove_member(member: Dict[str, Any], target_id: int, today: Any) -> Dict[str, Any]:
+    """DELETE /family/members/{id}: hidden, restorable for accounts.RESTORE_DAYS days."""
+    _removable(member, target_id)
+    counts = accounts.removal_preview(member["family_id"], target_id, today)
+    if accounts.remove_member(member["family_id"], target_id, member["id"], today) is None:
+        raise ApiError(404, "not_found")
+    return {"removed": target_id, "cancelled": counts, "restore_days": accounts.RESTORE_DAYS}
+
+
+def restore_member(member: Dict[str, Any], target_id: int) -> Dict[str, Any]:
+    """POST /family/members/{id}/restore: the member and what was cancelled; not the sign-in."""
+    _need_admin(member)
+    try:
+        m = accounts.restore_member(member["family_id"], target_id)
+    except psycopg.errors.UniqueViolation:
+        raise ApiError(409, "name_taken", "name")
+    if m is None:
+        raise ApiError(404, "not_found")
+    return _out(member["family_id"], target_id)

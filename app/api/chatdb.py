@@ -103,10 +103,19 @@ def admit(fid: int, member_id: int, text: str, content: str, client_id: str,
         c.execute("SELECT pg_advisory_xact_lock(%s, %s)", (LOCK_ADMIT, fid))
         if _running_others(c, member_id, stale_s) >= limits.MEMBER_RUNNING:
             return None, 5
-        for where, args, seconds, limit in (
-                ("member_id = %s", (member_id,), 3600, limits.MEMBER_PER_HOUR),
-                ("member_id = %s", (member_id,), 86400, limits.MEMBER_PER_DAY),
-                ("family_id = %s", (fid,), 86400, limits.FAMILY_PER_DAY)):
+        windows = [("member_id = %s", (member_id,), 3600, limits.MEMBER_PER_HOUR),
+                   ("member_id = %s", (member_id,), 86400, limits.MEMBER_PER_DAY),
+                   ("family_id = %s", (fid,), 86400, limits.FAMILY_PER_DAY)]
+        new = c.execute("SELECT trial_ends_at IS NOT NULL AS new FROM families WHERE id = %s",
+                        (fid,)).fetchone()
+        if new and new["new"]:
+            # One limit for all new families: one lock for all of them too
+            # (family 0 is never a real id), so two families cannot both
+            # take the last place.
+            c.execute("SELECT pg_advisory_xact_lock(%s, 0)", (LOCK_ADMIT,))
+            windows.append(("family_id IN (SELECT id FROM families WHERE trial_ends_at IS NOT NULL)",
+                            (), 86400, limits.new_families_per_day()))
+        for where, args, seconds, limit in windows:
             wait = _full(c, where, args, seconds, limit, weight)
             if wait is not None:
                 return None, wait

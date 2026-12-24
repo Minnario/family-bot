@@ -21,8 +21,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from api import chat, files, items, limits, people, today
-from api.auth import ApiError, current_member
+from api import chat, files, items, limits, people, signup, today
+from api.auth import ApiError, current_member, verified_account
 
 app = FastAPI(title="Family Assistant API", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -73,6 +73,19 @@ def health() -> dict:
     return {"ok": True}
 
 
+@app.get("/account")
+def account(claims: Dict[str, Any] = Depends(verified_account)) -> dict:
+    """Any verified account: member, invited or no family yet. See api/signup.py."""
+    return signup.account(claims)
+
+
+@app.post("/family")
+def create_family(body: Dict[str, Any] = Body(...),
+                  claims: Dict[str, Any] = Depends(verified_account)) -> dict:
+    """{name, my_name, relation?, timezone}: a new family with me as its owner; answers as /me."""
+    return signup.create_family(claims, body, people.me_view)
+
+
 @app.get("/me")
 def me(member: Dict[str, Any] = Depends(current_member)) -> dict:
     """Who I am and my family. Only my own family: the id comes from the token."""
@@ -105,17 +118,47 @@ def family_view(member: Dict[str, Any] = Depends(current_member)) -> dict:
     return people.family_view(member)
 
 
+@app.post("/family/members")
+def add_member(body: Dict[str, Any] = Body(...),
+               member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Admins: a new member {name, kind, relation?, email?, rights…}."""
+    return people.add_member(member, body)
+
+
 @app.patch("/family/members/{member_id}")
 def patch_member(member_id: int, body: Dict[str, Any] = Body(...),
                  member: Dict[str, Any] = Depends(current_member)) -> dict:
-    """Owner only: a member's name, email, rights."""
+    """Admins: a member's name, email, relation, kind, admin status, rights."""
     return people.patch_member(member, member_id, body)
+
+
+def _family_today(member: Dict[str, Any]):
+    from agent import store
+    return today.family_now(store.family(member["family_id"])).date()
+
+
+@app.get("/family/members/{member_id}/removal")
+def removal_preview(member_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Admins: what removing this member would cancel (for the app's question)."""
+    return people.removal_preview(member, member_id, _family_today(member))
+
+
+@app.delete("/family/members/{member_id}")
+def remove_member(member_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Admins: remove a member (not the owner, not oneself); restorable for 30 days."""
+    return people.remove_member(member, member_id, _family_today(member))
+
+
+@app.post("/family/members/{member_id}/restore")
+def restore_member(member_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Admins: bring a removed member back with what was cancelled; not the sign-in."""
+    return people.restore_member(member, member_id)
 
 
 @app.get("/today")
 def today_view(member: Dict[str, Any] = Depends(current_member)) -> dict:
     """Today for the Home tab, in the family's timezone. See api/today.py."""
-    return today.build(member["family_id"])
+    return today.build(member)
 
 
 @app.get("/calendar")
@@ -123,7 +166,7 @@ def calendar_view(date_from: Optional[str] = Query(None, alias="from"),
                   date_to: Optional[str] = Query(None, alias="to"),
                   member: Dict[str, Any] = Depends(current_member)) -> dict:
     """Days from..to in /today's format. See api/today.py."""
-    return today.calendar(member["family_id"], date_from, date_to)
+    return today.calendar(member, date_from, date_to)
 
 
 @app.post("/items/{kind}/{item_id}/done")
@@ -154,7 +197,7 @@ def unmark_urgent(kind: str, item_id: int, member: Dict[str, Any] = Depends(curr
 @app.get("/tasks")
 def tasks_tab(member: Dict[str, Any] = Depends(current_member)) -> dict:
     """The Tasks tab: todo and done_today. See api/items.py."""
-    return items.tasks_tab(member["family_id"])
+    return items.tasks_tab(member)
 
 
 @app.get("/chat")

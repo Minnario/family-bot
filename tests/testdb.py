@@ -31,6 +31,13 @@ SEED = """
      WHERE family_id = 1;
 """
 
+# Migration 022 on the seed (kept apart: tests of older migrations run SEED
+# on the schema before 022): sons and daughters are children; tick = edit OR app.
+SEED_022 = """
+    UPDATE members SET kind = 'child' WHERE role IN ('son', 'daughter') AND NOT is_owner;
+    UPDATE members SET can_mark_done = can_edit_tasks OR can_use_app;
+"""
+
 
 def fresh_db() -> str:
     """Пустая схема из db/schema.sql + две семьи. Возвращает адрес базы."""
@@ -46,4 +53,5 @@ def fresh_db() -> str:
         c.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
         c.execute((ROOT / "db" / "schema.sql").read_text(encoding="utf-8"))
         c.execute(SEED)
+        c.execute(SEED_022)
     return url

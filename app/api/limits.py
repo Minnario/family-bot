@@ -10,7 +10,14 @@ client_id is not a new message and is not counted again.
 
 The paid-plan limit (10 messages a day after the trial) comes with the
 payments stage.
+
+All new families together (docs/app-signup.md, A9): every family that
+signs up costs AI money, so their turns share one daily limit, on top of
+the limits above. A new family is one with a trial (trial_ends_at set);
+the owner's family has none and is not counted (owner, 24.12).
 """
+
+import os
 
 # Per member.
 MEMBER_PER_HOUR = 20
@@ -19,6 +26,17 @@ MEMBER_RUNNING = 1          # turns running at the same time
 
 # Per family.
 FAMILY_PER_DAY = 200
+
+# All new families together, per day (env APP_AI_NEW_FAMILIES_PER_DAY).
+NEW_FAMILIES_PER_DAY_DEFAULT = 200
+
+
+def new_families_per_day() -> int:
+    """Read at each message: a changed .env needs only a restart, a bad value the default."""
+    try:
+        return max(0, int(os.environ.get("APP_AI_NEW_FAMILIES_PER_DAY", NEW_FAMILIES_PER_DAY_DEFAULT)))
+    except ValueError:
+        return NEW_FAMILIES_PER_DAY_DEFAULT
 
 # A message with photos or files counts as this many messages: it costs
 # the model several times more (docs/app-chat-files.md, point 3).
