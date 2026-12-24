@@ -100,6 +100,23 @@ out = T.set_block(ctx("добавь смену завтра 6-7 для саши\
                   kind="work", day="tomorrow", start="18:00", end="19:00")
 check("«вечером» → 18:00–19:00 записано", out.get("ok") and len(blocks()) == 1, str(out))
 wipe()
+# agent_eval 24.12, №33: the model passed 18:00 for «с 6 до 7» itself.
+out = T.set_block(ctx(said), member="Саша", kind="work", day="today", start="18:00", end="19:00")
+check("модель сама передала 18:00 на «с 6 до 7» → тот же вопрос",
+      out.get("ask") and out.get("options") == ["18:00–19:00", "06:00–07:00"] and not blocks(),
+      str(out))
+out = T.set_block(ctx("добавь смену завтра 6-7 для саши"), member="Саша", kind="work",
+                  day="tomorrow", start="18:00", end="19:00")
+check("завтра «6-7», модель передала 18:00 → вопрос, утро первым",
+      out.get("ask") and out.get("options") == ["06:00–07:00", "18:00–19:00"] and not blocks(),
+      str(out))
+for text in ["смена Саши завтра с 18 до 19", "смена Саши завтра с 6 до 7 вечера",
+             "смена Саши завтра 6pm-7pm", "смена Саши завтра с 18:00 до 19:00"]:
+    wipe()
+    out = T.set_block(ctx(text), member="Саша", kind="work", day="tomorrow",
+                      start="18:00", end="19:00")
+    check(f"«{text}» → 18:00–19:00 без вопроса", out.get("ok") and len(blocks()) == 1, str(out))
+wipe()
 out = T.set_block(ctx("смена завтра с 9 до 18"), member="Саша", kind="work", day="tomorrow",
                   start="09:00", end="18:00")
 check("«с 9 до 18» понятно — без вопроса", out.get("ok"), str(out))
@@ -162,7 +179,9 @@ class FakeModel:
 
 def turn(*script):
     fm = FakeModel(*script)
-    res = L.run_agent(T.Ctx.build(1, 1, NOW), L.stamp("Вова", NOW, "а зачем ты добавлял 6-7?"),
+    # Not «а зачем ты добавлял 6-7?»: since 24.12 that is a question about
+    # the past and has no claim check (test_fixes5); a plain message has.
+    res = L.run_agent(T.Ctx.build(1, 1, NOW), L.stamp("Вова", NOW, "смена саши 6-7"),
                       client=fm)
     # The loop marks the last message for the prompt cache, so the content
     # may be a list of blocks: look for the text inside.

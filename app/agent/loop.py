@@ -541,8 +541,9 @@ NUDGE_CLAIM = (
     "(system) Your answer says something was added, moved, changed or deleted, but no tool "
     "has changed anything yet in reply to this message. What earlier turns saved (see the "
     "system records in square brackets) is saved: never create it again. If this message asks "
-    "for a new change, call the tool now. Otherwise correct your answer: say only what is "
-    "already there, and change nothing.")
+    "for a new change, call the tool now. If your answer retells changes those records show, "
+    "it is right: keep it as it is, and do not write \"in this answer\" or deny them. "
+    "Otherwise correct your answer: say only what is already there, and change nothing.")
 
 # "Added / moved / deleted…" said as done. Case 23.12 (app chat): the
 # reply «Теперь смена Саши добавлена» is only true if a tool did it.
@@ -609,14 +610,29 @@ def current_said(user_text: Any) -> str:
     return _recent_user_text(user_text, None)
 
 
+# A question or a reproach without "?": «А зачем ты добавлял 6-7 если не был
+# уверен» (agent_eval 24.12, №34: the nudge fired, the reply turned into
+# «я ничего не менял в этом ответе»), «почему два раза», «ты же удалил».
+# At the start of the message (after «а», «ну»…), so «почему-то болит» or
+# «к врачу, почему не знаю» inside a request do not count.
+PAST_WHY = re.compile(
+    r"^\W*((а|и|но|ну|так|so|but|and)\s+)?(зачем|почему|отчего|чому|навіщо|why|how come)\b(?!-)",
+    re.IGNORECASE)
+# «ты же удалил», «вы же добавили»: the person states a change already made.
+PAST_SURE = re.compile(r"\b(ты|вы)\s+же\b", re.IGNORECASE)
+
+
 def asks_about_past(said: str) -> bool:
-    """«ты точно удалил?»: a question about a change already made, no new request."""
+    """«ты точно удалил?», «зачем ты добавлял»: about a change already made, no new request."""
     said = said or ""
     # "did you delete it?": the verb after did is a plain form, not a request.
     rest = re.sub(r"\bdid\s+(you|it|that|this)\s+(really\s+)?\w+", " ", said,
                   flags=re.IGNORECASE)
-    return ("?" in said and bool(PAST_CHANGE.search(said))
-            and not REQUEST_VERB.search(rest))
+    if REQUEST_VERB.search(rest):
+        return False
+    past = bool(PAST_CHANGE.search(said))
+    return ((past and ("?" in said or bool(PAST_SURE.search(said))))
+            or bool(PAST_WHY.search(said)))
 
 
 def skips_claim_check(said: str) -> bool:

@@ -196,6 +196,22 @@ def _part_said(ctx: Ctx, hour: int, minute: int, part: str) -> bool:
     return r.status == "ok" and fmt(r.minutes) in text
 
 
+def _evening_guessed(ctx: Ctx, hour: int) -> bool:
+    """
+    The model passed `hour` (13–23) but the person wrote only its 12-hour
+    number («с 6 до 7» → 18:00), with no evening word, no "pm" and not the
+    24-hour number itself.
+    """
+    if ctx.said is None:
+        return False
+    text = f" {ctx.said.lower()} "
+    # Not _part_said(…, "afternoon"): its «дня» is inside «сегодня».
+    if any(w in text for w in PART_WORDS["evening"]) or PM.search(text):
+        return False
+    bare = lambda n: re.search(rf"(?<!\d){n}(?!\d)", text) is not None  # noqa: E731
+    return bare(hour - 12) and not bare(hour)
+
+
 # "8.00", "16:30" — an hour with minutes. Digits around are excluded so
 # "14.12.2026" or "1.30.5" are not read as times.
 CLOCK_RE = re.compile(r"(?<![\d.:])(\d{1,2})([.:])(\d{2})(?![\d.:]|\d)")
@@ -935,7 +951,16 @@ def set_block(ctx: Ctx, member: str, kind: str, start: str, end: str,
     # Cases 23.12 (app chat): «сегодня с 6 до 7» at 14:25 was saved as an
     # over shift; «смену завтра 6-7 для саши» was saved as 06:00 without a
     # question, and the owner meant the evening.
-    if (60 <= s < e <= 12 * 60 and not _part_said(ctx, s // 60, s % 60, "morning")):
+    morning = s
+    # The model may guess the evening itself and pass 18:00 for «с 6 до 7»
+    # (agent_eval 24.12, №33: «сейчас 15:37, поставил вечер»): the person
+    # wrote the 12-hour number, not 18 and not «вечером», so it is the same
+    # question.
+    if 13 * 60 <= s < e <= DAY and _evening_guessed(ctx, s // 60):
+        morning, e = s - 12 * 60, e - 12 * 60
+    if (60 <= morning < e <= 12 * 60 and not _part_said(ctx, morning // 60, morning % 60,
+                                                         "morning")):
+        s = morning
         am, pm = f"{fmt(s)}–{fmt(e)}", f"{fmt(s + 12 * 60)}–{fmt(e + 12 * 60)}"
         over = day == ctx.today and e <= ctx.now_min
         return {"ok": False,
