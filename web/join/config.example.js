@@ -16,6 +16,6 @@ var OSTIN_CONFIG = {
   // Firebase Auth REST endpoint (no Firebase SDK on the page). A local
   // test points both at a fake server (tests/join_fake.py).
   authBase: "https://identitytoolkit.googleapis.com",
-  // "Open Ostin": the app's URL scheme (app.json "scheme").
-  openAppUrl: "ostin://"
+  // "Open Ostin": the app's sign-in screen (app.json "scheme").
+  openAppUrl: "ostin://sign-in"
 };
