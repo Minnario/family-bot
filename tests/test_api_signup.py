@@ -101,7 +101,8 @@ os.environ["APP_SIGNUP"] = "list"
 print("\nGET /account")
 r = get("/account", "new")
 check("нет семьи: no_family, можно создать", r.status_code == 200 and r.json() == {
-    "email": "new@example.com", "state": "no_family", "can_create_family": True}, r.text)
+    "email": "new@example.com", "state": "no_family", "can_create_family": True,
+    "can_delete_account": False}, r.text)
 r = get("/account", "stranger")
 check("не в списке: создать нельзя", r.json()["can_create_family"] is False, r.text)
 r = get("/account", "sasha")

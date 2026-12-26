@@ -85,6 +85,49 @@ check("«в школу к 8» in English and other languages: Doctor / Kita / é
 check("«врач с 2 до 3» → 14:00–15:00",
       task_time("врач с 2 до 3", "врач", 2, end_hour=3) == "14:00–15:00")
 
+print("\nPicking up from school or kindergarten at 7 (owner, 26.12): a question")
+ASK7 = ("ask", ["07:00", "19:00"])
+for said, title, hour in (
+        ("забрать Глеба из садика завтра в 7", "забрать Глеба из садика", 7),
+        ("забери Севу со школы завтра в 7", "забрать Севу со школы", 7),
+        ("забрать Глеба из садика завтра в 7", "забрать Глеба из садика", 19),
+        ("забрать Глеба из садика завтра в 7", "садик", 7),
+        ("забрать Глеба из садика завтра в 7", "забрать Глеба", 7),
+        ("забрати Гліба з садочка завтра о 7", "забрати Гліба з садочка", 7),
+        ("pick Gleb up from school tomorrow at 7", "pick Gleb up from school", 7)):
+    got = task_time(said, title, hour)
+    check(f"«{said}», title «{title}», hour {hour} → 07:00 or 19:00?", got == ASK7, got)
+check("«забрать из садика в 7.30» → 07:30 or 19:30?",
+      task_time("забрать из садика в 7.30", "забрать из садика", 7, 30)
+      == ("ask", ["07:30", "19:30"]))
+check("the model guessed a part of day itself: still a question",
+      task_time("забрать из садика в 7", "забрать из садика", 7, part_of_day="evening") == ASK7)
+check("the answer «07:00» / «19:00» (a button) is taken, no second question",
+      (task_time("07:00", "забрать из садика", 7), task_time("19:00", "забрать из садика", 19),
+       task_time("19:00", "забрать из садика", 7, part_of_day="evening"))
+      == ("07:00", "19:00", "19:00"))
+check("«в 7 утра» → 07:00, «в 7 вечера» → 19:00, also without part_of_day",
+      (task_time("забрать из садика в 7 утра", "забрать из садика", 7),
+       task_time("забрать из садика в 7 утра", "забрать из садика", 7, part_of_day="morning"),
+       task_time("забрать из садика в 7 вечера", "забрать из садика", 7),
+       task_time("забрать из садика в 7 вечера", "забрать из садика", 7, part_of_day="evening"))
+      == ("07:00", "07:00", "19:00", "19:00"))
+check("«садик в 7, забрать в 5»: no question for either",
+      (task_time("садик в 7, забрать из садика в 5", "садик", 7),
+       task_time("садик в 7, забрать из садика в 5", "забрать из садика", 5)) == ("07:00", "17:00"))
+check("«школа в 7» and «забрать справку у врача в 7» stay 07:00",
+      (task_time("школа в 7", "школа", 7),
+       task_time("забрать справку у врача в 7", "забрать справку у врача", 7)) == ("07:00", "07:00"))
+r = run("забирать Глеба из садика по будням в 7", "create_series",
+        title="забирать Глеба из садика", weekdays=[0, 1, 2, 3, 4], hour=7)
+check("a series asks too", r.get("options") == ["07:00", "19:00"] and not r.get("ok"), r)
+r = run("забрать из садика в пятницу в 5", "create_task", title="забрать из садика", weekday=4, hour=5)
+r = run("перенеси на 7", "update_task", task_id=r["task"]["id"], hour=7)
+check("moving a pickup to 7 asks too", r.get("options") == ["07:00", "19:00"], r)
+r = run("забрать из садика завтра с 7 до 8", "set_block", member="Anna", kind="other",
+        title="забрать из садика", day="tomorrow", start="07:00", end="08:00")
+check("a block asks too", r.get("ask") and not r.get("ok"), r)
+
 print("\nAs before")
 check("«зарядка в 9» still asks 09:00 or 21:00",
       task_time("зарядка в 9", "зарядка", 9) == ("ask", ["09:00", "21:00"]))

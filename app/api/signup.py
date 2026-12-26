@@ -102,8 +102,12 @@ def account(claims: Dict[str, Any]) -> Dict[str, Any]:
     out = {"email": email, "state": st["state"], "can_create_family": can_create}
     if st["state"] == "invited":
         out["invitation"] = _invitation_out(st)
+    # Whether DELETE /account works now. Without a family the server keeps
+    # nothing to delete: the app deletes the Firebase account itself.
+    out["can_delete_account"] = False
     if st["state"] == "member":
         from api import closing
+        out["can_delete_account"] = closing.can_delete_account(st["member"])
         closed = closing.status(st["member"])
         if closed["closed"]:
             out["family_closed"] = closed

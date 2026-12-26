@@ -6,7 +6,10 @@ Store requires deletion inside the app).
                            sign-in, the email and the phones; the person
                            stays in the family without sign-in (tasks,
                            history). The owner: 409 owner_must_choose
-                           (hand the family over or close it first).
+                           (hand the family over or close it first);
+                           once the family is closed, the owner too. The
+                           family is still deleted after 30 days, and
+                           nobody can restore it any more.
                            The Firebase account itself the app deletes.
   POST /family/owner       {member_id}: the owner hands the family to an
                            adult admin who has joined; stays an admin.
@@ -30,9 +33,13 @@ from api.auth import ApiError
 log = logging.getLogger("api.closing")
 
 
+def can_delete_account(member: Dict[str, Any]) -> bool:
+    """What DELETE /account would answer: everybody but the owner of an open family."""
+    return not member["is_owner"] or accounts.family_closed(member["family_id"]) is not None
+
+
 def delete_account(member: Dict[str, Any]) -> Dict[str, Any]:
-    if member["is_owner"]:
-        raise ApiError(409, "owner_must_choose")
+    # The rule is checked inside, under the lock of the family.
     if not accounts.delete_account(member["family_id"], member["id"]):
         raise ApiError(409, "owner_must_choose")
     log.info("member %s deleted their app account", member["id"])

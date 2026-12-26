@@ -98,7 +98,7 @@ D. Chat
   comma separated, case ignored), `open` (works as `list` and logs an error until the owner sets
   `signup.OPEN_ALLOWED`; review finding 6 is fixed). Addresses are never committed.
 - `GET /account` for any verified account: `{email, state: "member" | "invited" | "no_family",
-  can_create_family}`. `invited`: a live invitation to this address (part F), or a member whose
+  can_create_family, can_delete_account}` (the last one: part H). `invited`: a live invitation to this address (part F), or a member whose
   address was there before invitations; then also `invitation: {family_name, inviter_name,
   member_name}`. An address only typed on a member's screen does not make anyone `invited`.
 - `POST /family {name, my_name, relation?, timezone}`: family + owner + sign-in in one
@@ -216,8 +216,12 @@ D. Chat
 
 ## Part H. Deleting an account or a family (night 24.12)
 - `DELETE /account` → `{ok: true}`: a member who is not the owner loses the sign-in, the email and
-  the phones; the person stays in the family without sign-in. The owner → 409
-  `owner_must_choose`. Works in a closed family too. The Firebase account the app deletes itself.
+  the phones; the person stays in the family without sign-in. The owner of an open family → 409
+  `owner_must_choose`. Works in a closed family too, for the owner as well: the family is still
+  deleted after 30 days and can no longer be restored. The Firebase account the app deletes itself.
+- `GET /account` always has `can_delete_account`: whether `DELETE /account` works now. `false` for
+  the owner of an open family (hand over or close first), and for `invited` / `no_family`: the
+  server has no account to delete there, the app deletes only the Firebase one.
 - `POST /family/owner {member_id}` (owner) → the `/me` body of the old owner, now an admin. The
   new owner must be an adult admin who has joined: 409 `not_admin` / `not_joined` (`field`
   member_id), 404 `not_found` for another family's id, 403 `forbidden` for anyone but the owner.

@@ -63,7 +63,7 @@
 - Фоновые задачи без бота — `app/jobs.py` (сервис `familybot-jobs`): развёртка серий, push (`app/push.py`, только `APP_PUSH=on`, Expo в тестах — фейк), удаление закрытых семей через 30 дней, история Telegram (`message_log`, `agent_messages`) старше 60 дней — чат приложения не трогается. Тихие часы — `app/quiet.py` (общие для бота и push).
 - Удаление аккаунта и семьи — `app/api/closing.py`; закрытая семья (`families.closed_at`) — 403 `family_closed` везде, бот её не видит.
 - Страница приглашения — `web/join/` (статичная, без чужих скриптов; `config.js` не в git). Проверка в браузере: `python3 tests/join_fake.py 8765`.
-- Врач, школа, садик без «утра/вечера» — без переспроса: 7–11 утро, 12–6 день (`tools.DAYTIME_PLACE`, `timecalc.daytime_clock`). Смены и остальное — как раньше.
+- Врач, школа, садик без «утра/вечера» — без переспроса: 7–11 утро, 12–6 день (`tools.DAYTIME_PLACE`, `timecalc.daytime_clock`). «Забрать из садика/школы в 7» — вопрос «07:00 или 19:00?» (`tools._pickup_at_7`). Смены и остальное — как раньше.
 - `app/agent/tools.py` — инструменты и все проверки; `store.py` — SQL; `timecalc.py` — время; `planner.py` — план недели.
 - `app/agent/loop.py` — цикл «модель ↔ инструменты», кнопки ✅/✖ и «Кто ты?»; правила модели — `system_prompt.md`.
 - Модель: `AGENT_MODEL` в `.env` (по умолчанию `claude-sonnet-5-5`). У моделей 5.x нельзя `temperature` и принудительный `tool_choice` — ошибка 400.

@@ -280,6 +280,43 @@ DAYTIME_NOT = re.compile(
     re.IGNORECASE)
 
 
+# Picking a child up from school or kindergarten at 7: many work until
+# 19:00, so 7 is read both ways and the person is asked (owner, 26.12).
+# The other hours stay by the daytime rule: «забрать из садика в 5» → 17:00.
+PICKUP = re.compile(
+    r"\b(?:забра|забер|забир|pick\w*\s+(?:\S+\s+){0,3}up\b|pick-?up|collect"
+    r"|abhol|abzuhol|récup|recup|chercher|recog|buscar)", re.IGNORECASE)
+PICKUP_PLACE = re.compile(
+    r"\b(?:школ|садик|детсад|детск\w*\s+сад|ясл|садоч|садк|дитсад|дитяч\w*\s+сад"
+    r"|school|kindergarten|nursery|daycare|pre-?school|schule|kita\b"
+    r"|école|ecole|crèche|creche|maternelle|escuela|colegio|guarder[ií]a)", re.IGNORECASE)
+PICKUP_HOUR = 7
+# Parts of one message: «садик в 7, забрать в 5» — the 7 is not the pickup.
+CLAUSE = re.compile(r"[,;\n]|\.\s|\s(?:и|а|і|й|and|und|et|y)\s", re.IGNORECASE)
+# «в 7 утра», "7am" right at the hour, or the 24-hour "07:00" of a button.
+SEVEN_MORNING = re.compile(r"(?<!\d)(?:07[:.]\d\d|0?7(?:[:.]\d\d)?\s*"
+                           r"(?:утра|ранку|a\.?m\b|in\s+the\s+morning))", re.IGNORECASE)
+
+
+def _pickup_at_7(ctx: Ctx, hour: int, title: Optional[str]) -> bool:
+    """
+    A pickup from school or kindergarten at 7. The title says so, or the
+    part of the message with this 7 does: the model may shorten the title
+    to «садик» or «забрать Глеба».
+    """
+    t = title or ""
+    if hour != PICKUP_HOUR or DAYTIME_NOT.search(t):
+        return False
+    verb, place = PICKUP.search(t), PICKUP_PLACE.search(t)
+    if verb and place:
+        return True
+    if not (verb or place):
+        return False
+    return any(PICKUP.search(p) and PICKUP_PLACE.search(p) and not DAYTIME_NOT.search(p)
+               and re.search(r"(?<!\d)0?7(?!\d)", p)
+               for p in CLAUSE.split(ctx.said or ""))
+
+
 def _daytime_place(title: Optional[str]) -> bool:
     t = title or ""
     return bool(DAYTIME_PLACE.search(t)) and not DAYTIME_NOT.search(t)
@@ -295,6 +332,17 @@ def _clock(ctx: Ctx, hour: int, minute: int, part: Optional[str],
     late = ctx.said is not None and (
         any(w in f" {ctx.said.lower()} " for w in PART_WORDS["evening"] + PART_WORDS["night"])
         or PM.search(ctx.said.lower()) is not None)
+    if part is None and not late and not _said_24h(ctx, int(hour), int(minute or 0)):
+        # Before the quiet hours: with 23–08 they would pick 19:00 silently.
+        h = int(hour)
+        if 13 <= h <= 23 and _evening_guessed(ctx, h):
+            h -= 12
+        if _pickup_at_7(ctx, h, title):
+            m = h * 60 + int(minute or 0)
+            if not SEVEN_MORNING.search(ctx.said or ""):
+                return {"ask": True, "options": [fmt(m), fmt(m + 12 * 60)]}
+            return {"ask": False, "min": m,
+                    "in_quiet": any(inside(m, s, e) for s, e in _quiet(ctx))}
     if (part is None and not late and _daytime_place(title)
             and not _said_24h(ctx, int(hour), int(minute or 0))):
         h = int(hour)
@@ -1020,6 +1068,7 @@ def set_block(ctx: Ctx, member: str, kind: str, start: str, end: str,
     title = a.get("title")
     if (60 <= morning < e <= 12 * 60 and not (title and DAYTIME_NOT.search(title))
             and (kind == "school" or (kind == "other" and _daytime_place(title)))
+            and not _pickup_at_7(ctx, morning // 60, title)
             and not _part_said(ctx, morning // 60, morning % 60, "morning")):
         # School and kindergarten are in the daytime: no question (owner, 24.12).
         shift = daytime_clock(morning // 60, morning % 60) - morning

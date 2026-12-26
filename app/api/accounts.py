@@ -635,12 +635,19 @@ def delete_account(fid: int, mid: int) -> bool:
     """
     The member stays in the family as someone without sign-in: the app
     accounts (and with them the phones), the email and any invitation go.
-    False if the member is the owner (checked again under the lock).
+    False if the member owns an open family (checked again under the lock).
+
+    The owner of a closed family may go too (owner, 26.12): the family stays
+    closed and is deleted after CLOSE_DAYS as before. The family row is
+    locked first, so a restore at the same moment cannot leave an open
+    family whose owner has no sign-in.
     """
     with connect() as c:
+        fam = c.execute("SELECT closed_at FROM families WHERE id = %s FOR NO KEY UPDATE",
+                        (fid,)).fetchone()
         m = c.execute("SELECT * FROM members WHERE id = %s AND family_id = %s FOR UPDATE",
                       (mid, fid)).fetchone()
-        if m is None or m["is_owner"]:
+        if fam is None or m is None or (m["is_owner"] and fam["closed_at"] is None):
             return False
         c.execute("DELETE FROM app_accounts WHERE member_id = %s", (mid,))
         c.execute("UPDATE members SET email = NULL, email_signs_in = FALSE WHERE id = %s", (mid,))
@@ -689,8 +696,16 @@ def close_family(fid: int, by: int) -> bool:
 
 
 def restore_family(fid: int) -> bool:
-    """Open again, within CLOSE_DAYS. Cancelled invitations stay cancelled."""
+    """
+    Open again, within CLOSE_DAYS. Cancelled invitations stay cancelled.
+    Not after the owner deleted their account: nobody could manage it.
+    """
     with connect() as c:
+        c.execute("SELECT 1 FROM families WHERE id = %s FOR NO KEY UPDATE", (fid,))
+        # A statement of its own: it sees what the lock was waiting for.
+        if c.execute("""SELECT 1 FROM app_accounts a JOIN members m ON m.id = a.member_id
+                         WHERE m.family_id = %s AND m.is_owner""", (fid,)).fetchone() is None:
+            return False
         return c.execute(f"""
             UPDATE families SET closed_at = NULL, closed_by = NULL
              WHERE id = %s AND closed_at >= NOW() - INTERVAL '{CLOSE_DAYS} days'

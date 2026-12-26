@@ -24,7 +24,7 @@ import jobs  # noqa: E402
 import push  # noqa: E402
 import router  # noqa: E402
 from agent import store  # noqa: E402
-from api import auth  # noqa: E402
+from api import accounts, auth  # noqa: E402
 from api.main import app  # noqa: E402
 
 failures = []
@@ -96,7 +96,13 @@ def family2_rows():
 
 before = family2_rows()
 
+def can_delete(who):
+    return client.get("/account", headers=h(who)).json().get("can_delete_account")
+
+
 print("DELETE /account:")
+check("can_delete_account: false for the owner, true for a member",
+      (can_delete("vova"), can_delete("sasha")) == (False, True))
 r = client.delete("/account", headers=h("vova"))
 check("the owner: 409 owner_must_choose", r.status_code == 409 and
       r.json()["error"] == "owner_must_choose", r.text)
@@ -107,6 +113,7 @@ check("stays in the family, no email", m == (None, None, "Саша"), str(m))
 check("no sign-in, no phones", sql("SELECT count(*) FROM app_accounts WHERE member_id = 2") == [(0,)]
       and sql("SELECT count(*) FROM devices WHERE token LIKE 'ExpoPushToken[sasha%%'") == [(0,)])
 check("the old token no longer enters", client.get("/me", headers=h("sasha")).status_code == 403)
+check("no family any more: can_delete_account false", can_delete("sasha") is False)
 
 print("\nPOST /family/owner:")
 sql("INSERT INTO members (family_id, name, sort_order, is_admin, can_use_app, email) "
@@ -162,6 +169,8 @@ acc = client.get("/account", headers=h("gran")).json()
 check("GET /account says so (and who may restore)",
       acc["state"] == "member" and acc["family_closed"]["closed"] and
       acc["family_closed"]["can_restore"] is False, str(acc))
+check("can_delete_account in a closed family: true, for the owner too",
+      (can_delete("vova"), can_delete("gran")) == (True, True))
 check("invitations cancelled", sql("SELECT count(*) FROM invitations WHERE family_id = 1 "
                                    "AND cancelled_at IS NULL") == [(0,)])
 check("the bot: chat and private chat unknown",
@@ -208,6 +217,31 @@ sql("UPDATE families SET closed_at = NOW() - INTERVAL '31 days' WHERE id = 1")
 r = client.post("/family/restore", headers=h("vova"))
 check("after 30 days: 410 too_late", r.status_code == 410 and r.json()["error"] == "too_late",
       r.text)
+
+print("\nThe owner of a closed family deletes the sign-in (owner, 26.12):")
+sql("UPDATE families SET closed_at = NOW() - INTERVAL '29 days' WHERE id = 1")
+closed_at = sql("SELECT closed_at FROM families WHERE id = 1")
+sql("INSERT INTO devices (token, account_id, platform) SELECT 'ExpoPushToken[vova-0000000001]', id, "
+    "'ios' FROM app_accounts WHERE member_id = 1")
+r = client.delete("/account", headers=h("vova"))
+check("ok", r.status_code == 200 and r.json() == {"ok": True}, r.text)
+check("no sign-in, no phone, no email; still the owner in the family",
+      sql("SELECT count(*) FROM app_accounts WHERE member_id = 1") == [(0,)]
+      and sql("SELECT count(*) FROM devices WHERE token LIKE 'ExpoPushToken[vova%%'") == [(0,)]
+      and sql("SELECT email, is_owner FROM members WHERE id = 1") == [(None, True)])
+check("the family is closed since the same time",
+      sql("SELECT closed_at FROM families WHERE id = 1") == closed_at)
+acc = client.get("/account", headers=h("vova")).json()
+check("GET /account: no_family", acc["state"] == "no_family" and "family_closed" not in acc, acc)
+r = client.post("/family/restore", headers=h("vova"))
+check("restoring is over: 403 not_invited", r.status_code == 403
+      and r.json()["error"] == "not_invited", r.text)
+check("a restore that waited for the deletion does not open the family",
+      accounts.restore_family(1) is False
+      and sql("SELECT closed_at FROM families WHERE id = 1") == closed_at)
+check("not deleted before 30 days", jobs.purge_closed() == []
+      and sql("SELECT count(*) FROM families WHERE id = 1") == [(1,)])
+sql("UPDATE families SET closed_at = NOW() - INTERVAL '31 days' WHERE id = 1")
 
 print("\nDeleted for real by jobs.py:")
 # Family 2 changed meanwhile on its own (a chat linked, a digest sent):

@@ -173,7 +173,7 @@ def patch_settings(body: Dict[str, Any] = Body(...),
 
 @app.delete("/account")
 def delete_account(member: Dict[str, Any] = Depends(member_any_state)) -> dict:
-    """The sign-in, the email and the phones go; the person stays. The owner: 409 owner_must_choose."""
+    """The sign-in, the email and the phones go; the person stays. The owner of an open family: 409."""
     return closing.delete_account(member)
 
 
