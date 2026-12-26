@@ -134,6 +134,7 @@ BODIES = {
     ("PATCH", "/me"): {"name": "Anna"},
     ("PATCH", "/settings"): {"theme": "sky"},
     ("POST", "/family"): {"name": "x", "my_name": "y", "timezone": "Europe/Dublin"},
+    ("PATCH", "/family"): {"name": "Семья Анны"},
     ("POST", "/chat"): {"text": "покажи дела Вовы", "client_id": "anna-1"},
     ("POST", "/family/members/{member_id}/invitation"): {"email": "x@example.com"},
     ("POST", "/invitations/preview"): {"token": "x" * 43},
@@ -195,6 +196,7 @@ for method, path in [("POST", f"/items/task/{FAMILY_TASK}/done"),
                      ("POST", f"/items/task/{FAMILY_TASK}/urgent"),
                      ("POST", f"/chat/actions/{ACTION}/confirm"),
                      ("PATCH", "/family/members/4"),
+                     ("PATCH", "/family"),
                      ("POST", "/family/members"),
                      ("DELETE", "/family/members/3"),
                      ("GET", "/chat"),
@@ -202,6 +204,7 @@ for method, path in [("POST", f"/items/task/{FAMILY_TASK}/done"),
                      ("POST", "/family/members/2/invitation"),
                      ("DELETE", "/family/members/2/invitation")]:
     body = {"text": "x", "client_id": "g1"} if path == "/chat" else (
+        {"name": "Взлом"} if (method, path) == ("PATCH", "/family") else
         {"can_edit_tasks": True} if method == "PATCH" else
         {"name": "x", "kind": "adult"} if path == "/family/members" else
         {"email": "g@example.com"} if path.endswith("invitation") else None)

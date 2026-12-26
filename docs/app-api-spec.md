@@ -106,6 +106,11 @@ D. Chat
   their family. `invited` → 409 `invited`; not allowed → 403 `signup_closed`; the address is typed on a
   member of some family (not invited) → 409 `email_taken` (`can_create_family` is false); a time zone the
   server does not know → 400 `bad_value` `timezone`. `trial_ends_at` = 7 days (not enforced).
+- `PATCH /family {name}` (owner and admins) → the `GET /family` body with the new name. The name:
+  1–40 characters, the same rule as in `POST /family` (letters, digits, space, hyphen, apostrophe,
+  dot, at least one letter; spaces around are cut, repeated ones fold), else 400 `bad_value`
+  `name`; no `name` → the same; another field → 400 `unknown_field`. Other adults and children →
+  403 `forbidden`. Two families may have the same name. `DELETE /family` then asks for the new name.
 - Member fields (`/me.member`, `GET /family`, member answers): `kind`, `relation`, `role` (copy of
   `relation`), `is_owner`, `is_admin` (true for the owner), `can_use_app`, `can_get_reminders`,
   `can_message_agent`, `can_edit_tasks`, `can_mark_done`, `can_see_all`. For admins

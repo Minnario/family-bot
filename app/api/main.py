@@ -215,6 +215,13 @@ def family_view(member: Dict[str, Any] = Depends(current_member)) -> dict:
     return people.family_view(member)
 
 
+@app.patch("/family")
+def patch_family(body: Dict[str, Any] = Body(...),
+                 member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Admins: {name}, the family's new name; answers as GET /family."""
+    return people.patch_family(member, body)
+
+
 @app.post("/family/members")
 def add_member(body: Dict[str, Any] = Body(...),
                member: Dict[str, Any] = Depends(current_member)) -> dict:

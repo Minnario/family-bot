@@ -65,6 +65,11 @@ def family(fid: int) -> Optional[Row]:
         return c.execute("SELECT * FROM families WHERE id = %s", (fid,)).fetchone()
 
 
+def rename_family(fid: int, name: str) -> None:
+    with connect() as c:
+        c.execute("UPDATE families SET name = %s WHERE id = %s", (name, fid))
+
+
 def members(fid: int) -> List[Row]:
     """The family's members; removed ones are hidden (removed_members)."""
     with connect() as c:

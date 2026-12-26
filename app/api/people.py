@@ -1,5 +1,5 @@
 """
-Settings and people: GET/PATCH /settings, GET/PATCH /me, GET /family,
+Settings and people: GET/PATCH /settings, GET/PATCH /me, GET/PATCH /family,
 POST /family/members, PATCH /family/members/{id}, removing and restoring
 a member (docs/app-signup.md, part A).
 
@@ -237,6 +237,20 @@ def family_view(member: Dict[str, Any]) -> Dict[str, Any]:
 def _need_admin(member: Dict[str, Any]) -> None:
     if not permissions.is_admin(member):
         raise ApiError(403, "forbidden")
+
+
+def patch_family(member: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    PATCH /family {name}: the owner and admins; answers as GET /family. The
+    same rule for the name as in POST /family. Only the member's own
+    family: its id comes from the sign-in, never from the request.
+    """
+    _need_admin(member)
+    _only(body, ["name"])
+    if "name" not in body:
+        raise _bad("name")
+    accounts.rename_family(member["family_id"], _name(body["name"]))
+    return family_view(member)
 
 
 def _target(member: Dict[str, Any], target_id: int) -> Dict[str, Any]:
