@@ -130,23 +130,14 @@ os.environ["MODE"] = "legacy"
 check("сообщение в боте: ход под блокировкой семьи", held[:1] == [True], str(held))
 check("фото в боте: тоже", held[1:2] == [True], str(held))
 
-print("\nReview 2, finding 4: a restore brings back admin status and Telegram")
+print("\nReview 2, finding 4: a deleted admin leaves no rights and no Telegram link")
 H = {"Authorization": "Bearer vova"}
 sql("UPDATE members SET is_admin = TRUE, telegram_user_id = 555 WHERE name = 'Саша'")
 r1 = client.delete("/family/members/2", headers=H)
-gone = sql("SELECT is_admin, telegram_user_id FROM members WHERE id = 2")
+check("строки нет, Telegram id свободен", r1.status_code == 200
+      and sql("SELECT count(*) FROM members WHERE id = 2 OR telegram_user_id = 555") == (0,), r1.text)
 r2 = client.post("/family/members/2/restore", headers=H)
-back = sql("SELECT is_admin, telegram_user_id FROM members WHERE id = 2")
-check("удаление снимает админа и Telegram", r1.status_code == 200 and gone == (False, None),
-      f"{r1.status_code} {gone}")
-check("восстановление возвращает их", r2.status_code == 200 and back == (True, 555),
-      f"{r2.status_code} {back}")
-client.delete("/family/members/2", headers=H)
-sql("UPDATE members SET telegram_user_id = 555 WHERE name = 'Глеб'")
-client.post("/family/members/2/restore", headers=H)
-back = sql("SELECT telegram_user_id FROM members WHERE id = 2")
-check("Telegram id занят другим — не возвращается, без ошибки", back == (None,), str(back))
-sql("UPDATE members SET telegram_user_id = NULL WHERE name = 'Глеб'")
+check("восстановления больше нет → 404", r2.status_code == 404, f"{r2.status_code} {r2.text}")
 
 print("\nReview 2, finding 8: uploads are parsed off the event loop")
 import asyncio  # noqa: E402

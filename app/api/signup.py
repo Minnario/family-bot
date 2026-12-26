@@ -15,6 +15,7 @@ Python 3.9: no "X | Y" annotations.
 """
 
 import logging
+import math
 import os
 from functools import lru_cache
 from typing import Any, Dict, Optional
@@ -102,12 +103,12 @@ def account(claims: Dict[str, Any]) -> Dict[str, Any]:
     out = {"email": email, "state": st["state"], "can_create_family": can_create}
     if st["state"] == "invited":
         out["invitation"] = _invitation_out(st)
-    # Whether DELETE /account works now. Without a family the server keeps
-    # nothing to delete: the app deletes the Firebase account itself.
-    out["can_delete_account"] = False
+    # Whether DELETE /account works now: for everybody but the owner of an
+    # open family, without a family too (docs/delete-now.md, 2).
+    from api import closing
+    out["can_delete_account"] = (st["member"] is None
+                                 or closing.can_delete_account(st["member"]))
     if st["state"] == "member":
-        from api import closing
-        out["can_delete_account"] = closing.can_delete_account(st["member"])
         closed = closing.status(st["member"])
         if closed["closed"]:
             out["family_closed"] = closed
@@ -131,7 +132,8 @@ def create_family(claims: Dict[str, Any], body: Dict[str, Any],
     """
     POST /family {name, my_name, relation?, timezone}: the family and its
     owner in one transaction. A repeat by the same account answers with the
-    same family (me(member) builds the /me body).
+    same family (me(member) builds the /me body). More than
+    accounts.FAMILIES_PER_DAY new families a day: 429 family_limit.
     """
     people._only(body, ["name", "my_name", "relation", "timezone"])
     st = _state(claims)
@@ -165,7 +167,9 @@ def create_family(claims: Dict[str, Any], body: Dict[str, Any],
         raise ApiError(400, "bad_value", "relation")
     tz = _timezone(body["timezone"])
     try:
-        accounts.create_family(claims["sub"], email, name, tz, my_name, relation)
+        wait = accounts.create_family(claims["sub"], email, name, tz, my_name, relation)
+        if wait is not None:
+            raise ApiError(429, "family_limit", retry_after=max(1, math.ceil(wait)))
     except psycopg.errors.UniqueViolation:
         # The same account at the same moment: the first request made it.
         pass

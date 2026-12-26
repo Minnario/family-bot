@@ -71,16 +71,22 @@ def _running_others(c: Any, member_id: int, stale_s: int, but: Optional[int] = N
     """, (member_id, stale_s, but, but)).fetchone()["n"]
 
 
-def _full(c: Any, where: str, args: Tuple[Any, ...], seconds: int, limit: int,
+def _full(c: Any, where: str, args: Tuple[Any, ...], spent: str, seconds: int, limit: int,
           weight: int) -> Optional[int]:
-    """Seconds to wait if a message of this weight does not fit the window, else None."""
+    """
+    Seconds to wait if a message of this weight does not fit the window, else
+    None. spent: the same condition on spent_limits, for the messages of
+    people and families deleted meanwhile (the same args).
+    """
     row = c.execute(f"""
         SELECT coalesce(sum(weight), 0) AS n,
-               EXTRACT(EPOCH FROM min(created_at) + %s * INTERVAL '1 second' - NOW()) AS left_s
-          FROM app_chat_messages
-         WHERE role = 'user' AND NOT hidden AND {where}
-           AND created_at > NOW() - %s * INTERVAL '1 second'
-    """, (seconds,) + args + (seconds,)).fetchone()
+               EXTRACT(EPOCH FROM min(at) + %s * INTERVAL '1 second' - NOW()) AS left_s
+          FROM (SELECT weight, created_at AS at FROM app_chat_messages
+                 WHERE role = 'user' AND NOT hidden AND {where}
+                UNION ALL
+                SELECT weight, at FROM spent_limits WHERE kind = 'ai' AND {spent}) x
+         WHERE at > NOW() - %s * INTERVAL '1 second'
+    """, (seconds,) + args + args + (seconds,)).fetchone()
     if row["n"] + weight <= limit:
         return None
     return max(1, math.ceil(row["left_s"] or 1))
@@ -88,21 +94,24 @@ def _full(c: Any, where: str, args: Tuple[Any, ...], seconds: int, limit: int,
 
 def _over_limits(c: Any, fid: int, member_id: int, weight: int) -> Optional[int]:
     """Seconds to wait if `weight` more does not fit some window (api/limits.py), else None."""
-    windows = [("member_id = %s", (member_id,), 3600, limits.MEMBER_PER_HOUR),
-               ("member_id = %s", (member_id,), 86400, limits.MEMBER_PER_DAY),
-               ("family_id = %s", (fid,), 86400, limits.FAMILY_PER_DAY)]
+    # A deleted person's messages count for the family, not for anybody else.
+    nobody = "%s::int IS NULL"
+    windows = [("member_id = %s", (member_id,), nobody, 3600, limits.MEMBER_PER_HOUR),
+               ("member_id = %s", (member_id,), nobody, 86400, limits.MEMBER_PER_DAY),
+               ("family_id = %s", (fid,), "family_id = %s", 86400, limits.FAMILY_PER_DAY)]
     new = c.execute("SELECT trial_ends_at IS NOT NULL AS new FROM families WHERE id = %s",
                     (fid,)).fetchone()
     if new and new["new"]:
-        windows.append(("family_id = %s", (fid,), 86400, limits.trial_family_per_day()))
+        windows.append(("family_id = %s", (fid,), "family_id = %s", 86400,
+                        limits.trial_family_per_day()))
         # One limit for all new families: one lock for all of them too
         # (family 0 is never a real id), so two families cannot both
         # take the last place.
         c.execute("SELECT pg_advisory_xact_lock(%s, 0)", (LOCK_ADMIT,))
         windows.append(("family_id IN (SELECT id FROM families WHERE trial_ends_at IS NOT NULL)",
-                        (), 86400, limits.new_families_per_day()))
-    for where, args, seconds, limit in windows:
-        wait = _full(c, where, args, seconds, limit, weight)
+                        (), "trial", 86400, limits.new_families_per_day()))
+    for where, args, spent, seconds, limit in windows:
+        wait = _full(c, where, args, spent, seconds, limit, weight)
         if wait is not None:
             return wait
     return None

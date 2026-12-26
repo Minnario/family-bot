@@ -1,31 +1,29 @@
 """
-Deleting an account and closing a family (night 24.12, step 4; the App
-Store requires deletion inside the app).
+Deleting an account and a family (night 24.12, step 4; the App Store
+requires deletion inside the app). Since 26.12 a confirmed deletion is
+final: nothing is kept to restore (docs/delete-now.md).
 
   DELETE /account          a member who is not the owner loses the
                            sign-in, the email and the phones; the person
                            stays in the family without sign-in (tasks,
                            history). The owner: 409 owner_must_choose
-                           (hand the family over or close it first);
-                           once the family is closed, the owner too. The
-                           family is still deleted after 30 days, and
-                           nobody can restore it any more.
+                           (hand the family over or delete it first).
+                           Without a family: ok, nothing to do here.
                            The Firebase account itself the app deletes.
   POST /family/owner       {member_id}: the owner hands the family to an
                            adult admin who has joined; stays an admin.
-  DELETE /family           {confirm: "<family name>"}: owner only; closed
-                           for everybody at once, deleted for real after
-                           30 days by jobs.py.
-  POST /family/restore     owner of a closed family, within 30 days.
+  DELETE /family           {confirm: "<family name>"}: owner only; the
+                           family and all its rows are deleted at once.
 
-While a family is closed every other route answers 403 family_closed
-(auth.current_member), the bot answers its chats as an unknown chat
-(db.family_by_chat), and no reminder, digest, push or series runs.
+A family closed before 26.12 (families.closed_at) stays closed: every
+other route answers 403 family_closed (auth.current_member), the bot
+answers its chats as an unknown chat (db.family_by_chat), and no reminder,
+digest, push or series runs.
 Python 3.9: no "X | Y" annotations.
 """
 
 import logging
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, Optional
 
 from api import accounts
 from api.auth import ApiError
@@ -38,7 +36,11 @@ def can_delete_account(member: Dict[str, Any]) -> bool:
     return not member["is_owner"] or accounts.family_closed(member["family_id"]) is not None
 
 
-def delete_account(member: Dict[str, Any]) -> Dict[str, Any]:
+def delete_account(member: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if member is None:
+        # No family: the server keeps nothing of this account. Ok, so that a
+        # former owner can finish deleting it (docs/delete-now.md, 2).
+        return {"ok": True}
     # The rule is checked inside, under the lock of the family.
     if not accounts.delete_account(member["family_id"], member["id"]):
         raise ApiError(409, "owner_must_choose")
@@ -67,45 +69,25 @@ def hand_over(member: Dict[str, Any], body: Any,
     return me(me_now)
 
 
-def close(member: Dict[str, Any], body: Any) -> Dict[str, Any]:
+def delete_family(member: Dict[str, Any], body: Any) -> Dict[str, Any]:
     if not isinstance(body, dict) or set(body) != {"confirm"} or not isinstance(body["confirm"], str):
         raise ApiError(400, "bad_body")
-    if not member["is_owner"]:
+    # The exact name, so a stray tap never deletes a family.
+    why = accounts.delete_family(member["family_id"], member["id"], body["confirm"])
+    if why == "not_owner":
         raise ApiError(403, "forbidden")
-    fam = accounts.family(member["family_id"])
-    # The exact name, so a stray tap never closes a family.
-    if body["confirm"].strip() != fam["name"].strip():
+    if why == "bad_name":
         raise ApiError(400, "bad_value", "confirm")
-    accounts.close_family(member["family_id"], member["id"])
-    log.info("family %s closed by member %s", member["family_id"], member["id"])
-    return status(member)
-
-
-def restore(member: Dict[str, Any], me: Callable[[Dict[str, Any]], Dict[str, Any]]) -> Dict[str, Any]:
-    if not member["is_owner"]:
-        raise ApiError(403, "forbidden")
-    if accounts.family_closed(member["family_id"]) is None:
-        return me(member)                     # open already: the same answer again
-    if not accounts.restore_family(member["family_id"]):
-        raise ApiError(410, "too_late")
-    log.info("family %s restored", member["family_id"])
-    # The nightly expansion skipped it while closed: today's and the next
-    # days' series now, not tomorrow at 03:30 (review 24.12, round 3).
-    import db
-    from api import today as T
-    try:
-        day = T.family_now(accounts.family(member["family_id"])).date()
-        db.expand_templates(day, db.EXPAND_DAYS, family_id=member["family_id"])
-    except Exception:
-        log.exception("series of restored family %s not expanded", member["family_id"])
-    return me(member)
+    if why is not None:
+        raise ApiError(403, "not_invited")    # deleted by a parallel request
+    log.info("family %s deleted by member %s", member["family_id"], member["id"])
+    # `closed`: an older app reads it and leaves the family's screens.
+    return {"deleted": True, "closed": True}
 
 
 def status(member: Dict[str, Any]) -> Dict[str, Any]:
-    """{closed_at, restore_until, can_restore} of the member's closed family."""
+    """Of a family closed before 26.12: nobody can restore it any more."""
     c = accounts.family_closed(member["family_id"])
     if c is None:
         return {"closed": False}
-    return {"closed": True, "closed_at": c["closed_at"].isoformat(),
-            "restore_until": c["restore_until"].isoformat(),
-            "can_restore": bool(member["is_owner"])}
+    return {"closed": True, "closed_at": c["closed_at"].isoformat(), "can_restore": False}

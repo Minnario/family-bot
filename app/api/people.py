@@ -1,7 +1,7 @@
 """
 Settings and people: GET/PATCH /settings, GET/PATCH /me, GET/PATCH /family,
-POST /family/members, PATCH /family/members/{id}, removing and restoring
-a member (docs/app-signup.md, part A).
+POST /family/members, PATCH /family/members/{id}, deleting a member
+(docs/app-signup.md, part A; docs/delete-now.md).
 
 Admins (the owner and is_admin) manage people and rights; an admin
 cannot change the owner's rights or email, remove the owner or take
@@ -17,6 +17,7 @@ fields; an unknown field or a bad value is 400 with "field".
 Python 3.9: no "X | Y" annotations.
 """
 
+import logging
 import re
 from datetime import time
 from typing import Any, Dict, List, Optional
@@ -26,6 +27,8 @@ import psycopg
 import permissions
 from api import accounts
 from api.auth import ApiError
+
+log = logging.getLogger("api.people")
 
 CHOICES = {
     "language": ("en", "ru", "uk", "fr", "es", "de"),
@@ -226,11 +229,8 @@ def family_view(member: Dict[str, Any]) -> Dict[str, Any]:
            "members": [_member_out(m, admin, app_ids, invs, joined)
                        for m in accounts.members(fid)]}
     if admin:
-        # Who can still be brought back (POST /family/members/{id}/restore).
-        out["removed"] = [{"id": m["id"], "name": m["name"], "kind": m["kind"],
-                           "removed_at": m["removed_at"].isoformat(),
-                           "restore_until": m["restore_until"].isoformat()}
-                          for m in accounts.removed_members(fid)]
+        # Nobody can be brought back since 26.12; an older app reads the list.
+        out["removed"] = []
     return out
 
 
@@ -437,29 +437,18 @@ def _removable(member: Dict[str, Any], target_id: int) -> Dict[str, Any]:
     return target
 
 
-def removal_preview(member: Dict[str, Any], target_id: int, today: Any) -> Dict[str, Any]:
-    """GET /family/members/{id}/removal: what a removal would cancel."""
+def removal_preview(member: Dict[str, Any], target_id: int) -> Dict[str, Any]:
+    """GET /family/members/{id}/removal: what a removal would delete."""
     _removable(member, target_id)
-    return {"member_id": target_id,
-            **accounts.removal_preview(member["family_id"], target_id, today)}
+    return {"member_id": target_id, **accounts.removal_preview(member["family_id"], target_id)}
 
 
-def remove_member(member: Dict[str, Any], target_id: int, today: Any) -> Dict[str, Any]:
-    """DELETE /family/members/{id}: hidden, restorable for accounts.RESTORE_DAYS days."""
+def remove_member(member: Dict[str, Any], target_id: int) -> Dict[str, Any]:
+    """DELETE /family/members/{id}: the person and everything personal, for good."""
     _removable(member, target_id)
-    counts = accounts.removal_preview(member["family_id"], target_id, today)
-    if accounts.remove_member(member["family_id"], target_id, member["id"], today) is None:
+    counts = accounts.removal_preview(member["family_id"], target_id)
+    if not accounts.delete_member(member["family_id"], target_id):
         raise ApiError(404, "not_found")
-    return {"removed": target_id, "cancelled": counts, "restore_days": accounts.RESTORE_DAYS}
-
-
-def restore_member(member: Dict[str, Any], target_id: int) -> Dict[str, Any]:
-    """POST /family/members/{id}/restore: the member and what was cancelled; not the sign-in."""
-    _need_admin(member)
-    try:
-        m = accounts.restore_member(member["family_id"], target_id)
-    except psycopg.errors.UniqueViolation:
-        raise ApiError(409, "name_taken", "name")
-    if m is None:
-        raise ApiError(404, "not_found")
-    return _out(member["family_id"], target_id)
+    log.info("member %s deleted by member %s", target_id, member["id"])
+    # The old names of the fields: an older app reads them.
+    return {"removed": target_id, "cancelled": counts, "restore_days": 0}

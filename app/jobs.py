@@ -9,9 +9,9 @@ depends on, on its own (deploy/familybot-jobs.service):
     at EXPAND_AT;
   * the app's push notifications every minute (app/push.py), only with
     APP_PUSH=on in .env;
-  * deletes the families closed more than 30 days ago (DELETE /family)
-    and the Telegram history older than 60 days (not the app's chat),
-    once a day with the expansion.
+  * deletes the Telegram history older than 60 days (not the app's chat)
+    and other old rows, once a day with the expansion. People and
+    families it never deletes: that happens at once, on request.
 
 Next to the running bot it is harmless: the bot expands too, and the
 unique index (template_id, series_day) lets only one insert of a day
@@ -130,27 +130,16 @@ def purge_history() -> Dict[str, int]:
     return {"message_log": log_n, "agent_messages": msg_n}
 
 
-def purge_closed() -> List[int]:
-    """
-    The daily clean-ups: old previews, push rows and Telegram history, and
-    the families closed more than 30 days ago, deleted for real (DELETE /family).
-    """
+def clean_up() -> None:
+    """The daily clean-ups: old previews, spent limits, push rows and Telegram history."""
     from api import accounts
     # Each clean-up on its own: one failing never skips the others.
-    for name, fn in (("previews", accounts.purge_previews), ("push outbox", purge_outbox),
-                     ("history", purge_history)):
+    for name, fn in (("previews", accounts.purge_previews), ("spent limits", accounts.purge_spent),
+                     ("push outbox", purge_outbox), ("history", purge_history)):
         try:
             fn()
         except Exception:
             log.exception("%s not purged", name)
-    try:
-        gone = accounts.purge_closed_families()
-    except Exception:
-        log.exception("closed families not purged")
-        return []
-    if gone:
-        log.info("closed families deleted for good: %s", gone)
-    return gone
 
 
 def push_on() -> bool:
@@ -200,9 +189,9 @@ class Runner:
                 self.failed = None
                 self.expanded = local.date()
         # Once a day, whatever the expansion did: one broken family must not
-        # keep closed families from being deleted (review 24.12).
+        # stop the clean-ups (review 24.12).
         if self.purged != local.date() and (self.purged is None or local.time() >= EXPAND_AT):
-            purge_closed()
+            clean_up()
             self.purged = local.date()
         if self.push is not None:
             try:

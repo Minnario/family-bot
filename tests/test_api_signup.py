@@ -102,7 +102,7 @@ print("\nGET /account")
 r = get("/account", "new")
 check("нет семьи: no_family, можно создать", r.status_code == 200 and r.json() == {
     "email": "new@example.com", "state": "no_family", "can_create_family": True,
-    "can_delete_account": False}, r.text)
+    "can_delete_account": True}, r.text)
 r = get("/account", "stranger")
 check("не в списке: создать нельзя", r.json()["can_create_family"] is False, r.text)
 r = get("/account", "sasha")
@@ -303,7 +303,7 @@ check("чат при выключенном «видеть всех» → 403 (�
 r = client.post("/chat", json={"text": "привет", "client_id": "c1"}, headers=h("seva"))
 check("…и писать", r.status_code == 403, r.text)
 
-print("\nУдаление и возврат участника")
+print("\nУдаление участника: сразу и насовсем (docs/delete-now.md)")
 fid = NEW_FID
 sql("""INSERT INTO tasks (family_id, title, list, date, time_mode, member_id, status) VALUES
        (%(f)s, 'L-past', 'scheduled', '2026-12-01', 'allday', %(l)s, 'done'),
@@ -317,8 +317,9 @@ sql("""INSERT INTO task_templates (family_id, member_id, title, weekdays, time_m
 sql("""INSERT INTO blocks (family_id, member_id, kind, weekdays, time_start, time_end)
        VALUES (%s, %s, 'school', '{0,1,2,3,4}', '09:00', '15:00')""", (fid, LILY))
 r = get(f"/family/members/{LILY}/removal", "new")
-check("что будет отменено", r.status_code == 200 and r.json() == {
-    "member_id": LILY, "tasks": 2, "shared_tasks": 1, "series": 1, "blocks": 1, "goals": 0}, r.text)
+check("что исчезнет, с прошлыми делами", r.status_code == 200 and r.json() == {
+    "member_id": LILY, "tasks": 3, "past_tasks": 1, "shared_tasks": 1, "series": 1, "blocks": 1,
+    "goals": 0, "notes": 0, "messages": 0}, r.text)
 check("владельца не удалить → 403", client.delete(f"/family/members/{JOHN}", headers=h("kate"))
       .status_code == 403)
 check("владелец — себя тоже нет → 403", client.delete(f"/family/members/{JOHN}", headers=h("new"))
@@ -330,56 +331,35 @@ sql("UPDATE members SET can_use_app = TRUE WHERE id = %s", (LILY,))
 get("/me", "lily")
 r = client.delete(f"/family/members/{LILY}", headers=h("new"))
 check("удалена", r.status_code == 200 and r.json()["removed"] == LILY
-      and r.json()["restore_days"] == 30, r.text)
-st = {t: s for t, s in sql("SELECT title, status::text FROM tasks WHERE family_id = %s", (fid,))}
-check("будущие и без даты отменены, прошлые остались", st["L-future"] == "cancelled"
-      and st["L-undated"] == "cancelled" and st["L-past"] == "done", str(st))
+      and r.json()["restore_days"] == 0, r.text)
+st = [t for t, in sql("SELECT title FROM tasks WHERE family_id = %s ORDER BY title", (fid,))]
+check("её дела, прошлые и будущие, удалены", not {"L-past", "L-future", "L-undated"} & set(st), str(st))
 check("общее дело осталось у John", one("SELECT member_id, partner_member_id, status::text FROM tasks "
                                         "WHERE title = 'L-with-John'") == (JOHN, None, "pending"))
-check("серия на паузе, школа убрана",
-      one("SELECT active FROM task_templates WHERE title = 'L-series'")[0] is False
+check("серия и школа удалены",
+      one("SELECT count(*) FROM task_templates WHERE title = 'L-series'")[0] == 0
       and one("SELECT count(*) FROM blocks WHERE member_id = %s", (LILY,))[0] == 0)
 r = get("/family", "new")
-check("в /family её нет, но есть в removed", member(r, LILY) is None
-      and [x["id"] for x in r.json()["removed"]] == [LILY], r.text)
+check("в /family её нет, removed пуст", member(r, LILY) is None and r.json()["removed"] == [], r.text)
 check("её вход отвязан", get("/me", "lily").status_code == 403
       and get("/account", "lily").json()["state"] == "no_family")
 r = post("/family/members", {"name": "Lily", "kind": "child"}, "new")
 check("имя удалённой свободно для нового участника", r.status_code == 200, r.text)
 r = client.post(f"/family/members/{LILY}/restore", headers=h("new"))
-check("вернуть при занятом имени → 409", r.status_code == 409 and r.json()["error"] == "name_taken",
-      r.text)
-new_lily = one("SELECT id FROM members WHERE name = 'Lily' AND removed_at IS NULL "
-               "AND family_id = %s", (fid,))[0]
+check("восстановления больше нет → 404", r.status_code == 404, r.text)
+check("повторное удаление → 404", client.delete(f"/family/members/{LILY}", headers=h("new"))
+      .status_code == 404)
+new_lily = one("SELECT id FROM members WHERE name = 'Lily' AND family_id = %s", (fid,))[0]
 client.delete(f"/family/members/{new_lily}", headers=h("new"))
-r = client.post(f"/family/members/{LILY}/restore", headers=h("kate"))
-check("вернуть может только админ", r.status_code == 403, r.text)
 patch(f"/family/members/{KATE}", {"is_admin": True}, "new")
 r = client.delete(f"/family/members/{KATE}", headers=h("kate"))
 check("админ себя не удалит → 400 remove_self", r.status_code == 400
       and r.json()["error"] == "remove_self", r.text)
-r = client.post(f"/family/members/{LILY}/restore", headers=h("kate"))
-check("админ вернул", r.status_code == 200 and r.json()["name"] == "Lily", r.text)
-st = {t: s for t, s in sql("SELECT title, status::text FROM tasks WHERE family_id = %s", (fid,))}
-check("вернулось отменённое", st["L-future"] == "pending" and st["L-undated"] == "pending", str(st))
-check("общее снова вдвоём", one("SELECT member_id, partner_member_id FROM tasks "
-                                "WHERE title = 'L-with-John'") == (LILY, JOHN))
-check("серия и школа вернулись",
-      one("SELECT active FROM task_templates WHERE title = 'L-series'")[0] is True
-      and one("SELECT count(*) FROM blocks WHERE member_id = %s", (LILY,))[0] == 1)
-check("вход не вернулся", get("/me", "lily").status_code == 403
-      and one("SELECT email FROM members WHERE id = %s", (LILY,))[0] is None)
-client.delete(f"/family/members/{LILY}", headers=h("new"))
-sql("UPDATE member_removals SET removed_at = NOW() - INTERVAL '31 days' WHERE member_id = %s", (LILY,))
-sql("UPDATE members SET removed_at = NOW() - INTERVAL '31 days' WHERE id = %s", (LILY,))
-r = client.post(f"/family/members/{LILY}/restore", headers=h("new"))
-check("через 30 дней не вернуть → 404", r.status_code == 404, r.text)
 
 print("\nДве семьи: другая семья недоступна ни одним запросом")
 for method, path, req in [("PATCH", f"/family/members/{KATE}", {"name": "Hacked"}),
                            ("GET", f"/family/members/{KATE}/removal", None),
-                           ("DELETE", f"/family/members/{KATE}", None),
-                           ("POST", f"/family/members/{LILY}/restore", None)]:
+                           ("DELETE", f"/family/members/{KATE}", None)]:
     r = client.request(method, path, json=req, headers=h("vova"))
     check(f"Вова (семья 1): {method} {path} → 404", r.status_code == 404, f"{r.status_code} {r.text}")
 r = post("/family/members", {"name": "Spy", "kind": "adult"}, "vova")

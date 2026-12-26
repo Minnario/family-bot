@@ -23,7 +23,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from api import chat, closing, devices, files, invitations, items, limits, people, signup, today
-from api.auth import (ApiError, any_account, current_member, member_and_uid, member_any_state,
+from api.auth import (ApiError, any_account, current_member, member_and_uid, member_or_none,
                       uid_any_state, verified_account)
 
 app = FastAPI(title="Family Assistant API", docs_url=None, redoc_url=None, openapi_url=None)
@@ -172,8 +172,8 @@ def patch_settings(body: Dict[str, Any] = Body(...),
 
 
 @app.delete("/account")
-def delete_account(member: Dict[str, Any] = Depends(member_any_state)) -> dict:
-    """The sign-in, the email and the phones go; the person stays. The owner of an open family: 409."""
+def delete_account(member: Optional[Dict[str, Any]] = Depends(member_or_none)) -> dict:
+    """The sign-in, the email and the phones go; the person stays. The owner: 409. No family: ok."""
     return closing.delete_account(member)
 
 
@@ -185,16 +185,10 @@ def hand_over(body: Dict[str, Any] = Body(...),
 
 
 @app.delete("/family")
-def close_family(body: Dict[str, Any] = Body(...),
-                 member: Dict[str, Any] = Depends(current_member)) -> dict:
-    """Owner: {confirm: "<family name>"} closes the family; deleted for real after 30 days."""
-    return closing.close(member, body)
-
-
-@app.post("/family/restore")
-def restore_family(member: Dict[str, Any] = Depends(member_any_state)) -> dict:
-    """Owner of a closed family, within 30 days: open again; answers as /me."""
-    return closing.restore(member, people.me_view)
+def delete_family(body: Dict[str, Any] = Body(...),
+                  member: Dict[str, Any] = Depends(current_member)) -> dict:
+    """Owner: {confirm: "<family name>"} deletes the family and everything in it, at once."""
+    return closing.delete_family(member, body)
 
 
 @app.post("/devices")
@@ -236,27 +230,16 @@ def patch_member(member_id: int, body: Dict[str, Any] = Body(...),
     return people.patch_member(member, member_id, body)
 
 
-def _family_today(member: Dict[str, Any]):
-    from agent import store
-    return today.family_now(store.family(member["family_id"])).date()
-
-
 @app.get("/family/members/{member_id}/removal")
 def removal_preview(member_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
-    """Admins: what removing this member would cancel (for the app's question)."""
-    return people.removal_preview(member, member_id, _family_today(member))
+    """Admins: what deleting this member would delete (for the app's question)."""
+    return people.removal_preview(member, member_id)
 
 
 @app.delete("/family/members/{member_id}")
 def remove_member(member_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
-    """Admins: remove a member (not the owner, not oneself); restorable for 30 days."""
-    return people.remove_member(member, member_id, _family_today(member))
-
-
-@app.post("/family/members/{member_id}/restore")
-def restore_member(member_id: int, member: Dict[str, Any] = Depends(current_member)) -> dict:
-    """Admins: bring a removed member back with what was cancelled; not the sign-in."""
-    return people.restore_member(member, member_id)
+    """Admins: delete a member (not the owner, not oneself) and everything personal, for good."""
+    return people.remove_member(member, member_id)
 
 
 @app.post("/family/members/{member_id}/invitation")

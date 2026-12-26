@@ -101,6 +101,10 @@ def _need_edit(ctx: Ctx) -> None:
     if not ctx.can_edit():
         raise ToolError(f"{ctx.author['name']} cannot change tasks: "
                         f"the family owner has not allowed it")
+    # A turn takes up to minutes: its author may be deleted meanwhile, and
+    # what they asked for must not appear after that (docs/delete-now.md).
+    if not store.is_member(ctx.family_id, ctx.author["id"]):
+        raise ToolError("the author is no longer in this family")
 
 
 def _member(ctx: Ctx, name: Optional[str]) -> Optional[Dict]:

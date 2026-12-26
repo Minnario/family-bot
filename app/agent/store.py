@@ -570,6 +570,13 @@ def history(chat_id: int, limit: int) -> List[Row]:
     return rows[::-1]
 
 
+def is_member(fid: int, member_id: int) -> bool:
+    """Is this person in the family right now (not deleted)?"""
+    with connect() as c:
+        return c.execute("SELECT 1 FROM members WHERE id = %s AND family_id = %s "
+                         "AND removed_at IS NULL", (member_id, fid)).fetchone() is not None
+
+
 def has_spoken(member_id: int) -> bool:
     """Has this person ever written to the agent (in any chat, Telegram or the app)?
 

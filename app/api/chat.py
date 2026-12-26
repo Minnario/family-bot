@@ -209,6 +209,8 @@ def _run(member: Dict[str, Any], msg_id: int,
     try:
         with chatdb.family_turn(fid):
             row = chatdb.get(fid, msg_id)
+            if row is None:                     # the person or the family deleted while we waited
+                raise ApiError(403, "not_invited")
             if row["status"] == "answered":     # a stuck-looking twin finished while we waited
                 return _answer(fid, msg_id)
             chatdb.touch(fid, msg_id)
@@ -229,6 +231,16 @@ def _fail(member: Dict[str, Any], msg_id: int, text: str, exc: Exception, code: 
     """
     fid = member["family_id"]
     partial = getattr(exc, "partial", None)
+    if chatdb.get(fid, msg_id) is None:
+        # The person or the family was deleted during the turn: only its
+        # cost is logged, nothing they wrote (docs/delete-now.md).
+        gone = {"agent": True, "app": True, "error": "deleted"}
+        if partial is not None:
+            loop.log_turn(LOG_CHAT_ID, "", {"id": None, "name": None}, partial, [],
+                          extra={**gone, "calls": []})
+        else:
+            db.log_message(LOG_CHAT_ID, "", gone, parse_ok=False, model=loop.MODEL)
+        return ApiError(403, "not_invited")
     try:
         if partial is not None:
             chatdb.keep_done(fid, msg_id, partial.done)
@@ -236,7 +248,7 @@ def _fail(member: Dict[str, Any], msg_id: int, text: str, exc: Exception, code: 
                           extra={"app": True, "family_id": fid, "error": code})
         else:
             db.log_message(LOG_CHAT_ID, text, {"agent": True, "app": True, "family_id": fid,
-                                               "error": code}, parse_ok=False, model=loop.MODEL)
+                                               "member_id": member["id"], "error": code}, parse_ok=False, model=loop.MODEL)
     finally:
         chatdb.set_status(fid, msg_id, "failed")
     return ApiError(status, code)

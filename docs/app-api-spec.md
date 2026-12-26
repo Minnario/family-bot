@@ -105,7 +105,9 @@ D. Chat
   transaction; answers like `/me`. A repeat by the same account (or a member) answers with
   their family. `invited` → 409 `invited`; not allowed → 403 `signup_closed`; the address is typed on a
   member of some family (not invited) → 409 `email_taken` (`can_create_family` is false); a time zone the
-  server does not know → 400 `bad_value` `timezone`. `trial_ends_at` = 7 days (not enforced).
+  server does not know → 400 `bad_value` `timezone`. `trial_ends_at` = 7 days (not enforced); a new
+  family of the same account keeps the `trial_ends_at` of its first one. More than 3 new families in
+  24 hours → 429 `family_limit` with `retry_after`.
 - `PATCH /family {name}` (owner and admins) → the `GET /family` body with the new name. The name:
   1–40 characters, the same rule as in `POST /family` (letters, digits, space, hyphen, apostrophe,
   dot, at least one letter; spaces around are cut, repeated ones fold), else 400 `bad_value`
@@ -134,14 +136,15 @@ D. Chat
   `can_see_all: false` gets only own and family items (no other people's tasks or busy times,
   no "hidden" marks); any other item by id → 404. Their chat (read and write) → 403.
 - Removing a member (admins; not the owner, not oneself):
-  `GET /family/members/{id}/removal` → `{member_id, tasks, shared_tasks, series, blocks, goals}`
-  for the app's question; `DELETE /family/members/{id}` → `{removed, cancelled, restore_days}`.
-  Future and undated tasks of the member are cancelled, shared tasks stay for the other person,
-  series and goals stop, busy times go, the sign-in and email are removed; past tasks keep the
-  name. `GET /family` lists `removed: [{id, name, kind, removed_at, restore_until}]` for admins.
-  `POST /family/members/{id}/restore` within 30 days brings back the member and what was
-  cancelled, not the sign-in (name taken meanwhile → 409 `name_taken`; later → 404). Admin status
-  and the Telegram link come back too (Telegram only if still free).
+  `GET /family/members/{id}/removal` → `{member_id, tasks, past_tasks, shared_tasks, series,
+  blocks, goals, notes, messages}` for the app's question. `tasks`: all their own tasks, past ones
+  too (`past_tasks` of them done or skipped), cancelled ones not counted; `shared_tasks` stay for
+  the other person. `DELETE /family/members/{id}` → `{removed, cancelled, restore_days: 0}`:
+  final, since 26.12 (docs/delete-now.md). The person's own tasks (past and future), series, goals,
+  busy times, rules, notes about them, their chat with Ostin (app and Telegram), settings, sign-in,
+  phones and invitations are deleted; tasks for two, past ones too, stay for the other person. The
+  Firebase account is not touched: the same address can be invited again. Again → 404.
+  `POST /family/members/{id}/restore` is gone (404); `removed` in `GET /family` is always `[]`.
 - Families without a Telegram chat: digests and reminders are not sent (nothing fails), their
   series are expanded (by `app/jobs.py`, which runs without the bot). Telegram digests and
   reminders go only to a family's Telegram group; push to phones: Part G.
@@ -219,23 +222,25 @@ D. Chat
   24h as set. `data`: `{type: reminder|eve|morning|evening|daypart, screen: "item", item_kind:
   event|task|block, item_id, date}` for an item, `{type, screen: "today"}` for a summary.
 
-## Part H. Deleting an account or a family (night 24.12)
+## Part H. Deleting an account or a family (night 24.12; at once since 26.12, docs/delete-now.md)
 - `DELETE /account` → `{ok: true}`: a member who is not the owner loses the sign-in, the email and
-  the phones; the person stays in the family without sign-in. The owner of an open family → 409
-  `owner_must_choose`. Works in a closed family too, for the owner as well: the family is still
-  deleted after 30 days and can no longer be restored. The Firebase account the app deletes itself.
-- `GET /account` always has `can_delete_account`: whether `DELETE /account` works now. `false` for
-  the owner of an open family (hand over or close first), and for `invited` / `no_family`: the
-  server has no account to delete there, the app deletes only the Firebase one.
+  the phones; the person stays in the family without sign-in. The owner → 409 `owner_must_choose`.
+  Without a family → `{ok: true}` too (nothing to delete here), also with an unverified address.
+  The Firebase account the app deletes itself.
+- `GET /account` always has `can_delete_account`: whether `DELETE /account` works now. `false` only
+  for the owner of a family (hand over or delete it first).
 - `POST /family/owner {member_id}` (owner) → the `/me` body of the old owner, now an admin. The
   new owner must be an adult admin who has joined: 409 `not_admin` / `not_joined` (`field`
   member_id), 404 `not_found` for another family's id, 403 `forbidden` for anyone but the owner.
-- `DELETE /family {confirm: "<family name>"}` (owner; spaces around ignored) → `{closed: true,
-  closed_at, restore_until, can_restore}`. Wrong name → 400 `bad_value` `confirm`. At once: every
-  route of everybody in the family → 403 `family_closed` (except `DELETE /account` and
-  `POST /family/restore`, `DELETE /devices`), the chat with Ostin stops, invitations are cancelled, no reminder,
-  digest, push or series; the Telegram bot treats its chats as unknown.
-- `GET /account` of a member of a closed family: `family_closed: {closed: true, closed_at,
-  restore_until, can_restore}`.
-- `POST /family/restore` (owner of a closed family) → the `/me` body; an open family → the same;
-  after 30 days → 410 `too_late`. After 30 days `app/jobs.py` deletes the family and all its rows.
+- `DELETE /family {confirm: "<family name>"}` (owner; spaces around ignored) → `{deleted: true,
+  closed: true}` (`closed` for an older app). Wrong name → 400 `bad_value` `confirm`. The family and
+  all its rows are deleted at once. Everybody can still sign in: `GET /account` → `no_family`, every
+  route of a family → 403 `not_invited`, as for a new person; the former owner may create a new one.
+  `POST /family/restore` is gone (404).
+- What stays after a deletion: numbers without text or names in `message_log` (AI cost), the daily
+  limits already used (`spent_limits`, a day), sha256 of the Firebase uid with the end of the trial
+  (`account_families`).
+- A chat turn running while its person or family is deleted → 403 `not_invited`, nothing is saved.
+- A family closed before 26.12 stays closed: 403 `family_closed` everywhere except `DELETE /account`
+  and `DELETE /devices`; `GET /account` has `family_closed: {closed: true, closed_at, can_restore:
+  false}`. Nothing deletes it by itself.

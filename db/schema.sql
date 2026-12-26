@@ -378,8 +378,8 @@ CREATE TABLE families (
 
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 
-    -- Migration 026: closed by the owner (DELETE /family); restorable for
-    -- 30 days, then deleted for real by app/jobs.py.
+    -- Migration 026: closed by the owner. Since migration 027 DELETE /family
+    -- deletes at once; only families closed before it have this.
     closed_at        TIMESTAMPTZ,
     closed_by        INTEGER,
 
@@ -428,8 +428,8 @@ CREATE TABLE members (
     can_mark_done      BOOLEAN     NOT NULL DEFAULT FALSE,
     can_see_all        BOOLEAN     NOT NULL DEFAULT TRUE,
 
-    -- Removed by an admin: hidden, not deleted (history keeps the name);
-    -- restorable for 30 days from member_removals.
+    -- Removed by an admin before migration 027: hidden. Since then a
+    -- removal deletes the row (accounts.delete_member).
     removed_at         TIMESTAMPTZ,
     removed_by         INTEGER     REFERENCES members(id) ON DELETE SET NULL,
 
@@ -515,8 +515,8 @@ CREATE TABLE invitation_previews (
 CREATE INDEX idx_invitation_previews ON invitation_previews (ip, at);
 
 
--- What removing a member cancelled, for a restore within 30 days
--- (migration 022; undo is described there).
+-- What removing a member cancelled (migration 022; undo is described
+-- there). Not written since migration 027: a removal deletes for good.
 CREATE TABLE member_removals (
     id           SERIAL      PRIMARY KEY,
     family_id    INTEGER     NOT NULL REFERENCES families(id) ON DELETE CASCADE,
@@ -1014,3 +1014,34 @@ ALTER TABLE families
     REFERENCES members(id) ON DELETE SET NULL;
 
 CREATE INDEX idx_families_closed ON families (closed_at) WHERE closed_at IS NOT NULL;
+
+
+-- ------------------------------------------------------------
+-- Deleting at once (migration 027)
+-- ------------------------------------------------------------
+-- account_families: one row per family an account created (sha256 of the
+-- Firebase uid); survives the family, so a new one gets the same trial.
+-- spent_limits: what deleted messages and invitations had used of the
+-- daily limits; no text, no person. family_id is no foreign key on purpose.
+
+CREATE TABLE account_families (
+    id            SERIAL      PRIMARY KEY,
+    uid_hash      TEXT        NOT NULL,
+    trial_ends_at TIMESTAMPTZ NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_account_families ON account_families (uid_hash, id);
+
+CREATE TABLE spent_limits (
+    id         BIGSERIAL   PRIMARY KEY,
+    family_id  INTEGER     NOT NULL,
+    kind       TEXT        NOT NULL,
+    trial      BOOLEAN     NOT NULL DEFAULT FALSE,
+    weight     INTEGER     NOT NULL DEFAULT 1,
+    at         TIMESTAMPTZ NOT NULL,
+
+    CONSTRAINT spent_kind_known CHECK (kind IN ('ai', 'invite'))
+);
+
+CREATE INDEX idx_spent_limits ON spent_limits (kind, at);

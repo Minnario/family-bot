@@ -42,7 +42,7 @@
 - Субагенту code-reviewer передавай только объём проверки (файлы, коммиты, ветку). Без своих выводов, подсказок и «это уже проверено».
 
 ## База
-- Изменения схемы — только миграциями `db/migrations/00N_*.sql` (следующая — 027). `db/schema.sql` обновлять тоже, чтобы установка с нуля давала ту же схему.
+- Изменения схемы — только миграциями `db/migrations/00N_*.sql` (следующая — 028). `db/schema.sql` обновлять тоже, чтобы установка с нуля давала ту же схему.
 - `ALTER TYPE ... ADD VALUE` — в отдельной миграции с маркером `-- no-transaction`.
 - Перед первой миграцией на сервере — копия базы: `pg_dump familybot > ~/backup_$(date +%F).sql`.
 
@@ -60,8 +60,8 @@
 - Права (видеть, отмечать, менять, админы) — `app/permissions.py`, общий для API, кнопок бота и агента. Регистрация — `app/api/signup.py` (`APP_SIGNUP`; `open` включается только `OPEN_ALLOWED` в коде).
 - Приглашения — `app/api/invitations.py`, письма — `app/mailer.py` (`RESEND_API_KEY`; без ключа 503 `mail_off`). Вписанный в приложении адрес сам по себе не впускает: только приглашение (`members.email_signs_in`).
 - Один ход агента на семью — `db.family_turn` (бот и приложение).
-- Фоновые задачи без бота — `app/jobs.py` (сервис `familybot-jobs`): развёртка серий, push (`app/push.py`, только `APP_PUSH=on`, Expo в тестах — фейк), удаление закрытых семей через 30 дней, история Telegram (`message_log`, `agent_messages`) старше 60 дней — чат приложения не трогается. Тихие часы — `app/quiet.py` (общие для бота и push).
-- Удаление аккаунта и семьи — `app/api/closing.py`; закрытая семья (`families.closed_at`) — 403 `family_closed` везде, бот её не видит.
+- Фоновые задачи без бота — `app/jobs.py` (сервис `familybot-jobs`): развёртка серий, push (`app/push.py`, только `APP_PUSH=on`, Expo в тестах — фейк), история Telegram (`message_log`, `agent_messages`) старше 60 дней — чат приложения не трогается. Тихие часы — `app/quiet.py` (общие для бота и push).
+- Удаление — сразу и насовсем (`docs/delete-now.md`): человек — `accounts.delete_member`, семья — `accounts.delete_family`, маршруты в `app/api/closing.py` и `people.py`. Новая ссылка на `members` с `ON DELETE SET NULL` → сначала дописать её в `_delete_member` (следит `tests/test_delete_now.py`). Семьи, закрытые до 26.12 (`families.closed_at`), остаются закрытыми: 403 `family_closed`.
 - Страница приглашения — `web/join/` (статичная, без чужих скриптов; `config.js` не в git). Проверка в браузере: `python3 tests/join_fake.py 8765`.
 - Врач, школа, садик без «утра/вечера» — без переспроса: 7–11 утро, 12–6 день (`tools.DAYTIME_PLACE`, `timecalc.daytime_clock`). «Забрать из садика/школы в 7» — вопрос «07:00 или 19:00?» (`tools._pickup_at_7`). Смены и остальное — как раньше.
 - `app/agent/tools.py` — инструменты и все проверки; `store.py` — SQL; `timecalc.py` — время; `planner.py` — план недели.

@@ -138,9 +138,23 @@ def current_member(authorization: Optional[str] = Header(None)) -> Dict[str, Any
     return _member(_proven(claims(authorization, verified=False)))
 
 
-def member_any_state(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
-    """FastAPI dependency: the member, also of a closed family (DELETE /account, restore)."""
-    return _member(_proven(claims(authorization, verified=False)), allow_closed=True)
+def member_or_none(authorization: Optional[str] = Header(None)) -> Optional[Dict[str, Any]]:
+    """
+    FastAPI dependency for DELETE /account: the member, also of a closed
+    family; None for a signed-in account without a family. Somebody who
+    joined by an invitation is not "verified" for Firebase: once the
+    family is deleted nothing proves the address, but there is nothing to
+    protect either.
+    """
+    c = claims(authorization, verified=False)
+    if accounts.member_by_uid(c["sub"]) is None:
+        if c.get("email_verified") is not True:
+            return None
+        try:
+            return _member(c, allow_closed=True)
+        except ApiError:
+            return None                 # not_invited, no_app_access: never linked
+    return _member(_proven(c), allow_closed=True)
 
 
 def member_and_uid(authorization: Optional[str] = Header(None)) -> Tuple[Dict[str, Any], str]:
@@ -174,8 +188,8 @@ def _member(c: Dict[str, Any], allow_closed: bool = False) -> Dict[str, Any]:
     # Linked only after the access check: a child without the app is never linked.
     if not linked and not accounts.link_by_email(uid, email, member["id"]):
         raise ApiError(403, "not_invited")
-    # A closed family (DELETE /family): nothing works for anybody in it,
-    # the AI included, until the owner restores it (night 24.12, step 4).
+    # A family closed before 26.12: nothing works for anybody in it, the AI
+    # included. DELETE /family now deletes at once.
     if not allow_closed and accounts.family_closed(member["family_id"]) is not None:
         raise ApiError(403, "family_closed")
     return member

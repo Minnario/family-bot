@@ -1090,7 +1090,7 @@ def log_turn(chat_id: int, text: str, member: Dict[str, Any], res: AgentResult,
     """Journal of the turn (message_log): cost and the calls, for agent/cost.py."""
     db.log_message(
         chat_id, text,
-        {"agent": True, "member": member["name"], "calls": res.calls,
+        {"agent": True, "member": member["name"], "member_id": member["id"], "calls": res.calls,
          "attachments": attachments, "rounds": res.rounds, "stop": res.stop,
          "cache_read": res.usage["cache_read"], "cache_write": res.usage["cache_write"],
          "usd": round(usd(MODEL, res.usage), 5), **(extra or {})},
@@ -1150,14 +1150,15 @@ def handle_agent_message(text: str, chat_id: int, message_id: Optional[int] = No
         # The API did not answer in time (after retries): say so and ask to
         # repeat — a retry usually works, unlike "unavailable".
         log.error("модель не ответила вовремя: %s", exc)
-        db.log_message(chat_id, text, {"agent": True, "error": "timeout"},
+        db.log_message(chat_id, text, {"agent": True, "member_id": member["id"], "error": "timeout"},
                        parse_ok=False, model=MODEL, message_id=message_id)
         return Reply(t("timeout", ru))
     except anthropic.APIError as exc:
         # Нет сети, кончился баланс, перегрузка — человеку коротко,
         # в лог подробно. Кнопки и сводки работают без модели.
         log.error("модель недоступна: %s", exc)
-        db.log_message(chat_id, text, {"agent": True, "error": str(exc)[:500]},
+        db.log_message(chat_id, text, {"agent": True, "member_id": member["id"],
+                                       "error": str(exc)[:500]},
                        parse_ok=False, model=MODEL, message_id=message_id)
         return Reply(t("unavailable", ru))
 

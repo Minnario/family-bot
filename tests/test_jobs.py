@@ -129,10 +129,10 @@ finally:
     jobs.family_ids = real_ids
 check("database down: no crash, push still ran", r4.expanded is None and len(pushed) == 1)
 
-print("\nA broken family does not stop the deletion of closed families:")
+print("\nA broken family does not stop the daily clean-ups:")
 calls = []
-real_purge = jobs.purge_closed
-jobs.purge_closed = lambda: calls.append(1) or []
+real_purge = jobs.clean_up
+jobs.clean_up = lambda: calls.append(1) or []
 db.expand_templates = broken
 try:
     r5 = jobs.Runner()
@@ -142,7 +142,7 @@ try:
     check("the retry asks only the failed family", r5.failed == [1], str(r5.failed))
 finally:
     db.expand_templates = real
-    jobs.purge_closed = real_purge
+    jobs.clean_up = real_purge
 
 print("\nThe next day starts over with every family:")
 db.expand_templates = broken
@@ -196,7 +196,7 @@ check("a second run deletes nothing", jobs.purge_history() == {"message_log": 0,
 real_hist = jobs.purge_history
 jobs.purge_history = lambda: 1 / 0
 try:
-    jobs.purge_closed()
+    jobs.clean_up()
     check("a failing history purge does not stop the daily clean-ups", True)
 finally:
     jobs.purge_history = real_hist

@@ -6,11 +6,15 @@ about HTTP or tokens: auth.py decides who may enter, this module only
 looks rows up and records the link.
 """
 
-import json
-from datetime import date
-from typing import Any, Dict, List, Optional
+import hashlib
+import logging
+from typing import Any, Callable, Dict, List, Optional
+
+import psycopg
 
 from db import connect
+
+log = logging.getLogger("api.accounts")
 
 Row = Dict[str, Any]
 
@@ -71,21 +75,10 @@ def rename_family(fid: int, name: str) -> None:
 
 
 def members(fid: int) -> List[Row]:
-    """The family's members; removed ones are hidden (removed_members)."""
+    """The family's members; ones removed before migration 027 are hidden."""
     with connect() as c:
         return c.execute("SELECT * FROM members WHERE family_id = %s AND removed_at IS NULL "
                          "ORDER BY sort_order, id", (fid,)).fetchall()
-
-
-def removed_members(fid: int) -> List[Row]:
-    """Removed members an admin may still restore (RESTORE_DAYS)."""
-    with connect() as c:
-        return c.execute(f"""
-            SELECT m.*, m.removed_at + INTERVAL '{RESTORE_DAYS} days' AS restore_until
-              FROM members m
-             WHERE m.family_id = %s AND m.removed_at > NOW() - INTERVAL '{RESTORE_DAYS} days'
-             ORDER BY m.removed_at DESC
-        """, (fid,)).fetchall()
 
 
 # ------------------------------------------------------------------
@@ -205,21 +198,49 @@ def linked_members(fid: int) -> List[int]:
 # ------------------------------------------------------------------
 
 TRIAL_DAYS = 7
-RESTORE_DAYS = 30
+# New families of one account in 24 hours: the daily AI limit is counted
+# per family, so deleting and creating again would give a new one each time.
+FAMILIES_PER_DAY = 3
+LOCK_CREATE = 44          # families of one account: the daily limit holds in a race
+
+
+def uid_hash(uid: str) -> str:
+    """How account_families knows an account (migration 027 counts it the same way)."""
+    return hashlib.sha256(uid.encode("utf-8")).hexdigest()
 
 
 def create_family(uid: str, email: str, name: str, timezone: str, my_name: str,
-                  relation: Optional[str]) -> int:
+                  relation: Optional[str]) -> Optional[float]:
     """
     The family, its owner and the owner's sign-in, in one transaction.
     Raises UniqueViolation if this account or email is already linked (a
     repeat at the same moment): the caller answers with what is there.
+
+    A new family of the same account keeps the trial_ends_at of its first
+    one, deleted or not (owner, 26.12). Returns None, or the seconds to
+    wait if the account made FAMILIES_PER_DAY families in 24 hours.
     """
+    key = uid_hash(uid)
     with connect() as c:
-        fid = c.execute(f"""
+        c.execute("SELECT pg_advisory_xact_lock(%s, hashtext(%s))", (LOCK_CREATE, key))
+        made = c.execute("""
+            SELECT count(*) AS n,
+                   EXTRACT(EPOCH FROM min(created_at) + INTERVAL '1 day' - NOW()) AS left_s
+              FROM account_families WHERE uid_hash = %s AND created_at > NOW() - INTERVAL '1 day'
+        """, (key,)).fetchone()
+        linked = c.execute("SELECT 1 FROM app_accounts WHERE firebase_uid = %s", (uid,)).fetchone()
+        if made["n"] >= FAMILIES_PER_DAY and linked is None:
+            return float(made["left_s"])
+        fam = c.execute(f"""
             INSERT INTO families (name, timezone, trial_ends_at)
-            VALUES (%s, %s, NOW() + INTERVAL '{TRIAL_DAYS} days') RETURNING id
-        """, (name, timezone)).fetchone()["id"]
+            VALUES (%s, %s, coalesce((SELECT trial_ends_at FROM account_families
+                                       WHERE uid_hash = %s ORDER BY id LIMIT 1),
+                                     NOW() + INTERVAL '{TRIAL_DAYS} days'))
+            RETURNING id, trial_ends_at
+        """, (name, timezone, key)).fetchone()
+        fid = fam["id"]
+        c.execute("INSERT INTO account_families (uid_hash, trial_ends_at) VALUES (%s, %s)",
+                  (key, fam["trial_ends_at"]))
         mid = c.execute("""
             INSERT INTO members (family_id, name, role, kind, sort_order, is_owner, email,
                                  can_use_app, can_get_reminders, can_message_agent,
@@ -229,7 +250,7 @@ def create_family(uid: str, email: str, name: str, timezone: str, my_name: str,
         """, (fid, my_name, relation, email)).fetchone()["id"]
         c.execute("INSERT INTO app_accounts (firebase_uid, email, member_id) VALUES (%s, %s, %s)",
                   (uid, email, mid))
-        return fid
+        return None
 
 
 def add_member(fid: int, name: str, fields: Dict[str, Any]) -> Row:
@@ -248,133 +269,154 @@ def add_member(fid: int, name: str, fields: Dict[str, Any]) -> Row:
         """, {**cols, "fid": fid, "name": name}).fetchone()
 
 
-# A removal (owner, 24.12): the member is hidden, their future tasks and
-# series are cancelled, shared tasks lose them, their busy times and
-# goals go, the sign-in is unlinked. member_removals keeps what to undo.
-_FUTURE = """status = 'pending' AND (date IS NULL OR date >= %(today)s)"""
+# ------------------------------------------------------------------
+# Deleting a person (docs/delete-now.md; migration 027)
+# ------------------------------------------------------------------
+
+# A task for two, whichever of the two the person is.
+_SHARED = """(member_id = %(mid)s AND partner_member_id IS NOT NULL
+              OR partner_member_id = %(mid)s)"""
+
+# What is left of a deleted person's turn in message_log: the numbers for
+# agent/cost.py. The text, the names and the calls go.
+_SCRUB = """
+    UPDATE message_log
+       SET raw_text = '', chat_id = 0, message_id = NULL,
+           parsed = (SELECT jsonb_object_agg(k, v) FROM jsonb_each(parsed) AS e(k, v)
+                      WHERE k IN ('agent', 'app', 'rounds', 'stop', 'cache_read',
+                                  'cache_write', 'usd'))
+"""
 
 
-def removal_preview(fid: int, mid: int, today: date) -> Dict[str, int]:
-    """What removing the member would change: counts for the app's question."""
+def _retry_deadlock(fn: Callable[[], Any]) -> Any:
+    """
+    A deletion touches many tables at once and may meet the nightly series
+    or a chat turn in the opposite order: Postgres then stops one of the
+    two. Everything here is one transaction, so it is simply run again.
+    """
+    for attempt in range(3):
+        try:
+            return fn()
+        except psycopg.errors.DeadlockDetected:
+            if attempt == 2:
+                raise
+            log.warning("deletion met a deadlock, trying again")
+
+
+def removal_preview(fid: int, mid: int) -> Dict[str, int]:
+    """
+    What deleting the member would delete, past tasks included: counts for
+    the app's question. Cancelled tasks are not counted: nobody sees them.
+    """
     with connect() as c:
-        q = {"fid": fid, "mid": mid, "today": today}
+        q = {"fid": fid, "mid": mid}
         one = lambda sql: c.execute(sql, q).fetchone()["n"]  # noqa: E731
+        own = """SELECT count(*) AS n FROM tasks WHERE family_id = %(fid)s AND member_id = %(mid)s
+                   AND partner_member_id IS NULL AND status <> 'cancelled'"""
         return {
-            "tasks": one(f"""SELECT count(*) AS n FROM tasks WHERE family_id = %(fid)s
-                              AND member_id = %(mid)s AND partner_member_id IS NULL AND {_FUTURE}"""),
+            "tasks": one(own),
+            # Of them, already done or skipped.
+            "past_tasks": one(own + " AND status <> 'pending'"),
             "shared_tasks": one(f"""SELECT count(*) AS n FROM tasks WHERE family_id = %(fid)s
-                                     AND (member_id = %(mid)s AND partner_member_id IS NOT NULL
-                                          OR partner_member_id = %(mid)s) AND {_FUTURE}"""),
+                                     AND {_SHARED} AND status <> 'cancelled'"""),
             "series": one("""SELECT count(*) AS n FROM task_templates WHERE family_id = %(fid)s
                               AND member_id = %(mid)s AND active"""),
             "blocks": one("""SELECT count(*) AS n FROM blocks WHERE family_id = %(fid)s
                               AND member_id = %(mid)s"""),
             "goals": one("""SELECT count(*) AS n FROM goals WHERE family_id = %(fid)s
                              AND member_id = %(mid)s AND active"""),
+            "notes": one("""SELECT count(*) AS n FROM family_notes WHERE family_id = %(fid)s
+                             AND member_id = %(mid)s"""),
+            "messages": one("""SELECT (SELECT count(*) FROM app_chat_messages
+                                        WHERE member_id = %(mid)s AND NOT hidden)
+                                    + (SELECT count(*) FROM agent_messages
+                                        WHERE member_id = %(mid)s) AS n"""),
         }
 
 
-def remove_member(fid: int, mid: int, by: int, today: date) -> Optional[Row]:
-    """Hide the member and cancel what was theirs, in one transaction. None if not found."""
-    q = {"fid": fid, "mid": mid, "today": today, "by": by}
+def delete_member(fid: int, mid: int) -> bool:
+    """
+    The person and everything personal, for good, in one transaction. False
+    if there is no such member, or they are the owner by now.
+
+    tasks, task_templates and both chats point to members with ON DELETE SET
+    NULL, and NULL there means "the whole family": deleting only the row
+    would turn the person's tasks into family ones. So those rows are
+    deleted first, by name. The other tables (blocks, goals, rules, notes,
+    settings, sign-in with its phones, invitations, push) go with the row.
+
+    The member row is locked first: a task or a message being added for
+    this person at the same moment is either seen here or refused.
+    """
+    return _retry_deadlock(lambda: _delete_member(fid, mid))
+
+
+def _delete_member(fid: int, mid: int) -> bool:
+    q: Dict[str, Any] = {"fid": fid, "mid": mid}
     with connect() as c:
         m = c.execute("""SELECT * FROM members WHERE id = %(mid)s AND family_id = %(fid)s
                           AND removed_at IS NULL FOR UPDATE""", q).fetchone()
-        if m is None:
-            return None
-        ids = lambda rows: [r["id"] for r in rows]  # noqa: E731
-        moved = c.execute(f"""
-            SELECT id, member_id, partner_member_id FROM tasks
-             WHERE family_id = %(fid)s AND {_FUTURE}
-               AND (member_id = %(mid)s AND partner_member_id IS NOT NULL
-                    OR partner_member_id = %(mid)s)""", q).fetchall()
-        # A shared task stays for the other person.
+        if m is None or m["is_owner"]:
+            return False
+        # A shared task, past or future, stays for the other person.
         c.execute(f"""
             UPDATE tasks SET member_id = CASE WHEN member_id = %(mid)s THEN partner_member_id
                                               ELSE member_id END,
                              partner_member_id = NULL
-             WHERE family_id = %(fid)s AND {_FUTURE}
-               AND (member_id = %(mid)s AND partner_member_id IS NOT NULL
-                    OR partner_member_id = %(mid)s)""", q)
-        tasks = ids(c.execute(f"""
-            UPDATE tasks SET status = 'cancelled'
-             WHERE family_id = %(fid)s AND member_id = %(mid)s AND {_FUTURE}
-            RETURNING id""", q).fetchall())
-        templates = ids(c.execute("""
-            UPDATE task_templates SET active = FALSE
-             WHERE family_id = %(fid)s AND member_id = %(mid)s AND active RETURNING id""",
-                                  q).fetchall())
-        goals = ids(c.execute("""
-            UPDATE goals SET active = FALSE
-             WHERE family_id = %(fid)s AND member_id = %(mid)s AND active RETURNING id""",
-                              q).fetchall())
-        blocks = [r["row"] for r in c.execute("""
-            DELETE FROM blocks WHERE family_id = %(fid)s AND member_id = %(mid)s
-            RETURNING to_jsonb(blocks.*) AS row""", q).fetchall()]
-        # Admin status and the Telegram link are cleared below and come back
-        # with a restore (review 24.12, finding 4); the email does not.
-        undo = {"tasks": tasks, "templates": templates, "goals": goals, "blocks": blocks,
-                "moved": [dict(r) for r in moved], "is_admin": bool(m["is_admin"]),
-                "telegram_user_id": m["telegram_user_id"]}
-        c.execute("""INSERT INTO member_removals (family_id, member_id, removed_by, undo)
-                     VALUES (%(fid)s, %(mid)s, %(by)s, %(undo)s::jsonb)""",
-                  {**q, "undo": json.dumps(undo, default=str)})
-        # The sign-in goes and does not come back with a restore: the
-        # address is cleared, so the old account cannot link again.
-        c.execute("DELETE FROM app_accounts WHERE member_id = %(mid)s", q)
-        c.execute(f"UPDATE invitations i SET cancelled_at = NOW() WHERE member_id = %(mid)s "
-                  f"AND {_LIVE}", q)
-        return c.execute("""
-            UPDATE members SET removed_at = NOW(), removed_by = %(by)s, email = NULL,
-                               telegram_user_id = NULL, is_admin = FALSE
-             WHERE id = %(mid)s RETURNING *""", q).fetchone()
+             WHERE family_id = %(fid)s AND {_SHARED}""", q)
+        c.execute("DELETE FROM tasks WHERE family_id = %(fid)s AND member_id = %(mid)s", q)
+        c.execute("DELETE FROM task_templates WHERE family_id = %(fid)s AND member_id = %(mid)s", q)
+        if m["legacy_key"] is not None:
+            c.execute("DELETE FROM pauses WHERE family_id = %(fid)s AND scope_person = %(key)s",
+                      {**q, "key": m["legacy_key"]})
+        # Proposals of this person or about them: confirming one later would
+        # add a shift or a task for somebody who is not there.
+        c.execute("""
+            DELETE FROM pending_actions WHERE family_id = %(fid)s AND (member_id = %(mid)s
+                OR jsonb_path_exists(payload, '$.**.member_id ? (@ == $m)', %(vars)s::jsonb)
+                OR jsonb_path_exists(payload, '$.**.partner_member_id ? (@ == $m)', %(vars)s::jsonb)
+                OR jsonb_path_exists(payload, '$.**.lead_id ? (@ == $m)', %(vars)s::jsonb))
+        """, {**q, "vars": '{"m": %d}' % mid})
+        _delete_chat(c, q, m)
+        c.execute("""DELETE FROM push_tickets WHERE token IN (
+                         SELECT d.token FROM devices d JOIN app_accounts a ON a.id = d.account_id
+                          WHERE a.member_id = %(mid)s)""", q)
+        c.execute("""INSERT INTO spent_limits (family_id, kind, at)
+                     SELECT family_id, 'invite', created_at FROM invitations
+                      WHERE member_id = %(mid)s AND created_at > NOW() - INTERVAL '1 day'""", q)
+        c.execute("DELETE FROM members WHERE id = %(mid)s", q)
+        return True
 
 
-def restore_member(fid: int, mid: int) -> Optional[Row]:
-    """
-    Bring back a member removed in the last RESTORE_DAYS days and what was
-    cancelled with them (if it was not changed since). None if there is
-    nothing to restore. Raises UniqueViolation if the name is taken now.
-    """
-    q = {"fid": fid, "mid": mid}
-    with connect() as c:
-        rem = c.execute(f"""
-            SELECT r.* FROM member_removals r JOIN members m ON m.id = r.member_id
-             WHERE r.family_id = %(fid)s AND r.member_id = %(mid)s AND r.restored_at IS NULL
-               AND m.removed_at IS NOT NULL
-               AND r.removed_at > NOW() - INTERVAL '{RESTORE_DAYS} days'
-             ORDER BY r.id DESC LIMIT 1 FOR UPDATE""", q).fetchone()
-        if rem is None:
-            return None
-        undo = rem["undo"]
-        # The Telegram id only if nobody took it meanwhile (it is unique).
-        m = c.execute("""
-            UPDATE members SET removed_at = NULL, removed_by = NULL,
-                   is_admin = %(admin)s AND kind = 'adult',
-                   telegram_user_id = CASE WHEN EXISTS (
-                       SELECT 1 FROM members o WHERE o.telegram_user_id = %(tg)s AND o.id <> %(mid)s)
-                       THEN NULL ELSE %(tg)s END
-             WHERE id = %(mid)s AND family_id = %(fid)s RETURNING *""",
-                      {**q, "admin": bool(undo.get("is_admin")),
-                       "tg": undo.get("telegram_user_id")}).fetchone()
-        c.execute("""UPDATE tasks SET status = 'pending'
-                      WHERE family_id = %(fid)s AND id = ANY(%(ids)s) AND status = 'cancelled'""",
-                  {**q, "ids": undo.get("tasks") or []})
-        for t in undo.get("moved") or []:
-            c.execute("""UPDATE tasks SET member_id = %(m)s, partner_member_id = %(p)s
-                          WHERE id = %(id)s AND family_id = %(fid)s AND status = 'pending'""",
-                      {"m": t["member_id"], "p": t["partner_member_id"], "id": t["id"],
-                       "fid": fid})
-        c.execute("""UPDATE task_templates SET active = TRUE
-                      WHERE family_id = %(fid)s AND id = ANY(%(ids)s)""",
-                  {**q, "ids": undo.get("templates") or []})
-        c.execute("""UPDATE goals SET active = TRUE WHERE family_id = %(fid)s AND id = ANY(%(ids)s)""",
-                  {**q, "ids": undo.get("goals") or []})
-        for b in undo.get("blocks") or []:
-            c.execute("""INSERT INTO blocks SELECT * FROM jsonb_populate_record(NULL::blocks, %s::jsonb)
-                         ON CONFLICT (id) DO NOTHING""", (json.dumps(b),))
-        c.execute("UPDATE member_removals SET restored_at = NOW() WHERE id = %s", (rem["id"],))
-        return m
+def _delete_chat(c: Any, q: Row, m: Row) -> None:
+    """The person's messages to Ostin and his answers to them, in the app and in Telegram."""
+    # Locked first: an answer being saved right now is waited for, then deleted too.
+    mine = [r["id"] for r in c.execute("SELECT id FROM app_chat_messages WHERE member_id = %(mid)s "
+                                       "FOR UPDATE", q).fetchall()]
+    # The journal: turns written before 26.12 have only the name in them,
+    # failed app turns not even that (then by the text of the message).
+    c.execute(_SCRUB + """
+        WHERE (parsed->>'member_id' = %(mid)s::text)
+           OR (chat_id = %(tg)s)
+           OR ((parsed->>'family_id' = %(fid)s::text
+                OR chat_id IN (SELECT chat_id FROM family_chats WHERE family_id = %(fid)s))
+               AND NOT parsed ? 'member_id'
+               AND (parsed->>'member' = ANY(%(names)s)
+                    OR (chat_id = 0 AND NOT parsed ? 'member' AND raw_text IN (
+                        SELECT text FROM app_chat_messages WHERE member_id = %(mid)s))))
+    """, {**q, "tg": m["telegram_user_id"], "names": [m["name"], *(m["aliases"] or [])]})
+    c.execute("""INSERT INTO spent_limits (family_id, kind, trial, weight, at)
+                 SELECT u.family_id, 'ai', f.trial_ends_at IS NOT NULL, u.weight, u.created_at
+                   FROM app_chat_messages u JOIN families f ON f.id = u.family_id
+                  WHERE u.id = ANY(%(ids)s) AND u.role = 'user' AND NOT u.hidden
+                    AND u.created_at > NOW() - INTERVAL '1 day'""", {"ids": mine})
+    c.execute("DELETE FROM app_chat_messages WHERE id = ANY(%(ids)s) OR reply_to = ANY(%(ids)s)",
+              {"ids": mine})
+    # Telegram: the answer is saved in one statement with the message
+    # (store.save_turn), so it has the same chat and the same moment.
+    c.execute("""DELETE FROM agent_messages a USING agent_messages u
+                  WHERE u.member_id = %(mid)s AND a.family_id = u.family_id
+                    AND a.chat_id = u.chat_id AND a.created_at = u.created_at""", q)
 
 
 # ------------------------------------------------------------------
@@ -447,14 +489,22 @@ def linked_emails(fid: int) -> Dict[int, str]:
     return {r["member_id"]: r["email"] for r in rows}
 
 
+# Invitations of the last 24 hours, those of deleted people too (spent_limits):
+# deleting and adding a person again must not send letters without limit.
+_INVITES_SENT = """
+    SELECT count(*) AS n,
+           EXTRACT(EPOCH FROM min(at) + INTERVAL '1 day' - NOW()) AS left_s
+      FROM (SELECT created_at AS at FROM invitations WHERE family_id = %(fid)s
+            UNION ALL
+            SELECT at FROM spent_limits WHERE family_id = %(fid)s AND kind = 'invite') x
+     WHERE at > NOW() - INTERVAL '1 day'
+"""
+
+
 def invites_last_day(fid: int) -> Row:
     """How many invitations the family sent in 24 hours, and when the oldest leaves the window."""
     with connect() as c:
-        return c.execute("""
-            SELECT count(*) AS n,
-                   EXTRACT(EPOCH FROM min(created_at) + INTERVAL '1 day' - NOW()) AS left_s
-              FROM invitations WHERE family_id = %s AND created_at > NOW() - INTERVAL '1 day'
-        """, (fid,)).fetchone()
+        return c.execute(_INVITES_SENT, {"fid": fid}).fetchone()
 
 
 def email_elsewhere(email: str, mid: int) -> bool:
@@ -490,11 +540,7 @@ def create_invitation(fid: int, mid: int, email: str, by: int, token_hash: str,
     """
     with connect() as c:
         c.execute("SELECT pg_advisory_xact_lock(%s, %s)", (LOCK_INVITE, fid))
-        sent = c.execute("""
-            SELECT count(*) AS n,
-                   EXTRACT(EPOCH FROM min(created_at) + INTERVAL '1 day' - NOW()) AS left_s
-              FROM invitations WHERE family_id = %s AND created_at > NOW() - INTERVAL '1 day'
-        """, (fid,)).fetchone()
+        sent = c.execute(_INVITES_SENT, {"fid": fid}).fetchone()
         if sent["n"] >= per_day:
             return {"wait": sent["left_s"]}
         m = c.execute("""SELECT * FROM members WHERE id = %s AND family_id = %s
@@ -621,19 +667,14 @@ def preview_allowed(ip: str, limit: int) -> Optional[int]:
 
 
 # ------------------------------------------------------------------
-# Deleting an account, handing a family over, closing it (migration 026)
+# Deleting an account, handing a family over, deleting it
 # ------------------------------------------------------------------
 
-CLOSE_DAYS = 30
-
-
 def family_closed(fid: int) -> Optional[Row]:
-    """closed_at and restore_until of a closed family, None if it is open."""
+    """closed_at of a family closed before migration 027, None if it is open."""
     with connect() as c:
-        return c.execute(f"""
-            SELECT closed_at, closed_at + INTERVAL '{CLOSE_DAYS} days' AS restore_until
-              FROM families WHERE id = %s AND closed_at IS NOT NULL
-        """, (fid,)).fetchone()
+        return c.execute("SELECT closed_at FROM families WHERE id = %s AND closed_at IS NOT NULL",
+                         (fid,)).fetchone()
 
 
 def delete_account(fid: int, mid: int) -> bool:
@@ -642,10 +683,8 @@ def delete_account(fid: int, mid: int) -> bool:
     accounts (and with them the phones), the email and any invitation go.
     False if the member owns an open family (checked again under the lock).
 
-    The owner of a closed family may go too (owner, 26.12): the family stays
-    closed and is deleted after CLOSE_DAYS as before. The family row is
-    locked first, so a restore at the same moment cannot leave an open
-    family whose owner has no sign-in.
+    The owner of a family closed before migration 027 may go too; the
+    family stays closed.
     """
     with connect() as c:
         fam = c.execute("SELECT closed_at FROM families WHERE id = %s FOR NO KEY UPDATE",
@@ -687,34 +726,45 @@ def hand_over(fid: int, owner_id: int, new_id: int) -> Optional[str]:
         return None
 
 
-def close_family(fid: int, by: int) -> bool:
-    """Closed for everybody at once: invitations and queued push go now."""
-    with connect() as c:
-        ok = c.execute("UPDATE families SET closed_at = NOW(), closed_by = %s "
-                       "WHERE id = %s AND closed_at IS NULL", (by, fid)).rowcount == 1
-        if ok:
-            c.execute(f"UPDATE invitations i SET cancelled_at = NOW() WHERE family_id = %s "
-                      f"AND {_LIVE}", (fid,))
-            c.execute("UPDATE push_outbox SET status = 'skipped' WHERE family_id = %s "
-                      "AND status = 'queued'", (fid,))
-        return ok
+def delete_family(fid: int, owner_id: int, name: str) -> Optional[str]:
+    """
+    The family and everything in it, for good and at once: every table
+    hangs on families with ON DELETE CASCADE. The accounts can still sign
+    in, without a family. None on success, else why not: not_found,
+    not_owner, bad_name (checked under the lock: the owner or the name may
+    have changed meanwhile).
+    """
+    return _retry_deadlock(lambda: _delete_family(fid, owner_id, name))
 
 
-def restore_family(fid: int) -> bool:
-    """
-    Open again, within CLOSE_DAYS. Cancelled invitations stay cancelled.
-    Not after the owner deleted their account: nobody could manage it.
-    """
+def _delete_family(fid: int, owner_id: int, name: str) -> Optional[str]:
+    q = {"fid": fid}
     with connect() as c:
-        c.execute("SELECT 1 FROM families WHERE id = %s FOR NO KEY UPDATE", (fid,))
-        # A statement of its own: it sees what the lock was waiting for.
-        if c.execute("""SELECT 1 FROM app_accounts a JOIN members m ON m.id = a.member_id
-                         WHERE m.family_id = %s AND m.is_owner""", (fid,)).fetchone() is None:
-            return False
-        return c.execute(f"""
-            UPDATE families SET closed_at = NULL, closed_by = NULL
-             WHERE id = %s AND closed_at >= NOW() - INTERVAL '{CLOSE_DAYS} days'
-        """, (fid,)).rowcount == 1
+        fam = c.execute("SELECT * FROM families WHERE id = %(fid)s FOR UPDATE", q).fetchone()
+        people = c.execute("SELECT id, is_owner, telegram_user_id FROM members "
+                           "WHERE family_id = %(fid)s ORDER BY id FOR UPDATE", q).fetchall()
+        if fam is None:
+            return "not_found"
+        if not any(m["id"] == owner_id and m["is_owner"] for m in people):
+            return "not_owner"
+        if fam["name"].strip() != name.strip():
+            return "bad_name"
+        # Without a family_id column, so not covered by the cascade.
+        c.execute(_SCRUB + """
+            WHERE parsed->>'family_id' = %(fid)s::text OR chat_id = ANY(%(tg)s)
+               OR chat_id IN (SELECT chat_id FROM family_chats WHERE family_id = %(fid)s)
+        """, {**q, "tg": [m["telegram_user_id"] for m in people if m["telegram_user_id"]]})
+        c.execute("""DELETE FROM push_tickets WHERE token IN (
+                         SELECT d.token FROM devices d JOIN app_accounts a ON a.id = d.account_id
+                           JOIN members m ON m.id = a.member_id WHERE m.family_id = %(fid)s)""", q)
+        if fam["trial_ends_at"] is not None:
+            # The shared limit of all new families (limits.NEW_FAMILIES_PER_DAY).
+            c.execute("""INSERT INTO spent_limits (family_id, kind, trial, weight, at)
+                         SELECT family_id, 'ai', TRUE, weight, created_at FROM app_chat_messages
+                          WHERE family_id = %(fid)s AND role = 'user' AND NOT hidden
+                            AND created_at > NOW() - INTERVAL '1 day'""", q)
+        c.execute("DELETE FROM families WHERE id = %(fid)s", q)
+        return None
 
 
 def purge_previews() -> int:
@@ -723,10 +773,7 @@ def purge_previews() -> int:
         return c.execute("DELETE FROM invitation_previews WHERE at < NOW() - INTERVAL '1 day'").rowcount
 
 
-def purge_closed_families() -> List[int]:
-    """Delete for real the families closed more than CLOSE_DAYS ago (jobs.py, daily)."""
+def purge_spent() -> int:
+    """spent_limits older than a day count for nothing any more (jobs.py, daily)."""
     with connect() as c:
-        return [r["id"] for r in c.execute(f"""
-            DELETE FROM families WHERE closed_at < NOW() - INTERVAL '{CLOSE_DAYS} days'
-            RETURNING id
-        """).fetchall()]
+        return c.execute("DELETE FROM spent_limits WHERE at < NOW() - INTERVAL '1 day'").rowcount
